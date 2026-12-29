@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 )
 
@@ -339,8 +340,8 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"minutesLeft": num("How much longer in minutes"),
 		"reason":      str("Why it's taking longer"),
 		"monologue":   str("One or two sentences of what was running through your head"),
-		"afterwards":  obj("Updated desire shifts (e.g. {\"energy\":\"low→full\"})"),
-	}, []string{"minutesLeft"}, false, d.DelayTask)
+		"afterwards":  desires.DelayAfterwardsParameter(),
+	}, []string{"minutesLeft", "afterwards"}, false, d.DelayTask)
 	reg("grep", "Search inside world wiki Markdown files safely.", map[string]any{"pattern": str("regex or literal pattern")}, []string{"pattern"}, true, d.Grep)
 	reg("knowledge_explain", "Explain who knows about a wiki page or section.", map[string]any{"id": str("wiki page id")}, []string{"id"}, true, d.KnowledgeExplain)
 	reg("map_remove_place", "Remove a place from the world map.", map[string]any{"id": str("place id")}, []string{"id"}, true, d.MapRemovePlace)
@@ -356,11 +357,11 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"description": str("What you're doing, plain words, what and where"),
 		"duration":    num("How long it'll take from now in minutes (at least 10)"),
 		"where":       str("Place ID where you will do this task or travel to"),
-		"afterwards":  obj("Desire shifts once done, e.g. {\"energy\":\"low→full\"}"),
+		"afterwards":  desires.AfterwardsParameter(desires.DefaultConfig()),
 		"changes":     obj("State/outfit changes when starting, e.g. {\"outfit\":\"pajamas\"}"),
 		"summary":     str("Plain record of how your previous activity went"),
 		"monologue":   str("One or two sentences of what you thought about the previous activity"),
-	}, []string{"type", "description", "duration", "where"}, false, d.StartTask)
+	}, []string{"type", "description", "duration", "where", "afterwards"}, false, d.StartTask)
 	reg("wiki_lint", "Run structural lint checks over the world wiki.", nil, nil, true, d.WikiLint)
 	reg("world_audit", "Report current world counts, clock state, and active tasks.", nil, nil, true, d.WorldAudit)
 	reg("world_update", "Check pending world update report and layout status.", nil, nil, true, d.WorldUpdate)

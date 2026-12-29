@@ -714,10 +714,14 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				Monologue:   monologue,
 				Extra:       args,
 			}, s.taskExecContext(tc.AgentID, tc.SimTimeMS, func(tr taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error) {
+				desireTargets, err := desires.ParseAfterwards(desires.DefaultConfig(), args["afterwards"])
+				if err != nil {
+					return nil, err
+				}
 				return []taskman.PreparedTaskCommit{
 					{
 						Commit: func(lease taskman.TaskLease) (*taskman.TaskCommitReport, error) {
-							s.applyTaskDesireEffects(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, args["afterwards"])
+							s.applyTaskDesireTargets(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, desireTargets)
 							return nil, nil
 						},
 					},
@@ -1010,10 +1014,14 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						})
 					}
 				}
-				// Extension 2: Desires (`AnchorAt` + `StartEffects` committed against the final lease).
+				// Extension 2: Desires (`ParseAfterwards` validation in prepare + `AnchorAt`/`StartEffects` commit).
+				desireTargets, err := desires.ParseAfterwards(desires.DefaultConfig(), args["afterwards"])
+				if err != nil {
+					return nil, err
+				}
 				commits = append(commits, taskman.PreparedTaskCommit{
 					Commit: func(lease taskman.TaskLease) (*taskman.TaskCommitReport, error) {
-						s.applyTaskDesireEffects(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, args["afterwards"])
+						s.applyTaskDesireTargets(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, desireTargets)
 						return nil, nil
 					},
 				})
@@ -1266,6 +1274,15 @@ func normalizeTaskCategory(raw string) taskman.TaskCategory {
 }
 
 func (s *Server) applyTaskDesireEffects(agentID, taskID string, endAtMS, simMS int64, raw any) {
+	cfg := desires.DefaultConfig()
+	targets, err := desires.ParseAfterwards(cfg, raw)
+	if err != nil {
+		targets = map[string]string{}
+	}
+	s.applyTaskDesireTargets(agentID, taskID, endAtMS, simMS, targets)
+}
+
+func (s *Server) applyTaskDesireTargets(agentID, taskID string, endAtMS, simMS int64, targets map[string]string) {
 	if s.store == nil || agentID == "" {
 		return
 	}
@@ -1276,24 +1293,16 @@ func (s *Server) applyTaskDesireEffects(agentID, taskID string, endAtMS, simMS i
 		ptr = &existing
 	}
 	anchored := desires.AnchorAt(cfg, ptr, simMS)
-	targets := map[string]string{}
-	if effRaw, ok := raw.(map[string]any); ok {
-		for k, v := range effRaw {
-			sv, ok := v.(string)
-			if !ok {
-				continue
-			}
-			sv = strings.TrimSpace(strings.ReplaceAll(sv, "->", "→"))
-			if sv == "" || desires.IsUnchanged(sv) {
-				continue
-			}
-			targets[strings.TrimSpace(k)] = strings.TrimSpace(desires.TargetOf(sv))
-		}
-	}
 	updated := desires.StartEffects(cfg, anchored, desires.TaskRef{
 		ID: taskID, Until: endAtMS,
 	}, targets)
 	_ = s.store.SetAgentJSON(agentID, "desires", updated)
+	if s.world != nil {
+		s.world.Broadcast("desires", []string{agentID}, map[string]any{
+			"characterId": agentID,
+			"record":      updated,
+		})
+	}
 }
 
 func (s *Server) taskExecContext(agentID string, simMS int64, prepare func(taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error)) taskman.ToolExecContext {

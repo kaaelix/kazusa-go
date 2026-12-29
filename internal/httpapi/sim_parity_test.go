@@ -588,8 +588,12 @@ func TestToolRegistrySchemaValidationRejectsEmptyOrInvalidStartTask(t *testing.T
 	if _, err := tr.Execute(context.Background(), nil, tc, "start_task", `{"type":"baking","description":"Bake tarts","duration":20,"where":"sweets_club_room"}`); err == nil || called {
 		t.Fatalf("expected non-enum type rejected; err=%v called=%v", err, called)
 	}
+	// Missing afterwards rejected (required 1:1 with kazusa-ref desires/register.ts:104).
+	if _, err := tr.Execute(context.Background(), nil, tc, "start_task", `{"type":"having fun","description":"Bake tarts","duration":20,"where":"sweets_club_room"}`); err == nil || called {
+		t.Fatalf("expected missing afterwards rejected; err=%v called=%v", err, called)
+	}
 	// Valid args pass through to handler.
-	if out, err := tr.Execute(context.Background(), nil, tc, "start_task", `{"type":"having fun","description":"Bake tarts","duration":20,"where":"sweets_club_room"}`); err != nil || !called || out != "ok" {
+	if out, err := tr.Execute(context.Background(), nil, tc, "start_task", `{"type":"having fun","description":"Bake tarts","duration":20,"where":"sweets_club_room","afterwards":{"stimulation":"low→full"}}`); err != nil || !called || out != "ok" {
 		t.Fatalf("expected valid start_task to succeed; out=%q err=%v called=%v", out, err, called)
 	}
 }

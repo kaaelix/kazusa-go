@@ -1,6 +1,7 @@
 package desires
 
 import (
+	"fmt"
 	"math"
 	"strings"
 )
@@ -329,4 +330,68 @@ func DelayAfterwardsParameter() map[string]any {
 		"type":                 "object",
 		"additionalProperties": map[string]any{"type": "string"},
 	}
+}
+
+// ParseAfterwards validates `start_task`/`delay_task`'s `afterwards` object against
+// the catalog and state levels (mirroring `desires/register.ts:108-122`).
+// Returns a map of desire name -> target state name for desires that actually change.
+func ParseAfterwards(cfg Config, raw any) (map[string]string, error) {
+	validDesires := make(map[string]bool, len(cfg.Catalog))
+	desireNames := make([]string, 0, len(cfg.Catalog))
+	for _, d := range cfg.Catalog {
+		validDesires[d.Name] = true
+		desireNames = append(desireNames, d.Name)
+	}
+	validStates := make(map[string]bool, len(cfg.States))
+	stateNames := make([]string, 0, len(cfg.States))
+	for _, s := range cfg.States {
+		validStates[s.Name] = true
+		stateNames = append(stateNames, s.Name)
+	}
+	effRaw, ok := raw.(map[string]any)
+	if !ok || effRaw == nil {
+		return nil, fmt.Errorf(
+			"invalid afterwards: expected object mapping desire names (%s) to \"<current>→<afterwards>\" transitions using levels [%s] (or {} if none change)",
+			strings.Join(desireNames, ", "),
+			strings.Join(stateNames, ", "),
+		)
+	}
+	targets := make(map[string]string)
+	for k, v := range effRaw {
+		name := strings.TrimSpace(k)
+		if !validDesires[name] {
+			return nil, fmt.Errorf(
+				"invalid afterwards: unknown desire %q (valid desires: %s)",
+				k, strings.Join(desireNames, ", "),
+			)
+		}
+		sv, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf(
+				"invalid afterwards: %q must be a \"<current>→<afterwards>\" string using levels [%s]",
+				name, strings.Join(stateNames, ", "),
+			)
+		}
+		norm := strings.TrimSpace(strings.ReplaceAll(sv, "->", arrow))
+		idx := strings.Index(norm, arrow)
+		if idx <= 0 {
+			return nil, fmt.Errorf(
+				"invalid afterwards: %q=%q must be a \"<current>→<afterwards>\" transition using levels [%s] (e.g. \"low→full\")",
+				name, sv, strings.Join(stateNames, ", "),
+			)
+		}
+		from := strings.TrimSpace(norm[:idx])
+		to := strings.TrimSpace(norm[idx+len(arrow):])
+		if !validStates[from] || !validStates[to] {
+			return nil, fmt.Errorf(
+				"invalid afterwards: %q=%q uses invalid level (valid levels, lowest first: %s; e.g. \"depleted→full\")",
+				name, sv, strings.Join(stateNames, ", "),
+			)
+		}
+		if from == to {
+			continue
+		}
+		targets[name] = to
+	}
+	return targets, nil
 }

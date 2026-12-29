@@ -160,6 +160,7 @@ describe("Full End-to-End Live LLM Lifecycle, Huddle Floor, Sleep Consolidation 
                   description: "Deep restorative sleep for the night",
                   duration: 240,
                   where: "cafe",
+                  afterwards: { energy: "low→full" },
                 }),
               },
             }],

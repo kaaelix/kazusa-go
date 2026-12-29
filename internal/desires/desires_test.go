@@ -143,4 +143,34 @@ func TestDesiresParity(t *testing.T) {
 			t.Fatalf("unexpected delay param: %+v", dp)
 		}
 	})
+
+	t.Run("ParseAfterwards validates keys, transitions, and unchanged values", func(t *testing.T) {
+		if _, err := ParseAfterwards(cfg, nil); err == nil {
+			t.Fatal("expected nil afterwards to fail")
+		}
+		if _, err := ParseAfterwards(cfg, map[string]any{"hunger": "low→full"}); err == nil {
+			t.Fatal("expected unknown desire key to fail")
+		}
+		if _, err := ParseAfterwards(cfg, map[string]any{"satiety": "satisfied"}); err == nil {
+			t.Fatal("expected non-transition value to fail")
+		}
+		if _, err := ParseAfterwards(cfg, map[string]any{"satiety": "depleted→recovered"}); err == nil {
+			t.Fatal("expected invalid target level to fail")
+		}
+		empty, err := ParseAfterwards(cfg, map[string]any{})
+		if err != nil || len(empty) != 0 {
+			t.Fatalf("expected empty object valid, got %v err=%v", empty, err)
+		}
+		got, err := ParseAfterwards(cfg, map[string]any{
+			"satiety": "depleted->full",
+			"energy":  "low→fine",
+			"social":  "fine→fine",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got["satiety"] != "full" || got["energy"] != "fine" || len(got) != 2 {
+			t.Fatalf("unexpected parsed targets: %+v", got)
+		}
+	})
 }
