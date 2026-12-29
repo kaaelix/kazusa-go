@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
@@ -142,6 +144,211 @@ func (s *Server) initPerceptionWiring() {
 		EvaluateDecision: func(ctx context.Context, req perception.DecisionRequest) perception.DecisionResult {
 			return s.evaluatePerceptionDecision(ctx, req)
 		},
+		Confirm: func(agentID string, item perception.PendingItem) (string, bool) {
+			if !item.Foreseen {
+				return item.Text, true
+			}
+			// Support canonical `sighting|<kind>|<subject>|<place>|<at>[|<between>]` (`location/register.ts:796-930`)
+			// as well as legacy `sight:<observer>:<subject>:<at>`.
+			var kind, subjID, placeID, betweenID string
+			if strings.HasPrefix(item.ID, "sighting|") {
+				parts := strings.Split(item.ID, "|")
+				if len(parts) < 5 {
+					return "", false
+				}
+				kind, subjID, placeID = parts[1], parts[2], parts[3]
+				if len(parts) >= 6 {
+					betweenID = parts[5]
+				}
+			} else if strings.HasPrefix(item.ID, "sight:") {
+				parts := strings.Split(item.ID, ":")
+				if len(parts) < 3 {
+					return "", false
+				}
+				kind, subjID = "cross", parts[2]
+			} else {
+				return item.Text, true
+			}
+			if s.stage != nil && (!s.stage.IsOnstage(agentID) || !s.stage.IsOnstage(subjID)) {
+				return "", false
+			}
+			at := item.Timestamp
+			if at <= 0 {
+				at = s.currentSimMS()
+			}
+			loadLoc := func(id string) (location.LocationRecord, bool) {
+				var rec location.LocationRecord
+				if s.store.GetAgentJSON(id, "location", &rec) && (rec.PlaceID != "" || rec.Trip != nil) {
+					return rec, true
+				}
+				if c, ok := s.store.GetCharacter(id); ok && c.Location != "" {
+					return location.LocationRecord{PlaceID: c.Location, Since: 0}, true
+				}
+				return location.LocationRecord{}, false
+			}
+			obsLoc, okObs := loadLoc(agentID)
+			subjLoc, okSubj := loadLoc(subjID)
+			if !okObs || !okSubj {
+				return "", false
+			}
+			nearAt := func(rec location.LocationRecord) (pid string, passing bool, fromID, towardID string) {
+				pos := location.PositionAt(rec, at)
+				if pos.Kind == "at" {
+					return pos.PlaceID, false, "", ""
+				}
+				pid = pos.Near
+				if pos.Trip != nil {
+					for _, leg := range pos.Trip.Legs {
+						if leg.At <= at {
+							fromID = leg.PlaceID
+						} else if towardID == "" {
+							towardID = leg.PlaceID
+						}
+					}
+				}
+				return pid, true, fromID, towardID
+			}
+			obsPlace, obsPassing, obsFrom, obsToward := nearAt(obsLoc)
+			subjPlace, subjPassing, subjFrom, subjToward := nearAt(subjLoc)
+			if kind == "meet" && betweenID != "" {
+				ends := map[string]bool{placeID: true, betweenID: true}
+				if !obsPassing || !subjPassing || !ends[obsFrom] || !ends[obsToward] || subjFrom != obsToward || subjToward != obsFrom {
+					return "", false
+				}
+			} else if placeID != "" {
+				if obsPlace != placeID || subjPlace != placeID {
+					return "", false
+				}
+			} else if obsPlace == "" || obsPlace != subjPlace {
+				return "", false
+			}
+			// Match location/register.ts:843-866: group huddle members on arrive/cross, suppress self-huddle.
+			present := []string{subjID}
+			inGroupHuddle := false
+			if kind != "comes" && betweenID == "" && s.msgSvc != nil && obsPlace != "" {
+				for _, h := range s.msgSvc.HuddlesAt(obsPlace) {
+					hasSubj := false
+					hasObs := false
+					for _, m := range h.Members {
+						if m == subjID {
+							hasSubj = true
+						}
+						if m == agentID {
+							hasObs = true
+						}
+					}
+					if !hasSubj {
+						continue
+					}
+					if hasObs {
+						return "", false
+					}
+					var hPresent []string
+					for _, m := range h.Members {
+						if mRec, ok := loadLoc(m); ok {
+							if mp, _, _, _ := nearAt(mRec); mp == obsPlace {
+								hPresent = append(hPresent, m)
+							}
+						}
+					}
+					sort.Strings(hPresent)
+					if len(hPresent) > 0 {
+						if hPresent[0] != subjID {
+							return "", false
+						}
+						present = hPresent
+						inGroupHuddle = len(hPresent) > 1
+					}
+					break
+				}
+			}
+			// Deduplicate against already-noticed occupants when stationary (`location/register.ts:863-866`).
+			if !obsPassing {
+				noticedSet := make(map[string]bool, len(obsLoc.Noticed))
+				for _, nid := range obsLoc.Noticed {
+					noticedSet[nid] = true
+				}
+				allNoticed := true
+				for _, pid := range present {
+					if !noticedSet[pid] {
+						allNoticed = false
+						break
+					}
+				}
+				if allNoticed {
+					return "", false
+				}
+			}
+			fm := s.ensureFullMap()
+			placeName := func(pid string) string {
+				if pid == "" {
+					return ""
+				}
+				if fm != nil {
+					if p, ok := fm.Places[pid]; ok && p.Name != "" {
+						return p.Name
+					}
+				}
+				return pid
+			}
+			actorLabel := func(id string) string {
+				n := s.actorName(id)
+				if n == "" || n == id {
+					return "`" + id + "`"
+				}
+				return fmt.Sprintf("%s `%s`", n, id)
+			}
+			labels := make([]string, len(present))
+			for i, id := range present {
+				labels[i] = actorLabel(id)
+			}
+			whoLabel := labels[0]
+			if len(labels) > 1 {
+				whoLabel = strings.Join(labels[:len(labels)-1], ", ") + " and " + labels[len(labels)-1]
+			}
+			if inGroupHuddle {
+				whoLabel += ", talking"
+			}
+			passesWord := "passes"
+			if len(present) > 1 {
+				passesWord = "pass"
+			}
+			pName := placeName(obsPlace)
+			var text string
+			switch {
+			case kind == "meet" && betweenID != "":
+				text = fmt.Sprintf("On the way between %s and %s, you pass %s going the other way.", placeName(placeID), placeName(betweenID), whoLabel)
+			case kind == "comes":
+				text = fmt.Sprintf("%s comes in.", actorLabel(subjID))
+			case kind == "arrive":
+				text = fmt.Sprintf("You see %s here.", whoLabel)
+			case !obsPassing:
+				tw := placeName(subjToward)
+				if tw != "" {
+					text = fmt.Sprintf("%s %s through %s, heading toward %s.", whoLabel, passesWord, pName, tw)
+				} else {
+					text = fmt.Sprintf("%s %s through %s.", whoLabel, passesWord, pName)
+				}
+			case subjPassing:
+				text = fmt.Sprintf("On your way through %s, you notice %s passing too.", pName, whoLabel)
+			default:
+				text = fmt.Sprintf("On your way through %s, you notice %s there.", pName, whoLabel)
+			}
+			if !obsPassing && !subjPassing {
+				seen := make(map[string]bool, len(obsLoc.Noticed))
+				for _, nid := range obsLoc.Noticed {
+					seen[nid] = true
+				}
+				for _, pid := range present {
+					if !seen[pid] {
+						seen[pid] = true
+						obsLoc.Noticed = append(obsLoc.Noticed, pid)
+					}
+				}
+				_ = s.store.SetAgentJSON(agentID, "location", obsLoc)
+			}
+			return text, true
+		},
 	})
 	p.SetDeliver(func(d perception.Delivery) error {
 		bURL, key, mdl := s.loadLLMConfig("")
@@ -149,6 +356,8 @@ func (s *Server) initPerceptionWiring() {
 			return fmt.Errorf("llm unavailable")
 		}
 		if s.turnQ != nil && s.turnQ.isTurnActive(d.AgentID) {
+			// Release ps.Active, ps.CurrentRunID, and BrainSlot instead of leaking them.
+			p.Ended(d.AgentID, d.ID, false)
 			return nil
 		}
 		cid := "tasks:" + d.AgentID

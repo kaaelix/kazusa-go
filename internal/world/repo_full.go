@@ -192,3 +192,49 @@ func LeaveSent(git GitBinary, repoDir string) {
 		_, _ = git.RunRepoGit(repoDir, "update-ref", "-d", ref)
 	}
 }
+
+// DownloadedRelease mirrors `downloadedRelease` in `world/repo.ts:621-632`.
+func DownloadedRelease(git GitBinary, repoDir string) *DownloadedReleaseInfo {
+	rels := ReleasesHere(git, repoDir, RefReleased)
+	if len(rels) == 0 {
+		rels = ReleasesHere(git, repoDir, "refs/tags/")
+	}
+	if len(rels) == 0 {
+		return nil
+	}
+	newest := rels[0]
+	head := CommitOf(git, repoDir, PlayBranch)
+	if head != "" && ContainsCommit(git, repoDir, head, newest.Commit) {
+		return nil
+	}
+	info := &DownloadedReleaseInfo{RepoRelease: newest}
+	if out, err := git.RunRepoGit(repoDir, "for-each-ref", "--format=%(contents)", RefReleased+newest.Tag); err == nil {
+		info.Notes = strings.TrimSpace(string(out))
+	}
+	if info.Notes == "" {
+		if out, err := git.RunRepoGit(repoDir, "tag", "-l", "--format=%(contents)", newest.Tag); err == nil {
+			info.Notes = strings.TrimSpace(string(out))
+		}
+	}
+	if out, err := git.RunRepoGit(repoDir, "log", "-1", "--format=%cI", newest.Commit); err == nil {
+		info.Date = strings.TrimSpace(string(out))
+	}
+	if origin := OriginOf(git, repoDir); origin != "" {
+		info.URL = ReleasePage(origin, newest.Tag)
+	}
+	return info
+}
+
+// VersionOf mirrors `versionOf` in `world/repo.ts:635-644`.
+func VersionOf(git GitBinary, repoDir string) string {
+	if rels := ReleasesHere(git, repoDir, RefReleased, "--points-at="+PlayBranch); len(rels) > 0 {
+		return rels[0].Version
+	}
+	if out, err := git.RunRepoGit(repoDir, "describe", "--tags", "--exact-match", PlayBranch); err == nil {
+		tag := strings.TrimSpace(string(out))
+		if ReleaseTagRe.MatchString(tag) {
+			return strings.TrimPrefix(tag, "v")
+		}
+	}
+	return ""
+}

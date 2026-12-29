@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
@@ -106,6 +108,29 @@ func (s *Server) ensureFullMap() *location.FullWorldMap {
 	return s.fullMap
 }
 
+func (s *Server) invalidateFullMap() {
+	s.fullMapMu.Lock()
+	s.fullMap = nil
+	s.fullMapMu.Unlock()
+}
+
+func (s *Server) allWorkspaceDirs() []string {
+	if s.workspacesDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(s.workspacesDir)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			out = append(out, filepath.Join(s.workspacesDir, e.Name()))
+		}
+	}
+	return out
+}
+
 func (s *Server) initTaskWakes() {
 	if s.taskWakes != nil {
 		return
@@ -126,8 +151,97 @@ func (s *Server) initTaskWakes() {
 	)
 }
 
+func (s *Server) initArrivalWakes() {
+	if s.arrivalWakes != nil {
+		return
+	}
+	// Match location/register.ts:370-380: a walk over to do something settles when it arrives
+	// on a timer of its own, without waking a check-in turn while the activity continues.
+	s.arrivalWakes = taskman.NewWakeSchedule(
+		func() int64 { return s.currentSimMS() },
+		func() float64 {
+			if s.clk != nil {
+				return s.clk.Now().Speed
+			}
+			_, sp, _ := s.world.State()
+			return sp
+		},
+		func(agentID string) {
+			go func() {
+				s.settleTripArrival(agentID, s.currentSimMS())
+			}()
+		},
+		30_000,
+	)
+}
+
+func (s *Server) scheduleTripArrival(agentID string, arriveAt *int64) {
+	if agentID == "" {
+		return
+	}
+	s.initArrivalWakes()
+	s.arrivalWakes.Set(agentID, arriveAt)
+}
+
+func (s *Server) settleTripArrival(agentID string, nowMS int64) string {
+	if s.store == nil || agentID == "" {
+		return ""
+	}
+	var locRec location.LocationRecord
+	if !s.store.GetAgentJSON(agentID, "location", &locRec) || locRec.Trip == nil {
+		return ""
+	}
+	fm := s.ensureFullMap()
+	if fm == nil {
+		return ""
+	}
+	arr, ok := location.Arrive(fm, locRec, nowMS)
+	if !ok {
+		return ""
+	}
+	_ = s.store.SetAgentJSON(agentID, "location", arr.Record)
+	_ = s.store.MoveCharacter(agentID, arr.Record.PlaceID)
+	if s.arrivalWakes != nil {
+		s.arrivalWakes.Set(agentID, nil)
+	}
+	s.world.Broadcast("arrive", []string{agentID}, map[string]any{
+		"placeId": arr.Record.PlaceID,
+		"seq":     journalSeq(nowMS, "location.arrived", []string{agentID}, map[string]any{"placeId": arr.Record.PlaceID}),
+	})
+	s.appendTaskLedger(agentID, arr.Note, nowMS, "location.arrived", map[string]any{"placeId": arr.Record.PlaceID})
+	// Emit `arrive` / `comes` / crossing encounter moments (`location/register.ts:713-773`).
+	s.onLocationMoved(agentID, arr.Record, "", arr.Record.Since)
+	return arr.Note
+}
+
+func (s *Server) syncAllArrivalWakes() {
+	s.initArrivalWakes()
+	if s.store == nil {
+		return
+	}
+	nowMS := s.currentSimMS()
+	for _, id := range s.store.ListAgentIDs("location") {
+		if s.stage != nil && !s.stage.IsAIControlled(id) {
+			s.arrivalWakes.Set(id, nil)
+			continue
+		}
+		var locRec location.LocationRecord
+		if !s.store.GetAgentJSON(id, "location", &locRec) || locRec.Trip == nil {
+			s.arrivalWakes.Set(id, nil)
+			continue
+		}
+		if locRec.Trip.ArriveAt <= nowMS {
+			s.settleTripArrival(id, nowMS)
+			continue
+		}
+		arrAt := locRec.Trip.ArriveAt
+		s.arrivalWakes.Set(id, &arrAt)
+	}
+}
+
 func (s *Server) syncAllTaskWakes() {
 	s.initTaskWakes()
+	s.syncAllArrivalWakes()
 	nowMS := s.currentSimMS()
 	for _, id := range s.store.ListAgentIDs("task") {
 		var t taskman.ActiveTask
@@ -152,23 +266,8 @@ func (s *Server) syncAllTaskWakes() {
 
 func (s *Server) onTaskWakeFired(agentID string) {
 	nowMS := s.currentSimMS()
-	var note string
 	// Settle any arrived trip via location.Arrive (`index.ts:522-540`).
-	var locRec location.LocationRecord
-	if s.store.GetAgentJSON(agentID, "location", &locRec) && locRec.Trip != nil {
-		if fm := s.ensureFullMap(); fm != nil {
-			if arr, ok := location.Arrive(fm, locRec, nowMS); ok {
-				_ = s.store.SetAgentJSON(agentID, "location", arr.Record)
-				_ = s.store.MoveCharacter(agentID, arr.Record.PlaceID)
-				note = arr.Note
-				s.world.Broadcast("arrive", []string{agentID}, map[string]any{
-					"placeId": arr.Record.PlaceID,
-					"seq":     journalSeq(nowMS, "location.arrived", []string{agentID}, map[string]any{"placeId": arr.Record.PlaceID}),
-				})
-				s.appendTaskLedger(agentID, arr.Note, nowMS, "location.arrived", map[string]any{"placeId": arr.Record.PlaceID})
-			}
-		}
-	}
+	note := s.settleTripArrival(agentID, nowMS)
 	var t taskman.ActiveTask
 	if s.store.GetAgentJSON(agentID, "task", &t) && t.ID != "" && t.IsFinished(nowMS) {
 		// Matches perception/perception.ts:787 (deterministic task-deadline:${task.id}:${task.endAt}):
@@ -190,9 +289,19 @@ func (s *Server) onTaskWakeFired(agentID string) {
 			_ = s.store.SetAgentJSON(agentID, "desires", settled)
 		}
 		if t.Type == taskman.CatSleeping && (s.stage == nil || s.stage.IsAIControlled(agentID)) {
+			// Skip legacy runSleepConsolidation if SleepService already handled bedtime consolidation for this sleep task.
+			sleepAlreadyRan := false
+			if s.sleepSvc != nil {
+				for _, sr := range s.sleepSvc.Runs(agentID) {
+					if sr.At >= t.StartedAtMS {
+						sleepAlreadyRan = true
+						break
+					}
+				}
+			}
 			var lastSleep string
 			_ = s.store.GetAgentJSON(agentID, "last_sleep_consolidated", &lastSleep)
-			if lastSleep != t.ID {
+			if !sleepAlreadyRan && lastSleep != t.ID {
 				_ = s.store.SetAgentJSON(agentID, "last_sleep_consolidated", t.ID)
 				go func(id string, at int64) {
 					_, _ = s.runSleepConsolidation(context.Background(), id, at)
@@ -289,30 +398,211 @@ func (s *Server) runIdleSupervisorTick() []string {
 				prompt = "You have no active activity right now. Decide what you want to do next: start an activity or travel (`start_task`), message someone (`send_message`), speak aloud (`speak`), or start a group (`create_group`)."
 			}
 			s.perception.IdleWake(agentID, prompt)
+			// Drain dispatches once through perception_wire's deliver callback; never spawn a second concurrent turn.
 			_ = s.perception.Drain(agentID)
-			bURL, key, mdl := s.loadLLMConfig("")
-			if bURL != "" && mdl != "" && s.llm != nil {
-				nowMS := s.currentSimMS()
-				go s.runCharacterTurn("tasks:"+agentID, agentID, fmt.Sprintf("idle-%s-%d", agentID, time.Now().UnixNano()), prompt, bURL, key, mdl, nowMS, false, false)
-			}
 		},
 		MaxAgentsPerTick: 2,
 	})
 }
 
-// checkEncounters uses `location.Crossings` to detect sightings when a character starts a trip.
-func (s *Server) checkEncounters(moverID string, moverRec location.LocationRecord, nowMS int64) int {
-	if s.perception == nil || moverRec.Trip == nil {
+// onLocationMoved mirrors `moved()` + `leave()` + `sight()` in kazusa-ref `location/register.ts:610-773`.
+// Handles departure notices (to anyone who noticed them), `arrive` / `comes` sightings, and mid-trip `cross` / `meet` crossings.
+func (s *Server) onLocationMoved(who string, current location.LocationRecord, before string, at int64) int {
+	if s.store == nil || who == "" {
 		return 0
 	}
-	chars, _ := s.store.ListCharacters()
-	windowMS := moverRec.Trip.ArriveAt - nowMS
-	if windowMS < 60_000 {
-		windowMS = 60_000
+	fm := s.ensureFullMap()
+	placeName := func(pid string) string {
+		if pid == "" {
+			return ""
+		}
+		if fm != nil {
+			if p, ok := fm.Places[pid]; ok && p.Name != "" {
+				return p.Name
+			}
+		}
+		if s.worldMap != nil {
+			return s.worldMap.PlaceLabel(pid)
+		}
+		return pid
 	}
+	actorLabel := func(id string) string {
+		n := s.actorName(id)
+		if n == "" || n == id {
+			return "`" + id + "`"
+		}
+		return fmt.Sprintf("%s `%s`", n, id)
+	}
+	pos := location.PositionAt(current, at)
+	after := ""
+	if pos.Kind == "at" {
+		after = pos.PlaceID
+	}
+	towardID := after
+	if pos.Kind == "traveling" && pos.Trip != nil {
+		for _, leg := range pos.Trip.Legs {
+			if leg.At > at {
+				towardID = leg.PlaceID
+				break
+			}
+		}
+	}
+	toward := placeName(towardID)
+	chars, _ := s.store.ListCharacters()
+	occupantsAt := func(pid string) []string {
+		var out []string
+		for _, c := range chars {
+			if s.stage != nil && !s.stage.IsOnstage(c.ID) {
+				continue
+			}
+			var r location.LocationRecord
+			if s.store.GetAgentJSON(c.ID, "location", &r) {
+				p := location.PositionAt(r, at)
+				if p.Kind == "at" && p.PlaceID == pid {
+					out = append(out, c.ID)
+				}
+			} else if c.Location == pid {
+				out = append(out, c.ID)
+			}
+		}
+		return out
+	}
+	sight := func(observer, kind, subject, placeID string, when int64, between string) {
+		if s.perception == nil || observer == "" || subject == "" || observer == subject {
+			return
+		}
+		if s.stage != nil && !s.stage.IsAIControlled(observer) {
+			return
+		}
+		idParts := []string{"sighting", kind, subject, placeID, fmt.Sprintf("%d", when)}
+		if between != "" {
+			idParts = append(idParts, between)
+		}
+		s.perception.Receive(observer, perception.PendingItem{
+			ID:         strings.Join(idParts, "|"),
+			SessionKey: "agent:" + observer + ":tasks",
+			Sender:     subject,
+			SenderName: s.actorName(subject),
+			Text:       actorLabel(subject) + " is here.",
+			Timestamp:  when,
+			Foreseen:   true,
+		})
+	}
+
 	count := 0
+	// 1. Departure: notify anyone who noticed `who` at `before` (and isn't in the same huddle), then leave huddles.
+	if before != "" && before != after {
+		huddled := make(map[string]bool)
+		if s.msgSvc != nil {
+			for _, h := range s.msgSvc.HuddlesAt(before) {
+				inThis := false
+				for _, m := range h.Members {
+					if m == who {
+						inThis = true
+						break
+					}
+				}
+				if inThis {
+					for _, m := range h.Members {
+						huddled[m] = true
+					}
+				}
+			}
+		}
+		for _, other := range occupantsAt(before) {
+			if other == who {
+				continue
+			}
+			var oRec location.LocationRecord
+			if !s.store.GetAgentJSON(other, "location", &oRec) {
+				continue
+			}
+			noticed := false
+			nextNoticed := make([]string, 0, len(oRec.Noticed))
+			for _, nid := range oRec.Noticed {
+				if nid == who {
+					noticed = true
+				} else {
+					nextNoticed = append(nextNoticed, nid)
+				}
+			}
+			if !noticed {
+				continue
+			}
+			oRec.Noticed = nextNoticed
+			_ = s.store.SetAgentJSON(other, "location", oRec)
+			if huddled[other] || s.perception == nil || (s.stage != nil && !s.stage.IsAIControlled(other)) {
+				continue
+			}
+			txt := actorLabel(who) + " has left."
+			if toward != "" {
+				txt = fmt.Sprintf("%s has left, heading toward %s.", actorLabel(who), toward)
+			}
+			s.perception.Receive(other, perception.PendingItem{
+				ID:         fmt.Sprintf("departure|%s|%s|%d", who, before, at),
+				SessionKey: "agent:" + other + ":tasks",
+				Sender:     who,
+				SenderName: s.actorName(who),
+				Text:       txt,
+				Timestamp:  at,
+			})
+			count++
+		}
+		if s.msgSvc != nil {
+			s.msgSvc.LeavePlace(who, before, toward, at)
+		}
+	}
+
+	// 2. Arrival: `arrive` (observer walks in on occupants / huddles) + `comes` (occupants notice newcomer).
+	if after != "" && after != before {
+		others := make([]string, 0)
+		otherSet := make(map[string]bool)
+		for _, id := range occupantsAt(after) {
+			if id != who {
+				others = append(others, id)
+				otherSet[id] = true
+			}
+		}
+		inHuddle := make(map[string]bool)
+		if s.msgSvc != nil {
+			for _, h := range s.msgSvc.HuddlesAt(after) {
+				var present []string
+				for _, m := range h.Members {
+					if otherSet[m] {
+						inHuddle[m] = true
+						present = append(present, m)
+					}
+				}
+				if len(present) > 0 {
+					first := present[0]
+					for _, p := range present[1:] {
+						if p < first {
+							first = p
+						}
+					}
+					sight(who, "arrive", first, after, at, "")
+					count++
+				}
+			}
+		}
+		for _, other := range others {
+			if !inHuddle[other] {
+				sight(who, "arrive", other, after, at, "")
+				count++
+			}
+			sight(other, "comes", who, after, at, "")
+			count++
+		}
+	}
+
+	// 3. Foreseen trip crossings (`cross` / `meet`) — check whenever either actor has a trip (`location/register.ts:749-772`).
+	from := at
+	if cur := s.currentSimMS(); cur > from {
+		from = cur
+	}
+	const windowMS int64 = 5 * 60_000
 	for _, c := range chars {
-		if c.ID == moverID || (s.stage != nil && !s.stage.IsOnstage(c.ID)) {
+		if c.ID == who || (s.stage != nil && !s.stage.IsOnstage(c.ID)) {
 			continue
 		}
 		var otherRec location.LocationRecord
@@ -322,29 +612,50 @@ func (s *Server) checkEncounters(moverID string, moverRec location.LocationRecor
 			}
 			otherRec = location.LocationRecord{PlaceID: c.Location, Since: 0}
 		}
-		crossings := location.Crossings(
-			location.ActorLocation{ID: moverID, Record: moverRec},
+		if current.Trip == nil && otherRec.Trip == nil {
+			continue
+		}
+		for _, cr := range location.Crossings(
+			location.ActorLocation{ID: who, Record: current},
 			location.ActorLocation{ID: c.ID, Record: otherRec},
-			nowMS,
+			from,
 			windowMS,
-		)
-		for _, cr := range crossings {
+		) {
 			if cr.Observer == "" || cr.Subject == "" {
 				continue
 			}
-			txt := fmt.Sprintf("You noticed %s near %s.", s.actorName(cr.Subject), cr.PlaceID)
-			s.perception.Receive(cr.Observer, perception.PendingItem{
-				ID:         fmt.Sprintf("sight:%s:%s:%d", cr.Observer, cr.Subject, cr.At),
-				SessionKey: "agent:" + cr.Observer + ":tasks",
-				Sender:     "location",
-				Text:       txt,
-				Timestamp:  cr.At,
-				Foreseen:   true,
-			})
+			kind := "cross"
+			if cr.Between != "" {
+				kind = "meet"
+			}
+			sight(cr.Observer, kind, cr.Subject, cr.PlaceID, cr.At, cr.Between)
 			count++
 		}
 	}
+	// Trigger non-blocking drain for immediate arrival/comes/departure stimuli when clock is running.
+	if s.perception != nil && count > 0 {
+		if after != "" && after != before {
+			go func(id string) { _ = s.perception.Drain(id) }(who)
+			for _, other := range occupantsAt(after) {
+				if other != who {
+					go func(id string) { _ = s.perception.Drain(id) }(other)
+				}
+			}
+		}
+		if before != "" && before != after {
+			for _, other := range occupantsAt(before) {
+				if other != who {
+					go func(id string) { _ = s.perception.Drain(id) }(other)
+				}
+			}
+		}
+	}
 	return count
+}
+
+// checkEncounters retains backward compatibility for callers expecting trip crossing checks.
+func (s *Server) checkEncounters(moverID string, moverRec location.LocationRecord, nowMS int64) int {
+	return s.onLocationMoved(moverID, moverRec, "", nowMS)
 }
 
 // settlePlayerTakeover mirrors `playControl` when a person takes over a character (`index.ts:660-685`).
@@ -361,11 +672,17 @@ func (s *Server) settlePlayerTakeover(id string, atMS int64) {
 	if s.taskWakes != nil {
 		s.taskWakes.Set(id, nil)
 	}
+	if s.arrivalWakes != nil {
+		s.arrivalWakes.Set(id, nil)
+	}
 	// Matches index.ts:674 (`location.halt(id)`): settle any in-progress trip at current near place.
 	var locRec location.LocationRecord
 	if s.store.GetAgentJSON(id, "location", &locRec) && locRec.Trip != nil {
 		pos := location.PositionAt(locRec, atMS)
 		placeID := pos.PlaceID
+		if placeID == "" {
+			placeID = pos.Near
+		}
 		if placeID == "" {
 			placeID = locRec.PlaceID
 		}
@@ -398,7 +715,11 @@ func (s *Server) settlePlayerTakeover(id string, atMS int64) {
 		desPtr = &desRec
 	}
 	settled := desires.AnchorAt(desires.DefaultConfig(), desPtr, atMS)
+	settled.Effects = nil
 	_ = s.store.SetAgentJSON(id, "desires", settled)
+	if s.world != nil {
+		s.world.Broadcast("desires", []string{id}, map[string]any{"characterId": id, "record": settled})
+	}
 }
 
 // handBackCharacter mirrors `createHandBack` + `desires.resume` when a person releases a character (`index.ts:682-693`).
@@ -463,12 +784,21 @@ func (s *Server) handBackCharacter(id string, sinceMS, nowMS int64) {
 			}
 		},
 		LookBack: func(cid, lines string) {
+			// Match index.ts:685-692 & memory/sleep.ts:907-921: open a review night + deliver look-back turn.
+			msg := "While someone else guided you:\n" + lines
+			if sleepSvc := s.ensureSleepService(); sleepSvc != nil {
+				if night := sleepSvc.BeginManualNight(cid, true); night != nil {
+					if offer := sleepSvc.BuildOffer(cid, night, lines); offer != "" {
+						msg = msg + "\n\n" + offer
+					}
+				}
+			}
 			if s.perception != nil {
 				s.perception.Receive(cid, perception.PendingItem{
 					ID:         fmt.Sprintf("handback:%s:%d", cid, nowMS),
 					SessionKey: "agent:" + cid + ":tasks",
 					Sender:     "kazusa:stage",
-					Text:       "While someone else guided you:\n" + lines,
+					Text:       msg,
 					Timestamp:  nowMS,
 					Idle:       true,
 				})
@@ -565,13 +895,51 @@ func (s *Server) judgeLocationFeasibility(ctx context.Context, charID, from, to,
 	return location.DecideJudgment(word, location.DefaultLikelihoodProbabilities, seed, "model", low)
 }
 
-// statsSituationFor renders formatted own & pair stats via `stats.StatsTextFull` (`stats/stats.ts`).
-func (s *Server) statsSituationFor(charID string, here []string) string {
+// characterOutfits lists a character's non-usual outfit portraits (sorted) for `stats.StatsOf`.
+func (s *Server) characterOutfits(id string) []stats.ChoiceValue {
+	ws := s.safeWorkspaceDir(id)
+	if ws == "" {
+		return nil
+	}
+	m := scene.ReadPortraits(ws)
+	seen := map[string]bool{}
+	for _, pf := range m.Portraits {
+		if pf.Outfit != "" {
+			seen[pf.Outfit] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(seen))
+	for k := range seen {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	out := make([]stats.ChoiceValue, 0, len(names))
+	for _, k := range names {
+		out = append(out, stats.ChoiceValue{Name: k})
+	}
+	return out
+}
+
+// statsCatalogFor returns a character's effective stat catalog (world `shared/stats.json` + their outfits),
+// matching `statsOf(file.read(), { outfits })` in `kazusa-ref/src/stats/register.ts:200-201`.
+func (s *Server) statsCatalogFor(charID string) []stats.StatDef {
 	statsPath := filepath.Join(s.cfg.DataDir, "shared", "stats.json")
 	if s.wikiDir != "" {
 		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
 	}
 	cat := stats.NewCatalogFile(statsPath, nil).Read()
+	if charID == "" {
+		return cat
+	}
+	return stats.StatsOf(cat, s.characterOutfits(charID))
+}
+
+// statsSituationFor renders formatted own & pair stats via `stats.StatsTextFull` (`stats/stats.ts`).
+func (s *Server) statsSituationFor(charID string, here []string) string {
+	cat := s.statsCatalogFor(charID)
 	if len(cat) == 0 {
 		return ""
 	}

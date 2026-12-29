@@ -673,7 +673,14 @@ func ApplyUpdate(live string, template Tree, plan Plan, base Tree) error {
 	}
 	memoriesIn := func(t Tree) map[string]string {
 		out := make(map[string]string)
-		for f, bid := range t.IDs() {
+		ids := t.IDs()
+		keys := make([]string, 0, len(ids))
+		for f := range ids {
+			keys = append(keys, f)
+		}
+		sort.Strings(keys)
+		for _, f := range keys {
+			bid := ids[f]
 			if strings.HasPrefix(f, "workspaces/") {
 				parts := strings.Split(f, "/")
 				if len(parts) >= 3 && (parts[2] == "wiki" || parts[2] == "MEMORY.md") {

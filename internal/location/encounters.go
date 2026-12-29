@@ -47,7 +47,8 @@ func meeting(mine, theirs stretch, now int64) (at int64, share float64, ok bool)
 	if a <= 0 || b <= 0 {
 		return 0, 0, false
 	}
-	at = int64(math.Round(float64(a*b+mine.from.At*b+theirs.from.At*a) / float64(a+b)))
+	fa, fb := float64(a), float64(b)
+	at = int64(math.Round((fa*fb+float64(mine.from.At)*fb+float64(theirs.from.At)*fa) / (fa + fb)))
 	minStart := mine.from.At
 	if theirs.from.At > minStart {
 		minStart = theirs.from.At

@@ -272,11 +272,49 @@ func (s *MessageStore) Close() error {
 	return s.db.Close()
 }
 
+// SaveChatMeta persists ChatConversation metadata (Title, PlaceID, Joinable, JoinedAt, Members) across restarts.
+func (s *MessageStore) SaveChatMeta(chat ChatConversation) error {
+	b, err := json.Marshal(chat)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`INSERT INTO chat_meta (chat_id, body) VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET body = excluded.body`, chat.ID, string(b))
+	return err
+}
+
+// LoadChatMetas returns all persisted ChatConversation metadata rows.
+func (s *MessageStore) LoadChatMetas() []ChatConversation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT body FROM chat_meta`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []ChatConversation
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) == nil {
+			var c ChatConversation
+			if json.Unmarshal([]byte(raw), &c) == nil && c.ID != "" {
+				out = append(out, c)
+			}
+		}
+	}
+	return out
+}
+
 func (s *MessageStore) initSchema() error {
 	schema := fmt.Sprintf(`
 CREATE TABLE IF NOT EXISTS chats (
 	n INTEGER PRIMARY KEY,
 	chat_id TEXT NOT NULL UNIQUE
+) STRICT;
+CREATE TABLE IF NOT EXISTS chat_meta (
+	chat_id TEXT PRIMARY KEY,
+	body TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS messages (
 	n INTEGER PRIMARY KEY,

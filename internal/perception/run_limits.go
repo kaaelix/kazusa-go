@@ -241,7 +241,7 @@ func (rl *RunLimiter) OnModelStart(runID, callID string) {
 	run.Models[callID] = true
 	run.Thinking[callID] = time.Now()
 	rl.armExpiryLocked(run)
-	if len(run.Models) >= run.Limits.MaxModelCalls {
+	if len(run.Models) > run.Limits.MaxModelCalls {
 		rl.expireLocked(run, itoa64(int64(run.Limits.MaxModelCalls))+" model calls")
 	}
 }

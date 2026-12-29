@@ -522,16 +522,12 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		UseVectors: func(vectors string) {
 			if mi := s.ensureFullMemoryIndex(); mi != nil && vectors != "" {
 				mi.UseVectors(vectors)
+				go s.embedPendingMemoriesAsync()
 			}
 		},
 		Progress: func() memory.EmbeddingProgress {
-			if s.vecStore != nil {
-				modelsList, _ := s.vecStore.Models()
-				total := 0
-				for _, m := range modelsList {
-					total += m.Count
-				}
-				return memory.EmbeddingProgress{Embedded: total, Total: total}
+			if mi := s.ensureFullMemoryIndex(); mi != nil {
+				return mi.EmbeddingProgress()
 			}
 			return memory.EmbeddingProgress{}
 		},

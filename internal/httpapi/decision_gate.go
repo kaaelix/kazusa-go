@@ -319,7 +319,7 @@ func (s *Server) decideSteer(ctx context.Context, charID, chatID, senderName, te
 		s.recordDecisionUsage(charID, s.decisionProviderName(), jevMdl, ju, jerr != nil)
 		if jerr != nil {
 			if !isDecisionTimeoutErr(jerr) {
-				decisionCB.Trip(time.Now(), 30_000)
+				decisionCB.Trip(time.Now(), 0)
 			}
 			return GateVerdict{Choice: "QUEUE_NEXT", Reason: "steer jev call failed: " + jerr.Error()}
 		}
@@ -335,7 +335,7 @@ func (s *Server) decideSteer(ctx context.Context, charID, chatID, senderName, te
 	}, 100)
 	if err != nil {
 		if !isDecisionTimeoutErr(err) {
-			decisionCB.Trip(time.Now(), 30_000)
+			decisionCB.Trip(time.Now(), 0)
 		}
 		return GateVerdict{Choice: "QUEUE_NEXT", Reason: "steer call failed: " + err.Error()}
 	}
@@ -587,9 +587,10 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderName,
 				reason = "timeout"
 			} else if strings.Contains(jerr.Error(), "provider HTTP 5") {
 				reason = "server_error"
-				decisionCB.Trip(time.Now(), 30_000)
+				// Pass retryAfterMS=0 so FailuresToOpen=3 applies instead of tripping on a single transient error.
+				decisionCB.Trip(time.Now(), 0)
 			} else {
-				decisionCB.Trip(time.Now(), 30_000)
+				decisionCB.Trip(time.Now(), 0)
 			}
 			prov := s.decisionProviderName()
 			decisionFailures.Note(charID, &decisions.RunFailure{Error: jerr.Error(), At: time.Now().UnixMilli(), Reason: reason, Provider: prov})
@@ -622,9 +623,9 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderName,
 				reason = "timeout"
 			} else if strings.Contains(err.Error(), "provider HTTP 5") {
 				reason = "server_error"
-				decisionCB.Trip(time.Now(), 30_000)
+				decisionCB.Trip(time.Now(), 0)
 			} else {
-				decisionCB.Trip(time.Now(), 30_000)
+				decisionCB.Trip(time.Now(), 0)
 			}
 			prov := s.decisionProviderName()
 			decisionFailures.Note(charID, &decisions.RunFailure{Error: err.Error(), At: time.Now().UnixMilli(), Reason: reason, Provider: prov})
@@ -637,9 +638,6 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderName,
 			}
 			return GateVerdict{Choice: "RESPOND", Reason: "decision call failed: " + err.Error()}
 		}
-		decisionCB.Success()
-		decisionFailures.Note(charID, nil)
-
 		clean := stripCodeFences(raw)
 		var parsed struct {
 			Need    string `json:"need"`
@@ -650,25 +648,43 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderName,
 			TuneOut bool   `json:"tune_out"`
 			Reason  string `json:"reason"`
 		}
-		if json.Unmarshal([]byte(clean), &parsed) == nil {
-			if v := strings.ToUpper(strings.TrimSpace(parsed.Need)); v != "" {
-				scores["need"] = v
+		uerr := json.Unmarshal([]byte(clean), &parsed)
+		validNeed := map[string]bool{"NOTHING": true, "TALK": true, "ASK": true, "STUCK": true}
+		validPull := map[string]bool{"NONE": true, "SOME": true, "FRIEND": true, "COMPELS": true}
+		validFree := map[string]bool{"NO": true, "PEEK": true, "YES": true}
+		validSpark := map[string]bool{"NO": true, "SOME": true, "STRONG": true}
+		validDuty := map[string]bool{"NO": true, "YES": true}
+		nNeed := strings.ToUpper(strings.TrimSpace(parsed.Need))
+		nPull := strings.ToUpper(strings.TrimSpace(parsed.Pull))
+		nFree := strings.ToUpper(strings.TrimSpace(parsed.Free))
+		nSpark := strings.ToUpper(strings.TrimSpace(parsed.Spark))
+		nDuty := strings.ToUpper(strings.TrimSpace(parsed.Duty))
+		if uerr != nil || !validNeed[nNeed] || !validPull[nPull] || !validFree[nFree] || !validSpark[nSpark] || !validDuty[nDuty] {
+			prov := s.decisionProviderName()
+			decisionFailures.Note(charID, &decisions.RunFailure{
+				Error:    fmt.Sprintf("bad decision JSON answer: %q", clean),
+				At:       time.Now().UnixMilli(),
+				Reason:   "bad_answer",
+				Provider: prov,
+			})
+			if asleep {
+				mins := int(math.Ceil(float64(curTask.EndAtMS-simMS) / 60_000.0))
+				if mins < 1 {
+					mins = 5
+				}
+				return GateVerdict{Choice: "DEFER", DeferMinutes: mins, Asleep: true, Reason: "asleep (invalid decision JSON)"}
 			}
-			if v := strings.ToUpper(strings.TrimSpace(parsed.Pull)); v != "" {
-				scores["pull"] = v
-			}
-			if v := strings.ToUpper(strings.TrimSpace(parsed.Free)); v != "" {
-				scores["free"] = v
-			}
-			if v := strings.ToUpper(strings.TrimSpace(parsed.Spark)); v != "" {
-				scores["spark"] = v
-			}
-			if v := strings.ToUpper(strings.TrimSpace(parsed.Duty)); v != "" {
-				scores["duty"] = v
-			}
-			tuneOut = parsed.TuneOut
-			reasonText = parsed.Reason
+			return GateVerdict{Choice: "RESPOND", Reason: "invalid decision JSON"}
 		}
+		decisionCB.Success()
+		decisionFailures.Note(charID, nil)
+		scores["need"] = nNeed
+		scores["pull"] = nPull
+		scores["free"] = nFree
+		scores["spark"] = nSpark
+		scores["duty"] = nDuty
+		tuneOut = parsed.TuneOut
+		reasonText = parsed.Reason
 	}
 
 	counts := perception.ReplyCounts{

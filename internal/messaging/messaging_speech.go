@@ -397,13 +397,13 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 		if paced && b.Type != "action" {
 			if _, already := m.AcceptedSend(sender, reqID); !already {
 				m.mu.Lock()
-				chat, chatEv, err := m.resolveChatLocked(sender, req, roster)
+				chat, chatEvs, err := m.resolveChatLocked(sender, req, roster)
 				m.mu.Unlock()
 				if err != nil {
 					return SpeechResult{}, err
 				}
-				if chatEv != nil {
-					m.emit(*chatEv)
+				for _, cev := range chatEvs {
+					m.emit(cev)
 				}
 				sk := MakeChatSummary(chat, sender).SessionKey
 				addrSession = sk

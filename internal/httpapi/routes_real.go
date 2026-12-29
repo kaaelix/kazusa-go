@@ -15,6 +15,7 @@ import (
 
 	"github.com/f1yingbanana/kazusa-go/internal/characters"
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
@@ -767,6 +768,23 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 						ByPlayer:   byPl,
 						OneToOne:   !grp,
 					}
+					// Route user/owner DMs targeting a worn face to the console brain (`core.BrainFor`).
+					if !grp && meta.SystemAgent != "" && (senderID == meta.UserID || senderID == "owner" || strings.HasPrefix(senderID, "user:")) {
+						worldDir := ""
+						if s.wikiDir != "" {
+							worldDir = filepath.Dir(filepath.Dir(s.wikiDir))
+						}
+						face := core.ReadFace(worldDir)
+						member := meta.SystemAgent
+						if face != "" {
+							member = face
+						}
+						cIDs := core.ConsoleIDs{Agent: meta.SystemAgent, Member: member}
+						charID = core.BrainFor(cIDs, charID, sk)
+					}
+					if (byPl || senderID == meta.UserID || senderID == "owner") && s.cont != nil {
+						s.cont.Reset(charID)
+					}
 					// Always persist into perception inbox (so offstage/paused characters receive it when back onstage/unpaused).
 					if s.perception != nil {
 						s.perception.Receive(charID, item)
@@ -1301,31 +1319,24 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		}
 		_, _, simSec := s.world.State()
 		simMS := int64(simSec * 1000)
+		// Prefer SleepService manual night so preimages & memory_restore work cleanly (`memory/register.ts:1343-1357`).
+		sleepSvc := s.ensureSleepService()
+		night := sleepSvc.BeginManualNight(targetAgent, false)
+		bURL, key, mdl := s.loadLLMConfig("")
+		if night != nil && bURL != "" && mdl != "" && s.llm != nil {
+			offer := sleepSvc.BuildOffer(targetAgent, night, "")
+			if offer != "" {
+				go s.runCharacterTurn("tasks:"+targetAgent, targetAgent, fmt.Sprintf("sleep-manual-%s-%d", targetAgent, time.Now().UnixNano()), offer, bURL, key, mdl, simMS, false, false)
+				httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "agent": targetAgent})
+				return
+			}
+		}
 		run, err := s.runSleepConsolidation(r.Context(), targetAgent, simMS)
 		if err != nil {
 			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		rec := sleepRunRecord{
-			ID:    fmt.Sprintf("sleep-%d", time.Now().UnixMilli()),
-			At:    simMS,
-			Files: []any{},
-		}
-		var agentRuns []sleepRunRecord
-		_ = s.store.GetAgentJSON(targetAgent, "memory_runs", &agentRuns)
-		agentRuns = append([]sleepRunRecord{rec}, agentRuns...)
-		if len(agentRuns) > 50 {
-			agentRuns = agentRuns[:50]
-		}
-		_ = s.store.SetAgentJSON(targetAgent, "memory_runs", agentRuns)
-		var runs []sleepRunRecord
-		_ = s.store.GetWorldJSON("memory_runs", &runs)
-		runs = append([]sleepRunRecord{rec}, runs...)
-		if len(runs) > 50 {
-			runs = runs[:50]
-		}
-		_ = s.store.SetWorldJSON("memory_runs", runs)
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"asked": targetAgent, "ok": true, "run": run})
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "run": run})
 	})
 
 	// GET /kazusa/character/past is registered via characters.RegisterCharactersHTTP in routes_wired.go.

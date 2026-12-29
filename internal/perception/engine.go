@@ -211,6 +211,44 @@ func (p *PerceptionEngine) MarkLetGo(agentID, sessionKey string, ms int64, holds
 	_ = SavePerceptionState(p.store, agentID, ps)
 }
 
+// MarkOwed records that a player message or urgent ask arrived in `sessionKey` at `atMS`,
+// so `HoldBackAt` never blocks replying to newer owed stimuli (`perception.ts:1908-1934`).
+func (p *PerceptionEngine) MarkOwed(agentID, sessionKey string, atMS int64) {
+	chat := FormatSessionHeader(sessionKey)
+	if chat == "" {
+		chat = sessionKey
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ps := LoadPerceptionState(p.store, agentID)
+	if ps.Owed == nil {
+		ps.Owed = make(map[string]int64)
+	}
+	if atMS > ps.Owed[chat] {
+		ps.Owed[chat] = atMS
+		_ = SavePerceptionState(p.store, agentID, ps)
+	}
+}
+
+// ConsumePending clears non-foreseen pending items already picked up by `coalesce.go` without firing
+// a duplicate `deliver` callback or wiping scheduled foreseen sightings.
+func (p *PerceptionEngine) ConsumePending(agentID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ps := LoadPerceptionState(p.store, agentID)
+	if len(ps.Pending) == 0 {
+		return
+	}
+	var keep []PendingItem
+	for _, it := range ps.Pending {
+		if it.Foreseen {
+			keep = append(keep, it)
+		}
+	}
+	ps.Pending = keep
+	_ = SavePerceptionState(p.store, agentID, ps)
+}
+
 // RecordIgnored saves an attention decision for the timeline (matching `decision-database.ts`).
 func (p *PerceptionEngine) RecordIgnored(agentID, outcome string, items []PendingItem, tunedOut string) {
 	var lines []PassedLine
@@ -273,6 +311,21 @@ func (p *PerceptionEngine) CoalesceDelayMS(agentID string, item PendingItem) int
 // Drain flushes ready pending items for `agentID` through `BrainSlots` and `deliver`.
 func (p *PerceptionEngine) Drain(agentID string) bool {
 	p.mu.Lock()
+	isSys := p.hooks.IsSystemAgent != nil && p.hooks.IsSystemAgent(agentID)
+	if !isSys {
+		if p.hooks.ClockSpeed != nil && p.hooks.ClockSpeed() <= 0 {
+			p.mu.Unlock()
+			return false
+		}
+		if p.hooks.Onstage != nil && !p.hooks.Onstage(agentID) {
+			p.mu.Unlock()
+			return false
+		}
+		if p.hooks.Played != nil && p.hooks.Played(agentID) {
+			p.mu.Unlock()
+			return false
+		}
+	}
 	ps := LoadPerceptionState(p.store, agentID)
 	nowWall := p.wallNowMS()
 	if ps.Outage.Until > nowWall || len(ps.Pending) == 0 || ps.Active != nil {
@@ -281,8 +334,10 @@ func (p *PerceptionEngine) Drain(agentID string) bool {
 	}
 
 	nowSim := p.simNowMS()
+	confirmFn := p.hooks.Confirm
 	var ready []PendingItem
 	var keep []PendingItem
+	droppedForeseen := false
 	chars := 0
 	for _, it := range ps.Pending {
 		if it.Foreseen && it.Timestamp > nowSim {
@@ -293,6 +348,15 @@ func (p *PerceptionEngine) Drain(agentID string) bool {
 			keep = append(keep, it)
 			continue
 		}
+		if it.Foreseen && confirmFn != nil {
+			txt, ok := confirmFn(agentID, it)
+			if !ok {
+				droppedForeseen = true
+				continue
+			}
+			it.Text = txt
+			it.Foreseen = false
+		}
 		if len(ready) >= p.cfg.MaxBatchSize || (chars > 0 && chars+len(it.Text) > p.cfg.MaxBatchChars) {
 			keep = append(keep, it)
 			continue
@@ -301,6 +365,10 @@ func (p *PerceptionEngine) Drain(agentID string) bool {
 		chars += len(it.Text)
 	}
 	if len(ready) == 0 {
+		if droppedForeseen {
+			ps.Pending = keep
+			_ = SavePerceptionState(p.store, agentID, ps)
+		}
 		p.mu.Unlock()
 		return false
 	}

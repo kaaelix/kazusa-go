@@ -291,6 +291,11 @@ func (cc *ClipCache) Put(key, contentType string, data []byte) {
 
 // PreSynthesizeAsync mirrors `voices.follow()` background clip pre-synthesis in `voices/register.ts`.
 func (cc *ClipCache) PreSynthesizeAsync(tts *Client, provider, model, voiceID, text string) {
+	cc.PreSynthesizeWithCredsAsync(tts, provider, model, voiceID, text, "", "")
+}
+
+// PreSynthesizeWithCredsAsync synthesizes a voice clip using dynamically resolved provider credentials.
+func (cc *ClipCache) PreSynthesizeWithCredsAsync(tts *Client, provider, model, voiceID, text, baseURL, apiKey string) {
 	if cc == nil || tts == nil || strings.TrimSpace(text) == "" || strings.TrimSpace(voiceID) == "" {
 		return
 	}
@@ -316,8 +321,11 @@ func (cc *ClipCache) PreSynthesizeAsync(tts *Client, provider, model, voiceID, t
 		defer cancel()
 		audio, ct, err := tts.Speak(ctx, SpeakRequest{
 			Provider: provider,
+			Model:    model,
 			VoiceID:  voiceID,
 			Text:     text,
+			BaseURL:  baseURL,
+			APIKey:   apiKey,
 		})
 		if err == nil && len(audio) > 0 {
 			cc.Put(key, ct, audio)

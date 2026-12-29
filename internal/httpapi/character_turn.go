@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/schale"
+	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
@@ -33,6 +35,34 @@ import (
 func mustJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func cloneToolDef(def providers.ToolDef) providers.ToolDef {
+	out := def
+	if def.Parameters != nil {
+		p := make(map[string]any, len(def.Parameters))
+		for k, v := range def.Parameters {
+			if k == "properties" {
+				if pm, ok := v.(map[string]any); ok {
+					cp := make(map[string]any, len(pm))
+					for pk, pv := range pm {
+						cp[pk] = pv
+					}
+					p[k] = cp
+					continue
+				}
+			}
+			if k == "required" {
+				if rs, ok := v.([]string); ok {
+					p[k] = append([]string(nil), rs...)
+					continue
+				}
+			}
+			p[k] = v
+		}
+		out.Parameters = p
+	}
+	return out
 }
 
 func (s *Server) safeWorkspaceDir(charID string) string {
@@ -119,7 +149,13 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		defer s.slots.Release(charID, limit)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), thinkTimeout)
+	// Outer deadline allows tool waits (composing/speaking/floor) without burning thinking budget;
+	// RunLimiter enforces exact thinking-only time via per-call HookModelCallStarted/Ended.
+	outerTimeout := thinkTimeout * 3
+	if outerTimeout < 10*time.Minute {
+		outerTimeout = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), outerTimeout)
 	defer cancel()
 	if s.limiter != nil {
 		var endLimit func()
@@ -199,10 +235,6 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			if files.Soul != "" {
 				sys.WriteString("\n\n## Character Details\n")
 				sys.WriteString(files.Soul)
-			}
-			if files.Memory != "" {
-				sys.WriteString("\n\n## Personal Memory\n")
-				sys.WriteString(files.Memory)
 			}
 			if voice, ok := characters.Voice(card.Page); ok {
 				innerVoiceWho = voice.Who
@@ -405,10 +437,28 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		contextBlocks = append(contextBlocks, promptSection{text: "## On Your Mind\n" + oym, optional: true, maxTok: onYourMindMaxTok})
 	}
 
-	// 7. voice-anchor (placed right before current turn, matching `context-engine.ts:529-534, 605`)
-	if !isOp && innerVoiceWho != "" {
-		if va, ok, err := st.Maybe("kazusa-deliveries#voice-anchor", map[string]any{"voice": innerVoiceWho}); err == nil && ok && va != "" {
-			contextBlocks = append(contextBlocks, promptSection{text: va, optional: true, maxTok: 400})
+	// 7. voice-anchor + auto VoiceMoments offer (matching `context-engine.ts:456-470, 529-534, 605`)
+	if !isOp {
+		s.prepareVoiceMoment(ctx, selfID, cid, userText, curSimMS)
+		defer s.ensureVoiceMoments().Over(selfID)
+		var voiceParts []string
+		if innerVoiceWho != "" {
+			if va, ok, err := st.Maybe("kazusa-deliveries#voice-anchor", map[string]any{
+				"name": s.actorName(selfID),
+				"who":  innerVoiceWho,
+			}); err == nil && ok && va != "" {
+				voiceParts = append(voiceParts, va)
+			}
+		}
+		if offer := s.ensureVoiceMoments().Offered(selfID); offer != nil && offer.To != "" {
+			if vm, ok, err := st.Maybe("kazusa-deliveries#voice-message", map[string]any{"who": offer.To}); err == nil && ok && vm != "" {
+				voiceParts = append(voiceParts, vm)
+			} else {
+				voiceParts = append(voiceParts, fmt.Sprintf("You may optionally send one voice message this turn to %s by prefixing one line with `[voice] <spoken words>`.", offer.To))
+			}
+		}
+		if len(voiceParts) > 0 {
+			contextBlocks = append(contextBlocks, promptSection{text: strings.Join(voiceParts, "\n\n"), optional: true, maxTok: 1400})
 		}
 	}
 
@@ -442,7 +492,6 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		if ev.Model != "" {
 			mdl = ev.Model
 		}
-		s.rt.Bus.Emit(ctx, runtime.HookModelCallStarted, ev)
 		s.rt.Bus.Emit(ctx, runtime.HookLLMInput, ev)
 	}
 	if s.rt == nil && s.rec != nil {
@@ -533,6 +582,32 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				"type":       "object",
 				"properties": map[string]any{"query": map[string]any{"type": "string"}},
 				"required":   []string{"query"},
+			},
+		},
+		{
+			Name:        "memory_search",
+			Description: "Semantically/lexically search your personal MEMORY.md, personal wiki notes, and world wiki pages.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query":      map[string]any{"type": "string", "description": "Search query"},
+					"maxResults": map[string]any{"type": "number", "description": "Maximum results (default 6, max 20)"},
+					"minScore":   map[string]any{"type": "number", "description": "Optional minimum score threshold"},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
+			Name:        "memory_get",
+			Description: "Read a safe snippet of lines from your MEMORY.md, memory/*.md, personal wiki/*.md, or shared/wiki/*.md.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":  map[string]any{"type": "string", "description": "Relative path (e.g. MEMORY.md, wiki/people/airi.md, shared/wiki/characters/airi.md)"},
+					"from":  map[string]any{"type": "number", "description": "1-based starting line number (default 1)"},
+					"lines": map[string]any{"type": "number", "description": "Number of lines to return (default 80, max 200)"},
+				},
+				"required": []string{"path"},
 			},
 		},
 		{
@@ -655,9 +730,50 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	}
 	if s.rt != nil {
 		denyConsoleRT := map[string]bool{"start_task": true, "delay_task": true, "change_state": true}
+		charStatCat := s.statsCatalogFor(charID)
+		ownStats := stats.OwnChoices(charStatCat)
+		changesSchema := stats.ChangesParameter(charStatCat)
+		ownStatNames := make([]string, 0, len(ownStats))
+		for _, osd := range ownStats {
+			ownStatNames = append(ownStatNames, osd.Name)
+		}
 		for _, def := range s.rt.Tools().Defs(isOp) {
 			if isOp && denyConsoleRT[def.Name] {
 				continue
+			}
+			// Match `stats/register.ts:559-578`: omit `change_state` when character has no own changeable states/outfits.
+			if def.Name == "change_state" {
+				if len(ownStatNames) == 0 {
+					continue
+				}
+				def = cloneToolDef(def)
+				if props, ok := def.Parameters["properties"].(map[string]any); ok {
+					props["name"] = map[string]any{"type": "string", "enum": ownStatNames}
+					props["value"] = map[string]any{"type": []string{"string", "number"}}
+				}
+			}
+			// Match `stats/register.ts:274-280`: include `changes` (with catalog `{data}` & required) ONLY when character has own changeable states/outfits.
+			if def.Name == "start_task" {
+				def = cloneToolDef(def)
+				if props, ok := def.Parameters["properties"].(map[string]any); ok {
+					if changesSchema != nil {
+						props["changes"] = changesSchema
+						if req, ok := def.Parameters["required"].([]string); ok {
+							hasChanges := false
+							for _, r := range req {
+								if r == "changes" {
+									hasChanges = true
+									break
+								}
+							}
+							if !hasChanges {
+								def.Parameters["required"] = append(append([]string(nil), req...), "changes")
+							}
+						}
+					} else {
+						delete(props, "changes")
+					}
+				}
 			}
 			if !localNames[def.Name] {
 				tools = append(tools, def)
@@ -743,6 +859,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				toolErr = fmt.Errorf("sessionKey and text required")
 			} else if strings.HasPrefix(targetID, "huddle:") {
 				toolErr = fmt.Errorf("That's a conversation in person, so this did not run. Say it with `speak`.")
+			} else if isOp && !strings.Contains(targetID, "user:") && targetID != meta.UserID {
+				toolErr = fmt.Errorf("Console can only send messages in operator chats, not in-world chats.")
 			} else if !isOp && (strings.HasPrefix(targetID, "direct:user:") || strings.HasPrefix(targetID, "user:")) {
 				toolErr = fmt.Errorf("You cannot message a user outside the world directly.")
 			} else if !strings.Contains(targetID, ":") && !roster[targetID] {
@@ -752,24 +870,45 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				if !strings.Contains(destChat, ":") {
 					destChat = "direct:" + targetID
 				}
+				senderActor := selfID
+				if senderActor == "" {
+					senderActor = charID
+				}
 				sendSK := skArg
 				if !strings.HasPrefix(sendSK, "agent:") {
-					sendSK = s.canonicalSendSessionKey(charID, destChat)
+					sendSK = s.canonicalSendSessionKey(senderActor, destChat)
 				}
 				if !isOp && s.perception != nil {
-					if hold, _ := s.perception.HoldBack(charID, sendSK); hold {
+					var lastSpokeAt *int64
+					lookupChat := destChat
+					if canonID, cerr := messaging.CanonicalConversationID(senderActor, sendSK); cerr == nil && canonID != "" {
+						lookupChat = canonID
+					}
+					if s.msgSvc != nil && s.msgSvc.HasChat(lookupChat) {
+						hist := s.msgSvc.ObserveChatHistory(lookupChat, nil, 10)
+						for i := len(hist.Messages) - 1; i >= 0; i-- {
+							if hist.Messages[i].SenderID == senderActor {
+								t := hist.Messages[i].Timestamp
+								lastSpokeAt = &t
+								break
+							}
+						}
+					}
+					if s.perception.HoldBackAt(charID, sendSK, lastSpokeAt) {
 						toolErr = fmt.Errorf("You already stepped back from that chat; wait for something new before texting again.")
 						break
 					}
 				}
-				// Join all bubble texts so store & wakePeers never drop earlier bubbles.
-				joinedText := make([]string, 0, len(bubbles))
-				for _, b := range bubbles {
-					if b.Text != "" {
-						joinedText = append(joinedText, b.Text)
+				// Gate `[voice]` bubbles AFTER HoldBackAt (`messaging/register.ts:730-770`):
+				// if not offered this turn (or already used / wrong chat), downgrade cleanly to plain speech.
+				for bi := range bubbles {
+					if bubbles[bi].Type == "voice" {
+						if isOp || !s.ensureVoiceMoments().Use(senderActor, sendSK) {
+							bubbles[bi].Type = "speech"
+							bubbles[bi].Voice = nil
+						}
 					}
 				}
-				allBubbleText := strings.Join(joinedText, "\n")
 				var lastChat string
 				var lastSeq int64
 				var lastText string
@@ -779,78 +918,89 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					if s.perception != nil {
 						s.perception.Speaking(charID)
 					}
-					sseq, err := s.store.AppendMessage(ts, destChat, charID, allBubbleText)
-					if err != nil {
-						toolErr = err
+					reqKey := fmt.Sprintf("sm-%d", time.Now().UnixNano())
+					// Match messaging/register.ts:782: unpaced = isOp so console replies immediately.
+					sres, serr := s.msgSvc.Speak(tctx, senderActor, s.actorName(senderActor), messaging.SpeechParams{
+						RequestID:  reqKey,
+						SessionKey: sendSK,
+						Aloud:      false,
+						Messages:   bubbles,
+					}, roster, isOp)
+					if serr != nil {
+						toolErr = serr
 					} else {
-						lastSeq = sseq
-						lastText = allBubbleText
-						// Match messaging/register.ts:782: unpaced = isOp so console replies immediately.
-						sres, serr := s.msgSvc.Speak(tctx, charID, s.actorName(charID), messaging.SpeechParams{
-							RequestID:  fmt.Sprintf("sm-%d", sseq),
-							SessionKey: sendSK,
-							Aloud:      false,
-							Messages:   bubbles,
-						}, roster, isOp)
-						if serr != nil {
-							toolErr = serr
-						} else {
-							usedSpeak = true
-							speechRes = sres
-							bChat := sres.ChatID
-							if bChat == "" {
-								bChat = destChat
-								if _, after, ok := strings.Cut(sres.SessionKey, ":chat:"); ok && after != "" {
-									bChat = after
+						usedSpeak = true
+						speechRes = sres
+						bChat := sres.ChatID
+						if bChat == "" {
+							bChat = destChat
+							if _, after, ok := strings.Cut(sres.SessionKey, ":chat:"); ok && after != "" {
+								bChat = after
+							}
+						}
+						lastChat = bChat
+						saidText := strings.Join(sres.Said, "\n")
+						if saidText != "" {
+							if sseq, aerr := s.store.AppendMessage(ts, bChat, senderActor, saidText); aerr == nil {
+								lastSeq = sseq
+							}
+						}
+						lastText = saidText
+						aud := []string{senderActor}
+						if s.msgSvc.HasChat(bChat) {
+							aud = s.msgSvc.MembersOf(bChat)
+						} else if targetID != "" {
+							aud = append(aud, targetID)
+						}
+						s.world.Broadcast("chat.created", aud, map[string]any{"chatId": bChat})
+						deliveredIDs := make(map[string]bool, len(sres.MessageIDs))
+						for _, mid := range sres.MessageIDs {
+							deliveredIDs[mid] = true
+						}
+						fetchN := len(sres.MessageIDs) + 12
+						if fetchN < 16 {
+							fetchN = 16
+						}
+						hist := s.msgSvc.ObserveChatHistory(bChat, nil, fetchN)
+						for _, lm := range hist.Messages {
+							if (len(deliveredIDs) > 0 && !deliveredIDs[lm.ID]) || (len(deliveredIDs) == 0 && lm.SenderID != senderActor) {
+								continue
+							}
+							s.world.Broadcast("message.sent", aud, map[string]any{
+								"chatId":  bChat,
+								"message": clientMessageMap(lm),
+							})
+							if lm.Type == "voice" && lm.Text != "" && s.tts != nil && s.store != nil {
+								var vs map[string]any
+								when := "players"
+								if s.store.GetWorldJSON("voice_settings", &vs) {
+									if wv, ok := vs["when"].(string); ok && wv != "" {
+										when = wv
+									}
 								}
-							}
-							lastChat = bChat
-							aud := []string{charID}
-							if s.msgSvc.HasChat(bChat) {
-								aud = s.msgSvc.MembersOf(bChat)
-							} else if targetID != "" {
-								aud = append(aud, targetID)
-							}
-							s.world.Broadcast("chat.created", aud, map[string]any{"chatId": bChat})
-							deliveredCount := len(sres.Said)
-							if deliveredCount < 1 {
-								deliveredCount = len(bubbles)
-							}
-							hist := s.msgSvc.ObserveChatHistory(bChat, nil, deliveredCount)
-							for _, lm := range hist.Messages {
-								if lm.SenderID == charID {
-									s.world.Broadcast("message.sent", aud, map[string]any{
-										"chatId":  bChat,
-										"message": clientMessageMap(lm),
-									})
-									if lm.Type == "voice" && lm.Text != "" && s.tts != nil && s.store != nil {
-										var vs map[string]any
-										when := "players"
-										if s.store.GetWorldJSON("voice_settings", &vs) {
-											if wv, ok := vs["when"].(string); ok && wv != "" {
-												when = wv
-											}
-										}
-										sel := s.readModelSelection()
-										if when != "asked" && sel.Voice != "" && sel.Voice != "off" {
-											if prov, model, ok := strings.Cut(sel.Voice, "/"); ok {
-												if ws := s.safeWorkspaceDir(charID); ws != "" {
-													vf, ver := voices.ReadVoiceProfile(ws)
-													if vp, ok := voices.VoiceFor(vf, ver, prov, true, charID); ok && vp.ID != "" {
-														voices.NewClipCache(s.cfg.DataDir).PreSynthesizeAsync(s.tts, prov, model, vp.ID, lm.Text)
-													}
-												}
+								sel := s.readModelSelection()
+								if when != "asked" && sel.Voice != "" && sel.Voice != "off" {
+									if prov, model, ok := strings.Cut(sel.Voice, "/"); ok {
+										if ws := s.safeWorkspaceDir(senderActor); ws != "" {
+											vf, ver := voices.ReadVoiceProfile(ws)
+											if vp, ok := voices.VoiceFor(vf, ver, prov, true, senderActor); ok && vp.ID != "" {
+												vBase, vKey := s.voiceProviderConfig(prov)
+												s.sharedClipCache().PreSynthesizeWithCredsAsync(s.tts, prov, model, vp.ID, lm.Text, vBase, vKey)
 											}
 										}
 									}
 								}
 							}
-							if s.msgDB != nil {
-								for bi, line := range sres.Said {
-									_, _ = s.msgDB.Append(messaging.StoredMessage{
-										ID: fmt.Sprintf("msg-%d-%d", sseq, bi), ChatID: bChat, Sender: charID, Text: line, Type: "speech", Timestamp: tsMS,
-									})
+						}
+						if s.msgDB != nil {
+							for bi, line := range sres.Said {
+								mid := fmt.Sprintf("%s-%d", reqKey, bi)
+								if bi < len(sres.MessageIDs) {
+									mid = sres.MessageIDs[bi]
 								}
+								_, _ = s.msgDB.Append(messaging.StoredMessage{
+									ID: mid, ChatID: bChat, Sender: senderActor, Text: line, Type: "speech", Timestamp: tsMS,
+								})
 							}
 						}
 					}
@@ -878,6 +1028,10 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					}
 				}
 				if toolErr == nil && lastChat != "" {
+					if usedSpeak && len(speechRes.Said) == 0 {
+						outStr = formatSpeechReply(speechRes)
+						break
+					}
 					spokeOrMessaged = true
 					if s.perception != nil {
 						go s.perception.Speaking(charID)
@@ -896,19 +1050,19 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							isGrpMsg = k != "direct"
 						}
 						for _, m := range s.msgSvc.MembersOf(lastChat) {
-							if m != charID && m != meta.UserID && !strings.HasPrefix(m, "user:") && !strings.HasPrefix(m, "guest:") {
+							if m != charID && m != senderActor && m != meta.UserID && !strings.HasPrefix(m, "user:") && !strings.HasPrefix(m, "guest:") {
 								wakePeers = append(wakePeers, m)
 							}
 						}
 					} else if len(speechRes.Recipients) > 0 {
 						for _, m := range speechRes.Recipients {
-							if m != charID && m != meta.UserID && !strings.HasPrefix(m, "user:") && !strings.HasPrefix(m, "guest:") {
+							if m != charID && m != senderActor && m != meta.UserID && !strings.HasPrefix(m, "user:") && !strings.HasPrefix(m, "guest:") {
 								wakePeers = append(wakePeers, m)
 							}
 						}
 					} else {
 						tgt := strings.TrimPrefix(destChat, "direct:")
-						if !strings.Contains(tgt, ":") && tgt != charID && tgt != meta.UserID && !strings.HasPrefix(tgt, "user:") && roster[tgt] {
+						if !strings.Contains(tgt, ":") && tgt != charID && tgt != senderActor && tgt != meta.UserID && !strings.HasPrefix(tgt, "user:") && roster[tgt] {
 							wakePeers = append(wakePeers, tgt)
 						}
 					}
@@ -951,51 +1105,63 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						}
 					}
 				}
-				sseq, err := s.store.AppendMessage(ts, huddleChat, charID, bubbles[len(bubbles)-1].Text)
-				if err != nil {
-					toolErr = err
-				} else {
-					roster := s.allRosterMap()
-					bChat := huddleChat
-					delivered := false
-					var speakRes messaging.SpeechResult
-					if s.msgSvc != nil && charLoc != "" {
-						sres, serr := s.msgSvc.Speak(tctx, charID, s.actorName(charID), messaging.SpeechParams{
-							RequestID: fmt.Sprintf("spk-%d", sseq),
-							Members:   targets,
-							Aloud:     true,
-							Messages:  bubbles,
-						}, roster, false)
-						if serr != nil {
-							toolErr = serr
-						} else {
-							speakRes = sres
-							if sres.ChatID != "" {
-								bChat = sres.ChatID
-								delivered = true
-							} else if _, after, ok := strings.Cut(sres.SessionKey, ":chat:"); ok && after != "" {
-								bChat = after
-								delivered = true
+				roster := s.allRosterMap()
+				bChat := huddleChat
+				delivered := false
+				var speakRes messaging.SpeechResult
+				var sseq int64
+				reqKey := fmt.Sprintf("spk-%d", time.Now().UnixNano())
+				if s.msgSvc != nil && charLoc != "" {
+					sres, serr := s.msgSvc.Speak(tctx, charID, s.actorName(charID), messaging.SpeechParams{
+						RequestID: reqKey,
+						Members:   targets,
+						Aloud:     true,
+						Messages:  bubbles,
+					}, roster, false)
+					if serr != nil {
+						toolErr = serr
+					} else {
+						speakRes = sres
+						if sres.ChatID != "" {
+							bChat = sres.ChatID
+							delivered = true
+						} else if _, after, ok := strings.Cut(sres.SessionKey, ":chat:"); ok && after != "" {
+							bChat = after
+							delivered = true
+						}
+						if delivered {
+							if saidText := strings.Join(sres.Said, "\n"); saidText != "" {
+								sseq, _ = s.store.AppendMessage(ts, bChat, charID, saidText)
 							}
-							if delivered {
-								aud := s.msgSvc.MembersOf(bChat)
-								if len(aud) == 0 {
-									aud = append([]string{charID}, targets...)
+							aud := s.msgSvc.MembersOf(bChat)
+							if len(aud) == 0 {
+								aud = append([]string{charID}, targets...)
+							}
+							s.world.Broadcast("chat.created", aud, map[string]any{"chatId": bChat})
+							deliveredIDs := make(map[string]bool, len(sres.MessageIDs))
+							for _, mid := range sres.MessageIDs {
+								deliveredIDs[mid] = true
+							}
+							fetchN := len(sres.MessageIDs) + 12
+							if fetchN < 16 {
+								fetchN = 16
+							}
+							hist := s.msgSvc.ObserveChatHistory(bChat, nil, fetchN)
+							for _, lm := range hist.Messages {
+								if (len(deliveredIDs) > 0 && !deliveredIDs[lm.ID]) || (len(deliveredIDs) == 0 && (lm.SenderID != charID || lm.Type == "action")) {
+									continue
 								}
-								s.world.Broadcast("chat.created", aud, map[string]any{"chatId": bChat})
-								hist := s.msgSvc.ObserveChatHistory(bChat, nil, len(bubbles))
-								for _, lm := range hist.Messages {
-									if lm.SenderID == charID && lm.Type != "action" {
-										s.world.Broadcast("message.sent", aud, map[string]any{
-											"chatId":  bChat,
-											"message": clientMessageMap(lm),
-										})
-									}
-								}
+								s.world.Broadcast("message.sent", aud, map[string]any{
+									"chatId":  bChat,
+									"message": clientMessageMap(lm),
+								})
 							}
 						}
 					}
-					if toolErr == nil && !delivered {
+				}
+				if toolErr == nil && !delivered {
+					sseq, toolErr = s.store.AppendMessage(ts, bChat, charID, bubbles[len(bubbles)-1].Text)
+					if toolErr == nil {
 						for bi, bub := range bubbles {
 							bMsg := map[string]any{
 								"id": fmt.Sprintf("msg-%d-%d", sseq, bi), "requestId": fmt.Sprintf("spk-%d-%d", sseq, bi), "sequence": sseq,
@@ -1013,34 +1179,55 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							})
 						}
 					}
-					if toolErr == nil && s.msgDB != nil {
+				}
+				if toolErr == nil && s.msgDB != nil {
+					if delivered {
+						for bi, line := range speakRes.Said {
+							mid := fmt.Sprintf("%s-%d", reqKey, bi)
+							if bi < len(speakRes.MessageIDs) {
+								mid = speakRes.MessageIDs[bi]
+							}
+							_, _ = s.msgDB.Append(messaging.StoredMessage{
+								ID: mid, ChatID: bChat, Sender: charID, Text: line, Type: "speech", Timestamp: tsMS,
+							})
+						}
+					} else {
 						for bi, bub := range bubbles {
 							_, _ = s.msgDB.Append(messaging.StoredMessage{
 								ID: fmt.Sprintf("msg-%d-%d", sseq, bi), ChatID: bChat, Sender: charID, Text: bub.Text, Type: bub.Type, Timestamp: tsMS,
 							})
 						}
 					}
-					if toolErr == nil {
-						spokeOrMessaged = true
-						if delivered {
-							outStr = formatSpeechReply(speakRes)
-						} else {
-							outStr = `{"status":"delivered"}`
-						}
-						// Wake actual huddle members (falling back to named targets) with ALL bubble texts.
-						wakeAudience := targets
-						if delivered && s.msgSvc != nil && s.msgSvc.HasChat(bChat) {
-							wakeAudience = s.msgSvc.MembersOf(bChat)
-						}
-						s.recordMessageFamiliarity(charID, append([]string{charID}, wakeAudience...), tsMS)
+				}
+				if toolErr == nil {
+					spokeOrMessaged = true
+					if delivered {
+						outStr = formatSpeechReply(speakRes)
+					} else {
+						outStr = `{"status":"delivered"}`
+					}
+					// Wake actual huddle members with ONLY actually spoken lines (never unsaid interrupted bubbles).
+					wakeAudience := targets
+					if delivered && s.msgSvc != nil && s.msgSvc.HasChat(bChat) {
+						wakeAudience = s.msgSvc.MembersOf(bChat)
+					}
+					s.recordMessageFamiliarity(charID, append([]string{charID}, wakeAudience...), tsMS)
+					allSpkText := ""
+					if delivered {
+						allSpkText = strings.Join(speakRes.Said, "\n")
+					} else {
 						spkLines := make([]string, 0, len(bubbles))
 						for _, b := range bubbles {
 							if b.Text != "" {
 								spkLines = append(spkLines, b.Text)
 							}
 						}
-						allSpkText := strings.Join(spkLines, "\n")
-						for idx, peer := range wakeAudience {
+						allSpkText = strings.Join(spkLines, "\n")
+					}
+					if allSpkText == "" {
+						wakeAudience = nil
+					}
+					for idx, peer := range wakeAudience {
 							if peer == charID || peer == meta.UserID || peer == "owner" || strings.HasPrefix(peer, "user:") {
 								continue
 							}
@@ -1063,7 +1250,6 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						}
 					}
 				}
-			}
 		case "create_group":
 			title, _ := args["title"].(string)
 			title = strings.TrimSpace(title)
@@ -1091,25 +1277,28 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						break
 					}
 					if sum.SessionKey != "" {
-						gid = sum.SessionKey
-						if idx := strings.Index(gid, "group:"); idx >= 0 {
-							gid = gid[idx:]
+						if _, after, ok := strings.Cut(sum.SessionKey, ":chat:"); ok && after != "" {
+							gid = after
+						} else {
+							gid = strings.TrimPrefix(sum.SessionKey, "chat:")
 						}
 						members = sum.Members
 					}
 				}
-				chatsMu.Lock()
-				allChats := s.loadChats()
-				allChats = append(allChats, persistedChat{
-					ID:         gid,
-					SessionKey: "agent:" + charID + ":chat:" + gid,
-					Type:       "group",
-					Name:       title,
-					Members:    members,
-				})
-				_ = s.saveChats(allChats)
-				chatsMu.Unlock()
-				s.world.Broadcast("chat.created", members, map[string]any{"chatId": gid, "name": title, "members": members})
+				if strings.HasPrefix(gid, "group:") {
+					chatsMu.Lock()
+					allChats := s.loadChats()
+					allChats = append(allChats, persistedChat{
+						ID:         gid,
+						SessionKey: "agent:" + charID + ":chat:" + gid,
+						Type:       "group",
+						Name:       title,
+						Members:    members,
+					})
+					_ = s.saveChats(allChats)
+					chatsMu.Unlock()
+					s.world.Broadcast("chat.created", members, map[string]any{"chatId": gid, "name": title, "members": members})
+				}
 				outStr = fmt.Sprintf(`{"sessionKey":"chat:%s","members":%s}`, gid, mustJSON(members))
 			}
 		case "list_chats":
@@ -1117,12 +1306,18 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			skArg = stripShown(skArg)
 			qArg, _ := args["query"].(string)
 			qArg = strings.TrimSpace(qArg)
+			listActor := selfID
+			if listActor == "" {
+				listActor = charID
+			}
 			if s.msgSvc == nil {
 				outStr = "[]"
 			} else if skArg != "" {
-				if !isOp && strings.Contains(skArg, "user:") {
+				if isOp && !strings.Contains(skArg, "user:") && !strings.Contains(skArg, meta.UserID) {
+					toolErr = fmt.Errorf("Console can only read operator chats.")
+				} else if !isOp && strings.Contains(skArg, "user:") {
 					toolErr = fmt.Errorf("No chat found for %s.", skArg)
-				} else if opened, ok := s.msgSvc.ReadChat(charID, skArg); ok && opened != nil {
+				} else if opened, ok := s.msgSvc.ReadChat(listActor, skArg); ok && opened != nil {
 					if s.perception != nil && len(opened.Keys) > 0 {
 						s.perception.ReadElsewhere(charID, opened.Keys)
 					}
@@ -1139,9 +1334,12 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					outStr = "No messages in " + skArg
 				}
 			} else {
-				chats := s.msgSvc.ListChats(charID, qArg)
+				chats := s.msgSvc.ListChats(listActor, qArg)
 				filtered := make([]messaging.ChatSummary, 0, len(chats))
 				for _, c := range chats {
+					if isOp && !audienceHasUser(c.Members) {
+						continue
+					}
 					if !isOp && audienceHasUser(c.Members) {
 						continue
 					}
@@ -1157,6 +1355,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		case "manage_friend":
 			act, _ := args["action"].(string)
 			who := stripShown(fmt.Sprint(args["who"]))
+			noteMsg, _ := args["message"].(string)
+			noteMsg = strings.TrimSpace(noteMsg)
 			if who == "" || who == charID {
 				toolErr = fmt.Errorf("valid character ID required for who")
 			} else if !s.allRosterMap()[who] {
@@ -1175,6 +1375,58 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					toolErr = ferr
 				} else {
 					s.world.Broadcast("friends", []string{charID, who}, map[string]any{"pair": []string{charID, who}})
+					// Deliver friend-request / accept / delete notice to the direct chat and wake AI recipient (`messaging/messaging.ts:994-1060`).
+					noticeText := ""
+					switch ch {
+					case messaging.FriendAskedChange:
+						noticeText = fmt.Sprintf("%s sends a friend request.", s.actorName(charID))
+						if noteMsg != "" {
+							noticeText += " " + noteMsg
+						}
+					case messaging.FriendAccepted:
+						noticeText = fmt.Sprintf("%s accepts the friend request.", s.actorName(charID))
+					case messaging.FriendDeleted:
+						noticeText = fmt.Sprintf("%s removes %s from friends.", s.actorName(charID), s.actorName(who))
+					}
+					if noticeText != "" {
+						pair := []string{charID, who}
+						if pair[0] > pair[1] {
+							pair[0], pair[1] = pair[1], pair[0]
+						}
+						dmChat := "direct:" + messaging.MessagingID(pair)
+						_, _ = s.store.AppendMessage(ts, dmChat, charID, noticeText)
+						s.world.Broadcast("message.sent", []string{charID, who}, map[string]any{
+							"chatId": dmChat,
+							"message": map[string]any{
+								"id":         fmt.Sprintf("fr-%d", time.Now().UnixNano()),
+								"senderId":   charID,
+								"senderName": s.actorName(charID),
+								"text":       noticeText,
+								"type":       "action",
+								"timestamp":  tsMS,
+							},
+						})
+						if who != meta.UserID && !strings.HasPrefix(who, "user:") && (s.stage == nil || s.stage.IsAIControlled(who)) {
+							peerSK := "agent:" + who + ":chat:direct:" + charID
+							item := perception.PendingItem{
+								ID: fmt.Sprintf("fr-%d", time.Now().UnixNano()), SessionKey: peerSK,
+								Sender: charID, SenderName: s.actorName(charID), Text: noticeText,
+								Timestamp: tsMS, OneToOne: true,
+							}
+							if s.perception != nil {
+								s.perception.Receive(who, item)
+							}
+							if s.turnQ != nil {
+								s.turnQ.enqueue(queuedStimulus{
+									chatID: dmChat, sessionKey: peerSK, charID: who,
+									planID: fmt.Sprintf("fr-%s-%d", charID, time.Now().UnixNano()),
+									senderID: charID, senderName: s.actorName(charID), text: noticeText,
+									simMS: tsMS, isGroup: false, byPlayer: false,
+									baseURL: bURL, apiKey: key, model: mdl,
+								}, s.coalesceDelayFor(who, item))
+							}
+						}
+					}
 					outStr = fmt.Sprintf("%s (%s)", ch, s.actorName(who))
 				}
 			}
@@ -1247,6 +1499,202 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		case "recall":
 			q, _ := args["query"].(string)
 			outStr = s.activeRecallText(charID, q, tsMS)
+		case "memory_search":
+			q, _ := args["query"].(string)
+			q = strings.TrimSpace(q)
+			if q == "" {
+				toolErr = fmt.Errorf("query is required")
+				break
+			}
+			maxRes := 6
+			if mr, ok := args["maxResults"].(float64); ok && mr >= 1 {
+				maxRes = int(mr)
+				if maxRes > 20 {
+					maxRes = 20
+				}
+			}
+			minScore := 0.0
+			if ms, ok := args["minScore"].(float64); ok && ms > 0 {
+				minScore = ms
+			}
+			type memSearchHit struct {
+				Path      string  `json:"path"`
+				Scope     string  `json:"scope"`
+				PageID    string  `json:"pageId,omitempty"`
+				Layer     string  `json:"layer,omitempty"`
+				StartLine int     `json:"startLine,omitempty"`
+				EndLine   int     `json:"endLine,omitempty"`
+				Score     float64 `json:"score"`
+				Snippet   string  `json:"snippet"`
+			}
+			clipRunes := func(s string, maxR int) string {
+				rs := []rune(s)
+				if len(rs) <= maxR {
+					return s
+				}
+				return string(rs[:maxR]) + "…"
+			}
+			results := make([]memSearchHit, 0)
+			if ws := s.safeWorkspaceDir(charID); ws != "" {
+				// Scan MEMORY.md and memory/*.md for direct line matches.
+				var files []string
+				if _, err := os.Stat(filepath.Join(ws, "MEMORY.md")); err == nil {
+					files = append(files, "MEMORY.md")
+				}
+				if entries, err := os.ReadDir(filepath.Join(ws, "memory")); err == nil {
+					for _, e := range entries {
+						if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+							files = append(files, "memory/"+e.Name())
+						}
+					}
+				}
+				qTerms := strings.Fields(strings.ToLower(q))
+				for _, rel := range files {
+					if len(results) >= maxRes*2 {
+						break
+					}
+					raw, err := os.ReadFile(filepath.Join(ws, filepath.FromSlash(rel)))
+					if err != nil {
+						continue
+					}
+					fileLines := strings.Split(string(raw), "\n")
+					for idx, ln := range fileLines {
+						low := strings.ToLower(ln)
+						matched := 0
+						for _, term := range qTerms {
+							if len(term) >= 2 && strings.Contains(low, term) {
+								matched++
+							}
+						}
+						if matched == 0 {
+							continue
+						}
+						sc := float64(matched) / float64(max(1, len(qTerms)))
+						if sc < minScore {
+							continue
+						}
+						end := idx + 3
+						if end > len(fileLines) {
+							end = len(fileLines)
+						}
+						snip := clipRunes(strings.TrimSpace(strings.Join(fileLines[idx:end], "\n")), 400)
+						results = append(results, memSearchHit{
+							Path: rel, Scope: memory.PersonalScope(charID),
+							StartLine: idx + 1, EndLine: end, Score: sc, Snippet: snip,
+						})
+						if len(results) >= maxRes*2 {
+							break
+						}
+					}
+				}
+			}
+			if mi := s.ensureFullMemoryIndex(); mi != nil {
+				_ = mi.World()
+				_ = mi.Personal(charID)
+				hits := mi.Search(charID, q, maxRes)
+				for _, h := range hits {
+					if h.Score < minScore {
+						continue
+					}
+					relPath := "shared/wiki/" + h.PageID + ".md"
+					if h.Scope == memory.PersonalScope(charID) {
+						relPath = "wiki/" + h.PageID + ".md"
+					}
+					snip := clipRunes(strings.TrimSpace(h.Text), 450)
+					results = append(results, memSearchHit{
+						Path: relPath, Scope: h.Scope, PageID: h.PageID,
+						Layer: string(h.Layer), Score: h.Score, Snippet: snip,
+					})
+				}
+			}
+			sort.SliceStable(results, func(i, j int) bool { return results[i].Score > results[j].Score })
+			if len(results) > maxRes {
+				results = results[:maxRes]
+			}
+			outStr = mustJSON(map[string]any{"results": results, "provider": "kazusa-memory-index"})
+		case "memory_get":
+			rel, _ := args["path"].(string)
+			rel = strings.TrimSpace(rel)
+			clean := filepath.Clean(filepath.FromSlash(rel))
+			if rel == "" || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") || strings.Contains(rel, "..") ||
+				strings.HasSuffix(strings.ToLower(clean), ".sqlite") || strings.HasSuffix(strings.ToLower(clean), ".db") {
+				toolErr = fmt.Errorf("invalid memory path")
+				break
+			}
+			slash := filepath.ToSlash(clean)
+			var fullPath string
+			if strings.HasPrefix(slash, "shared/wiki/") {
+				if wr := s.worldRootDir(); wr != "" {
+					fullPath = filepath.Join(wr, clean)
+					if _, err := os.Stat(fullPath); os.IsNotExist(err) && strings.Count(slash, "/") == 2 {
+						base := strings.TrimPrefix(slash, "shared/wiki/")
+						for _, sub := range []string{"characters", "concepts", "places", "groups", "entities/characters", "entities/places", "entities/concepts"} {
+							cand := filepath.Join(wr, "shared", "wiki", filepath.FromSlash(sub), base)
+							if _, serr := os.Stat(cand); serr == nil {
+								fullPath = cand
+								break
+							}
+						}
+					}
+				}
+			} else if slash == "MEMORY.md" || strings.HasPrefix(slash, "memory/") || strings.HasPrefix(slash, "wiki/") {
+				if ws := s.safeWorkspaceDir(charID); ws != "" {
+					fullPath = filepath.Join(ws, clean)
+					if _, err := os.Stat(fullPath); os.IsNotExist(err) && strings.HasPrefix(slash, "wiki/") && strings.Count(slash, "/") == 1 {
+						// Resolve flat wiki/<id>.md to personal wiki subfolders.
+						base := strings.TrimPrefix(slash, "wiki/")
+						for _, sub := range []string{"people", "characters", "concepts", "places", "days", "groups"} {
+							cand := filepath.Join(ws, "wiki", sub, base)
+							if _, serr := os.Stat(cand); serr == nil {
+								fullPath = cand
+								break
+							}
+						}
+					}
+				}
+			} else {
+				toolErr = fmt.Errorf("path must be MEMORY.md, memory/*, wiki/*, or shared/wiki/*")
+				break
+			}
+			if fullPath == "" {
+				toolErr = fmt.Errorf("workspace not configured")
+				break
+			}
+			raw, rerr := os.ReadFile(fullPath)
+			if rerr != nil {
+				if os.IsNotExist(rerr) {
+					outStr = mustJSON(map[string]any{"path": slash, "text": ""})
+				} else {
+					toolErr = rerr
+				}
+				break
+			}
+			fromLine := 1
+			if fl, ok := args["from"].(float64); ok && fl >= 1 {
+				fromLine = int(fl)
+			}
+			maxLines := 80
+			if ml, ok := args["lines"].(float64); ok && ml >= 1 {
+				maxLines = int(ml)
+				if maxLines > 200 {
+					maxLines = 200
+				}
+			}
+			allLines := strings.Split(string(raw), "\n")
+			startIdx := fromLine - 1
+			if startIdx > len(allLines) {
+				startIdx = len(allLines)
+			}
+			endIdx := startIdx + maxLines
+			if endIdx > len(allLines) {
+				endIdx = len(allLines)
+			}
+			outStr = mustJSON(map[string]any{
+				"path":  slash,
+				"from":  fromLine,
+				"lines": endIdx - startIdx,
+				"text":  strings.Join(allLines[startIdx:endIdx], "\n"),
+			})
 		case "remember":
 			about, _ := args["about"].(string)
 			about = strings.TrimSpace(about)
@@ -1414,6 +1862,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					} else if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
 						toolErr = err
 					} else {
+						s.invalidateFullMap()
 						invalidatePlacesCache()
 						s.invalidateFullMemoryIndex()
 						outStr = fmt.Sprintf("wrote %d bytes to %s", len(content), filepath.ToSlash(clean))
@@ -1446,6 +1895,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						if err := os.WriteFile(dst, []byte(updated), 0o644); err != nil {
 							toolErr = err
 						} else {
+							s.invalidateFullMap()
 							invalidatePlacesCache()
 							s.invalidateFullMemoryIndex()
 							outStr = fmt.Sprintf("edited %s (%d bytes)", filepath.ToSlash(clean), len(updated))
@@ -1510,6 +1960,26 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				})
 			}
 		},
+		OnModelCallStart: func(turn int) {
+			if s.rt != nil {
+				s.rt.Bus.Emit(ctx, runtime.HookModelCallStarted, &runtime.HookEvent{
+					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv,
+					Meta: map[string]any{"callId": fmt.Sprintf("%s:%d", reqID, turn)},
+				})
+			}
+		},
+		OnModelCallEnd: func(turn int, promptToks, compToks int, durMS int64, callErr error) {
+			if s.limiter != nil && promptToks > 0 && maxContextToks > 0 {
+				s.limiter.NoteContextUse(reqID, promptToks, maxContextToks)
+			}
+			if s.rt != nil {
+				s.rt.Bus.Emit(ctx, runtime.HookModelCallEnded, &runtime.HookEvent{
+					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv,
+					PromptTok: promptToks, CompTok: compToks, Err: callErr,
+					Meta: map[string]any{"callId": fmt.Sprintf("%s:%d", reqID, turn), "durationMs": durMS},
+				})
+			}
+		},
 	}
 	tres, err := s.llm.ChatWithToolsCompacting(ctx, bURL, key, mdl, msgs, tools, execTool, 512, maxModelCalls, thinkingLevel, compactCfg)
 	llmDurMS := time.Since(llmStart).Milliseconds()
@@ -1532,9 +2002,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		if s.rt != nil {
 			ev := &runtime.HookEvent{
 				AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv, Prompt: userText, Err: err,
-				Meta: map[string]any{"callId": reqID + ":0", "durationMs": llmDurMS},
+				Meta: map[string]any{"durationMs": llmDurMS},
 			}
-			s.rt.Bus.Emit(ctx, runtime.HookModelCallEnded, ev)
 			s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, ev)
 		}
 		s.scheduleHandoffSettle(perception.Delivery{
@@ -1573,7 +2042,6 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			},
 		}
 		s.rt.Bus.Emit(ctx, runtime.HookLLMOutput, ev)
-		s.rt.Bus.Emit(ctx, runtime.HookModelCallEnded, ev)
 		reply = ev.Reply
 		s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, ev)
 	}

@@ -136,7 +136,7 @@ func EmbedPending(ctx context.Context, st PendingVectorStore, emb *BatchEmbedder
 	scopes := make([]string, 0, 1+len(agentIDs))
 	scopes = append(scopes, "world")
 	for _, id := range agentIDs {
-		scopes = append(scopes, "personal:"+id)
+		scopes = append(scopes, PersonalScope(id))
 	}
 
 	var mu sync.Mutex

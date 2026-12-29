@@ -79,15 +79,20 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 
 	// ---- bridges (Discord) (`bridges/register.ts:376-456`) ----
 	buildBridgesResp := func() map[string]any {
-		st := s.discord.Status()
+		st := map[string]any{}
+		if s.discord != nil {
+			st = s.discord.Status()
+		}
 		connected, _ := st["connected"].(bool)
 		state := "off"
 		if connected {
 			state = "connected"
 		}
 		var links []map[string]any
-		var savedLinks map[string]string
-		_ = s.store.GetWorldJSON("discord_bridge_links", &savedLinks)
+		savedLinks := map[string]string{}
+		if s.discord != nil {
+			savedLinks = s.discord.LinksByChat()
+		}
 		for chatID, chID := range savedLinks {
 			entry := map[string]any{"chatId": chatID, "channelId": chID}
 			if connected && s.discord != nil {
@@ -167,19 +172,16 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "chatId is required"})
 			return
 		}
-		var savedLinks map[string]string
-		_ = s.store.GetWorldJSON("discord_bridge_links", &savedLinks)
-		if savedLinks == nil {
-			savedLinks = map[string]string{}
-		}
 		if body.ChannelID == nil || strings.TrimSpace(*body.ChannelID) == "" {
-			delete(savedLinks, chatID)
+			if s.discord != nil {
+				_ = s.discord.UnlinkChat(chatID)
+			}
 		} else {
 			chID := strings.TrimSpace(*body.ChannelID)
-			savedLinks[chatID] = chID
-			_ = s.discord.LinkChannel(chID, chatID)
+			if s.discord != nil {
+				_ = s.discord.LinkChannel(chID, chatID)
+			}
 		}
-		_ = s.store.SetWorldJSON("discord_bridge_links", savedLinks)
 		httphelper.SendJSON(w, http.StatusOK, buildBridgesResp())
 	})
 	mux.HandleFunc("GET /kazusa/bridges/account", func(w http.ResponseWriter, r *http.Request) {
@@ -188,9 +190,11 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			viewerID = "owner"
 		}
 		var bot any
-		if st := s.discord.Status(); st["connected"] == true {
-			if u, ok := st["user"].(string); ok && u != "" {
-				bot = u
+		if s.discord != nil {
+			if st := s.discord.Status(); st["connected"] == true {
+				if u, ok := st["user"].(string); ok && u != "" {
+					bot = u
+				}
 			}
 		}
 		var account any
@@ -202,7 +206,10 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"account": account, "bot": bot})
 	})
 	mux.HandleFunc("POST /kazusa/bridges/account/code", func(w http.ResponseWriter, r *http.Request) {
-		st := s.discord.Status()
+		var st map[string]any
+		if s.discord != nil {
+			st = s.discord.Status()
+		}
 		if st["connected"] != true {
 			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Connect a Discord bot token first."})
 			return
@@ -239,9 +246,11 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			s.userSettings.Set(viewerID, cur)
 		}
 		var bot any
-		if st := s.discord.Status(); st["connected"] == true {
-			if u, ok := st["user"].(string); ok && u != "" {
-				bot = u
+		if s.discord != nil {
+			if st := s.discord.Status(); st["connected"] == true {
+				if u, ok := st["user"].(string); ok && u != "" {
+					bot = u
+				}
 			}
 		}
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"account": nil, "bot": bot})
@@ -599,7 +608,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		return out
 	}
 	voiceCatalogCache := voices.NewCatalogCache(10 * time.Minute)
-	voiceClipCache := voices.NewClipCache(s.cfg.DataDir)
+	voiceClipCache := s.sharedClipCache()
 	listVoiceModels := func(ctx context.Context) ([]voices.VoiceModelOption, map[string]int, int) {
 		opts := make([]voices.VoiceModelOption, 0, 8)
 		// 1. ElevenLabs live model catalog (`voices/elevenlabs.ts:50-64`) when configured.
@@ -787,7 +796,13 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		resp := map[string]any{"voices": []any{}, "picks": []any{}}
 		if ws, ok := workspaceOf(id); ok {
 			vf, ver := voices.ReadVoiceProfile(ws)
-			if cv, has := voices.VoiceFor(vf, ver, "", false, id); has {
+			prov := ""
+			if sel := s.readModelSelection(); sel.Voice != "" && sel.Voice != "off" {
+				if p, _, ok := strings.Cut(sel.Voice, "/"); ok {
+					prov = p
+				}
+			}
+			if cv, has := voices.VoiceFor(vf, ver, prov, true, id); has {
 				resp["voice"] = cv
 			}
 		}
@@ -955,10 +970,14 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusBadGateway, map[string]string{"error": "voice client not configured"})
 			return
 		}
+		vBase, vKey := s.voiceProviderConfig(prov)
 		audio, ct, err := s.tts.Speak(r.Context(), voices.SpeakRequest{
 			Provider: prov,
+			Model:    model,
 			VoiceID:  voiceID,
 			Text:     req.Text,
+			BaseURL:  vBase,
+			APIKey:   vKey,
 		})
 		if err != nil {
 			httphelper.SendJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
@@ -1207,6 +1226,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			_ = s.memIndex.UpsertPage(scope, p)
 		}
 		if body.Agent == "" {
+			s.invalidateFullMap()
 			invalidatePlacesCache()
 			s.invalidateFullMemoryIndex()
 		}
@@ -1293,6 +1313,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 				if ch != nil {
 					changed = ch
 				}
+				s.invalidateFullMap()
 				invalidatePlacesCache()
 				s.invalidateFullMemoryIndex()
 				afterWorld, _ := location.LoadWorld(s.wikiDir, nil)
@@ -1559,6 +1580,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			_ = s.memIndex.UpsertPage(scope, p)
 		}
 		if body.Agent == "" {
+			s.invalidateFullMap()
 			invalidatePlacesCache()
 			s.invalidateFullMemoryIndex()
 		}
@@ -2028,6 +2050,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 						ID: res.Message.ID, SessionKey: sk, Sender: sender, SenderName: s.actorName(sender),
 						Text: text, Timestamp: simMS, ByPlayer: sender != meta.UserID, OneToOne: len(aud) <= 2,
 					})
+					go s.perception.Drain(m)
 				}
 			}
 			httphelper.SendJSON(w, http.StatusOK, resp)

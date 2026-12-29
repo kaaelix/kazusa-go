@@ -130,6 +130,12 @@ func (b *DiscordBridge) Stop() {
 
 func (b *DiscordBridge) LinkChannel(channelID, locationID string) error {
 	b.mu.Lock()
+	// Remove any previous channel mapped to the same chat/location so 1:1 links stay clean.
+	for ch, loc := range b.links {
+		if loc == locationID && ch != channelID {
+			delete(b.links, ch)
+		}
+	}
 	b.links[channelID] = locationID
 	err := b.store.SetWorldJSON("discord_links", b.links)
 	b.syncCoreLinksLocked()
@@ -137,12 +143,44 @@ func (b *DiscordBridge) LinkChannel(channelID, locationID string) error {
 	return err
 }
 
+func (b *DiscordBridge) UnlinkChat(chatID string) error {
+	b.mu.Lock()
+	for ch, loc := range b.links {
+		if loc == chatID {
+			delete(b.links, ch)
+		}
+	}
+	err := b.store.SetWorldJSON("discord_links", b.links)
+	b.syncCoreLinksLocked()
+	b.mu.Unlock()
+	return err
+}
+
+func (b *DiscordBridge) LinksByChat() map[string]string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]string, len(b.links))
+	for ch, loc := range b.links {
+		out[loc] = ch
+	}
+	return out
+}
+
 func (b *DiscordBridge) Status() map[string]any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	user := ""
+	if b.session != nil && b.session.State != nil && b.session.State.User != nil {
+		user = b.session.State.User.Username
+	}
+	linksCopy := make(map[string]string, len(b.links))
+	for k, v := range b.links {
+		linksCopy[k] = v
+	}
 	return map[string]any{
 		"connected": b.session != nil,
-		"links":     b.links,
+		"user":      user,
+		"links":     linksCopy,
 	}
 }
 

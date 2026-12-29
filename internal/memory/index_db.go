@@ -39,6 +39,11 @@ func OpenIndexDB(dbPath string) (*IndexDB, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if dbPath == ":memory:" {
+		db.SetConnMaxIdleTime(0)
+	}
 	schema := `
 CREATE TABLE IF NOT EXISTS pages (
 	rowid INTEGER PRIMARY KEY AUTOINCREMENT,

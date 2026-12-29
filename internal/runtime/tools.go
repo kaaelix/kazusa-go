@@ -124,13 +124,36 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 	}
 	for _, field := range req {
 		val, exists := args[field]
-		if !exists || val == nil {
+		if !exists {
 			return fmt.Errorf("missing required parameter %q", field)
+		}
+		if val == nil {
+			allowsNull := false
+			if pdef, ok := props[field].(map[string]any); ok {
+				for _, ut := range asStringSlice(pdef["type"]) {
+					if ut == "null" {
+						allowsNull = true
+						break
+					}
+				}
+			}
+			if !allowsNull {
+				return fmt.Errorf("missing required parameter %q", field)
+			}
+			continue
 		}
 		if pdef, ok := props[field].(map[string]any); ok {
 			if ptype, _ := pdef["type"].(string); ptype == "string" {
 				s, ok := val.(string)
-				if !ok || strings.TrimSpace(s) == "" {
+				if !ok {
+					return fmt.Errorf("parameter %q must be a string", field)
+				}
+				allowEmpty := field == "newText" || field == "content"
+				if minL, hasMin := asInt(pdef["minLength"]); hasMin {
+					if len(strings.TrimSpace(s)) < minL {
+						return fmt.Errorf("parameter %q must be at least %d characters", field, minL)
+					}
+				} else if !allowEmpty && strings.TrimSpace(s) == "" {
 					return fmt.Errorf("parameter %q must be a non-empty string", field)
 				}
 			}
@@ -138,11 +161,49 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 	}
 	// Check types, enums, and array bounds on provided fields.
 	for k, val := range args {
-		if val == nil {
-			continue
-		}
 		pdef, ok := props[k].(map[string]any)
 		if !ok {
+			continue
+		}
+		if unionTypes := asStringSlice(pdef["type"]); len(unionTypes) > 0 {
+			matched := false
+			for _, ut := range unionTypes {
+				switch ut {
+				case "string":
+					if _, ok := val.(string); ok {
+						matched = true
+					}
+				case "number":
+					if n, ok := val.(float64); ok && !math.IsNaN(n) && !math.IsInf(n, 0) {
+						matched = true
+					}
+				case "boolean":
+					if _, ok := val.(bool); ok {
+						matched = true
+					}
+				case "array":
+					if _, ok := val.([]any); ok {
+						matched = true
+					}
+				case "object":
+					if _, ok := val.(map[string]any); ok {
+						matched = true
+					}
+				case "null":
+					if val == nil {
+						matched = true
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if !matched {
+				return fmt.Errorf("parameter %q must be one of types %s", k, strings.Join(unionTypes, "|"))
+			}
+			continue
+		}
+		if val == nil {
 			continue
 		}
 		ptype, _ := pdef["type"].(string)
@@ -322,7 +383,10 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"description": "What kind of activity",
 	}
 
-	reg("change_state", "Change one of your own stats (e.g. outfit or condition).", map[string]any{"name": str("stat name"), "value": str("new value")}, []string{"name", "value"}, false, d.ChangeState)
+	reg("change_state", "Change one of your own stats (e.g. outfit or condition).", map[string]any{
+		"name":  str("stat name"),
+		"value": map[string]any{"type": []string{"string", "number"}, "description": "new value"},
+	}, []string{"name", "value"}, false, d.ChangeState)
 	reg("character_voice", "Manage a character's TTS voice: show, search (ElevenLabs Voice Library), pick, describe, style, or remove.", map[string]any{
 		"action":      map[string]any{"type": "string", "enum": []string{"show", "search", "describe", "pick", "style", "remove"}, "description": "Voice action"},
 		"character":   str("character id"),
@@ -335,7 +399,7 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 	reg("clock_advance", "Advance simulation time forward by minutes.", map[string]any{"minutes": num("minutes to advance")}, []string{"minutes"}, true, d.ClockAdvance)
 	reg("clock_now", "Read current simulation clock time and speed.", nil, nil, true, d.ClockNow)
 	reg("clock_set_speed", "Set simulation clock speed (0 = paused).", map[string]any{"speed": num("speed multiplier")}, []string{"speed"}, true, d.ClockSetSpeed)
-	reg("continue_work", "Request continuation of current work/task on the next tick.", map[string]any{"note": str("continuation note")}, nil, true, d.ContinueWork)
+	reg("continue_work", "Request continuation of current work/task on the next tick.", map[string]any{"note": str("continuation note")}, []string{"note"}, true, d.ContinueWork)
 	reg("delay_task", "Extend the current active task deadline by minutes.", map[string]any{
 		"minutesLeft": num("How much longer in minutes"),
 		"reason":      str("Why it's taking longer"),
@@ -345,18 +409,28 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 	reg("grep", "Search inside world wiki Markdown files safely.", map[string]any{"pattern": str("regex or literal pattern")}, []string{"pattern"}, true, d.Grep)
 	reg("knowledge_explain", "Explain who knows about a wiki page or section.", map[string]any{"id": str("wiki page id")}, []string{"id"}, true, d.KnowledgeExplain)
 	reg("map_remove_place", "Remove a place from the world map.", map[string]any{"id": str("place id")}, []string{"id"}, true, d.MapRemovePlace)
-	reg("map_rename_place", "Rename an existing place on the world map.", map[string]any{"id": str("place id"), "name": str("new name")}, []string{"id", "name"}, true, d.MapRenamePlace)
+	reg("map_rename_place", "Rename an existing place ID on the world map.", map[string]any{
+		"from": str("current place id"),
+		"to":   str("new place id"),
+		"id":   str("alias for from"),
+		"name": str("display name when updating title"),
+	}, nil, true, d.MapRenamePlace)
 	reg("map_route", "Find routes and connected places from a place id.", map[string]any{"from": str("origin place id"), "to": str("destination place id")}, []string{"from"}, true, d.MapRoute)
 	reg("memory_consolidate", "Run sleep memory consolidation for a character.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryConsolidate)
 	reg("memory_preview", "Preview a character's recent stored memories.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryPreview)
 	reg("memory_restore", "Restore a character's last saved memory snapshot.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryRestore)
 	reg("refresh_skills", "Rescan world and character skills from disk.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.RefreshSkills)
-	reg("set_state", "Set a structured stat entry for a character.", map[string]any{"characterId": str("target character id (optional)"), "name": str("stat name"), "toward": str("optional target actor"), "value": str("value or null to reset")}, []string{"name"}, true, d.SetState)
+	reg("set_state", "Set a structured stat entry for a character.", map[string]any{
+		"characterId": str("target character id (optional)"),
+		"name":        str("stat name"),
+		"toward":      str("optional target actor"),
+		"value":       map[string]any{"type": []string{"string", "number", "null"}, "description": "value or null to reset"},
+	}, []string{"name", "value"}, true, d.SetState)
 	reg("start_task", "Choose what you do next, starting now.", map[string]any{
 		"type":        taskTypeEnum,
 		"description": str("What you're doing, plain words, what and where"),
 		"duration":    num("How long it'll take from now in minutes (at least 10)"),
-		"where":       str("Place ID where you will do this task or travel to"),
+		"where":       str("traveling"),
 		"afterwards":  desires.AfterwardsParameter(desires.DefaultConfig()),
 		"changes":     obj("State/outfit changes when starting, e.g. {\"outfit\":\"pajamas\"}"),
 		"summary":     str("Plain record of how your previous activity went"),
@@ -364,5 +438,11 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 	}, []string{"type", "description", "duration", "where", "afterwards"}, false, d.StartTask)
 	reg("wiki_lint", "Run structural lint checks over the world wiki.", nil, nil, true, d.WikiLint)
 	reg("world_audit", "Report current world counts, clock state, and active tasks.", nil, nil, true, d.WorldAudit)
-	reg("world_update", "Check pending world update report and layout status.", nil, nil, true, d.WorldUpdate)
+	reg("world_update", "Bring this world up to a newer downloaded release (actions: check, apply, conflicts, show, finish).", map[string]any{
+		"action":  map[string]any{"type": "string", "enum": []string{"check", "apply", "conflicts", "show", "finish"}, "description": "Update action"},
+		"layout":  map[string]any{"type": "string", "enum": []string{"keep", "reset"}, "description": "Keep arranged map positions or reset to creator's"},
+		"rehome":  map[string]any{"type": "string", "enum": []string{"stale", "all"}, "description": "Move only stranded characters or everyone home on finish"},
+		"path":    str("Relative file path for action=show"),
+		"version": map[string]any{"type": "string", "enum": []string{"new", "old", "update"}, "description": "Version to inspect for action=show"},
+	}, []string{"action"}, true, d.WorldUpdate)
 }

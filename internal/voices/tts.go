@@ -28,32 +28,52 @@ func NewClient(baseURL, apiKey string) *Client {
 }
 
 type SpeakRequest struct {
-	Provider string `json:"provider"` // "irodori", "openrp", "elevenlabs"
+	Provider string `json:"provider"` // "irodori", "openrp", "elevenlabs", "openai", "speech-cpp"
+	Model    string `json:"model,omitempty"`
 	VoiceID  string `json:"voiceId"`
 	Text     string `json:"text"`
+	BaseURL  string `json:"-"`
+	APIKey   string `json:"-"`
 }
 
 func (c *Client) Speak(ctx context.Context, req SpeakRequest) ([]byte, string, error) {
 	switch strings.ToLower(req.Provider) {
 	case "elevenlabs":
-		return c.speakElevenLabs(ctx, req.VoiceID, req.Text)
+		return c.speakElevenLabs(ctx, req)
 	default:
-		return c.speakOpenAIStyle(ctx, req.VoiceID, req.Text)
+		return c.speakOpenAIStyle(ctx, req)
 	}
 }
 
-func (c *Client) speakOpenAIStyle(ctx context.Context, voiceID, text string) ([]byte, string, error) {
+func (c *Client) speakOpenAIStyle(ctx context.Context, req SpeakRequest) ([]byte, string, error) {
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = "tts-1"
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"input": text,
-		"voice": voiceID,
+		"model": model,
+		"input": req.Text,
+		"voice": req.VoiceID,
 	})
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/audio/speech", bytes.NewReader(payload))
+	base := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	if base == "" {
+		base = c.baseURL
+	}
+	endpoint := base + "/v1/audio/speech"
+	if strings.HasSuffix(base, "/v1") {
+		endpoint = base + "/audio/speech"
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" {
+		apiKey = c.apiKey
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
@@ -74,21 +94,29 @@ func (c *Client) speakOpenAIStyle(ctx context.Context, voiceID, text string) ([]
 	return data, ct, nil
 }
 
-func (c *Client) speakElevenLabs(ctx context.Context, voiceID, text string) ([]byte, string, error) {
-	if voiceID == "" {
+func (c *Client) speakElevenLabs(ctx context.Context, req SpeakRequest) ([]byte, string, error) {
+	if req.VoiceID == "" {
 		return nil, "", fmt.Errorf("voiceId is required for elevenlabs")
 	}
+	modelID := strings.TrimSpace(req.Model)
+	if modelID == "" {
+		modelID = "eleven_multilingual_v2"
+	}
+	apiKey := strings.TrimSpace(req.APIKey)
+	if apiKey == "" {
+		apiKey = c.apiKey
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"text":     text,
-		"model_id": "eleven_multilingual_v2",
+		"text":     req.Text,
+		"model_id": modelID,
 	})
-	url := fmt.Sprintf("https://api.elevenlabs.io/v1/text-to-speech/%s", voiceID)
+	url := fmt.Sprintf("https://api.elevenlabs.io/v1/text-to-speech/%s", req.VoiceID)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("xi-api-key", c.apiKey)
+	httpReq.Header.Set("xi-api-key", apiKey)
 	resp, err := c.http.Do(httpReq)
 	if err != nil {
 		return nil, "", err

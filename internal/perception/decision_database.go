@@ -83,6 +83,11 @@ func OpenDecisionDatabase(dbPath string) (*DecisionDatabase, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if dbPath == ":memory:" {
+		db.SetConnMaxIdleTime(0)
+	}
 	schema := `
 CREATE TABLE IF NOT EXISTS decisions (
 	n INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -278,8 +278,8 @@ func classifyProviderFailure(errMsg string) (reason, message string, ok bool) {
 
 func clipErr(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 160 {
-		return s[:160] + "..."
+	if rs := []rune(s); len(rs) > 160 {
+		return string(rs[:160]) + "..."
 	}
 	return s
 }
@@ -373,7 +373,12 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 				time.Sleep(wait)
 			}
 		}
-		_ = s.perception.Drain(m.charID)
+		if m.byPlayer || verdict.Choice == "RESPOND" {
+			s.perception.MarkOwed(m.charID, sk, m.simMS)
+		}
+		// Pending items are already being handled by this turnQueue execution; do not call
+		// Drain() here (which would fire a second concurrent `runCharacterTurn` via deliver).
+		s.perception.ConsumePending(m.charID)
 	}
 	// Matches perception/perception.ts:2739 & messaging/register.ts:587-597:
 	// what the brain is shown is marked read immediately so the sender sees a read receipt.
@@ -731,8 +736,33 @@ func (s *Server) buildDialogueContext(charID, activeChatID, userText string, cur
 			if len(inboxLines) >= d.InboxRows {
 				break
 			}
+			addr := row.SessionKey
+			if _, after, ok := strings.Cut(addr, ":chat:"); ok && after != "" {
+				addr = "chat:" + after
+			}
+			names := make([]string, 0, len(row.Others))
+			for _, oid := range row.Others {
+				names = append(names, s.actorName(oid))
+			}
+			label := strings.TrimSpace(row.Title)
+			switch {
+			case label != "" && len(names) > 0:
+				label = fmt.Sprintf("%s (%s, %s)", label, strings.Join(names, ", "), addr)
+			case label != "":
+				label = fmt.Sprintf("%s (%s)", label, addr)
+			case len(names) > 0:
+				label = fmt.Sprintf("%s (%s)", strings.Join(names, ", "), addr)
+			default:
+				label = addr
+			}
+			badge := ""
+			if row.Unread > 0 {
+				badge = fmt.Sprintf(" [%d unread, unreplied]", row.Unread)
+			} else if row.Last.Sender != charID {
+				badge = " (unreplied)"
+			}
 			clip := contextengine.ClipLine(row.Last.Text, d.InboxLineTokens)
-			inboxLines = append(inboxLines, fmt.Sprintf("- %s (%s): %s: %s", row.Title, contextengine.FormatClock(row.Last.Timestamp, curSimMS), row.Last.SenderName, clip))
+			inboxLines = append(inboxLines, fmt.Sprintf("- %s%s [%s] %s: %s", label, badge, contextengine.FormatClock(row.Last.Timestamp, curSimMS), row.Last.SenderName, clip))
 		}
 	}
 	if len(inboxLines) == 0 {

@@ -78,6 +78,11 @@ func OpenMessageDB(dbPath string) (*MessageDB, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if dbPath == ":memory:" {
+		db.SetConnMaxIdleTime(0)
+	}
 	schema := `
 CREATE TABLE IF NOT EXISTS messages (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,

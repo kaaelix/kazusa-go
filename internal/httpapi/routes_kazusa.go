@@ -8,7 +8,9 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/editor"
+	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
@@ -64,9 +66,41 @@ func (s *Server) handleStageSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _, simSec := s.world.State()
-	if err := s.stage.SetOnstage(body.ID, body.Onstage, int64(simSec*1000)); err != nil {
+	simMS := int64(simSec * 1000)
+	prev := s.stage.Get(body.ID)
+	if err := s.stage.SetOnstage(body.ID, body.Onstage, simMS); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if !body.Onstage {
+		if s.msgSvc != nil {
+			s.msgSvc.Interrupt(body.ID, nil)
+			var locRec location.LocationRecord
+			if s.store.GetAgentJSON(body.ID, "location", &locRec) && locRec.PlaceID != "" {
+				s.msgSvc.LeavePlace(body.ID, locRec.PlaceID, "", simMS)
+			}
+		}
+		if s.slots != nil {
+			s.slots.CancelWait(body.ID)
+		}
+		if s.taskWakes != nil {
+			s.taskWakes.Set(body.ID, nil)
+		}
+		if s.arrivalWakes != nil {
+			s.arrivalWakes.Set(body.ID, nil)
+		}
+		if s.perception != nil {
+			s.perception.ForgetForeseen(body.ID)
+		}
+	} else if !prev.Onstage && prev.SinceMS > 0 {
+		var desRec desires.DesireRecord
+		if s.store.GetAgentJSON(body.ID, "desires", &desRec) {
+			_ = s.store.SetAgentJSON(body.ID, "desires", desires.ResumeAfter(desires.DefaultConfig(), desRec, prev.SinceMS, simMS))
+		}
+		s.syncAllTaskWakes()
+		if s.perception != nil {
+			go s.perception.Drain(body.ID)
+		}
 	}
 	s.world.Broadcast("stage", []string{body.ID}, map[string]any{"onstage": body.Onstage})
 	writeJSON(w, http.StatusOK, s.stage.Get(body.ID))

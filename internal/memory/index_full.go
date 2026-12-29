@@ -271,6 +271,9 @@ func NewMemoryIndex(opts MemoryIndexOptions) (*MemoryIndex, error) {
 	if err != nil {
 		return nil, err
 	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(0)
 	if _, err := db.Exec(fmt.Sprintf(
 		`CREATE VIRTUAL TABLE chunks USING fts5(scope UNINDEXED, page UNINDEXED, layer UNINDEXED, date UNINDEXED, news UNINDEXED, text, tokenize = '%s')`,
 		FTSTokenizer,
@@ -291,6 +294,9 @@ func NewMemoryIndex(opts MemoryIndexOptions) (*MemoryIndex, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	vdb.SetMaxOpenConns(1)
+	vdb.SetMaxIdleConns(1)
+	vdb.SetConnMaxIdleTime(0)
 	if _, err := vdb.Exec(`CREATE TABLE IF NOT EXISTS vectors (hash TEXT, model TEXT, vector BLOB, PRIMARY KEY (hash, model))`); err != nil {
 		_ = db.Close()
 		_ = vdb.Close()

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ToolDef describes an OpenAI-compatible function tool schema.
@@ -50,6 +51,8 @@ type CompactionConfig struct {
 	ReserveTokens       int
 	OnBeforeCompact     func(tokensBefore int)
 	OnAfterCompact      func(tokensBefore, tokensAfter int, summary string)
+	OnModelCallStart    func(turn int)
+	OnModelCallEnd      func(turn int, promptToks, compToks int, durMS int64, err error)
 }
 
 // ToolResult holds the final assistant reply plus all executed tool calls and token totals.
@@ -199,17 +202,31 @@ func (c *Client) ChatWithToolsCompacting(
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
+		if compact.OnModelCallStart != nil {
+			compact.OnModelCallStart(turn)
+		}
+		callStart := time.Now()
 		resp, err := c.http.Do(req)
 		if err != nil {
+			if compact.OnModelCallEnd != nil {
+				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), err)
+			}
 			return out, err
 		}
 		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		_ = resp.Body.Close()
 		if rerr != nil {
+			if compact.OnModelCallEnd != nil {
+				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), rerr)
+			}
 			return out, rerr
 		}
 		if resp.StatusCode >= 400 {
-			return out, fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, string(raw))
+			herr := fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, string(raw))
+			if compact.OnModelCallEnd != nil {
+				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), herr)
+			}
+			return out, herr
 		}
 
 		var parsed struct {
@@ -235,7 +252,14 @@ func (c *Client) ChatWithToolsCompacting(
 			} `json:"usage"`
 		}
 		if err := json.Unmarshal(raw, &parsed); err != nil {
-			return out, fmt.Errorf("decode response: %w", err)
+			uerr := fmt.Errorf("decode response: %w", err)
+			if compact.OnModelCallEnd != nil {
+				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), uerr)
+			}
+			return out, uerr
+		}
+		if compact.OnModelCallEnd != nil {
+			compact.OnModelCallEnd(turn, parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, time.Since(callStart).Milliseconds(), nil)
 		}
 		out.PromptToks += parsed.Usage.PromptTokens
 		out.CompToks += parsed.Usage.CompletionTokens

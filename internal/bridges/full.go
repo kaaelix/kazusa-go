@@ -507,3 +507,23 @@ func (b *CoreBridge) MarkOutgoingDedup(deliveryID string) bool {
 	}
 	return true
 }
+
+// Outgoing forwards an in-world message to its linked external bridge channel if linked and not already posted.
+func (b *CoreBridge) Outgoing(chatID, deliveryID string, line OutgoingLine) {
+	if chatID == "" || strings.TrimSpace(line.Text) == "" {
+		return
+	}
+	if deliveryID != "" && !b.MarkOutgoingDedup(deliveryID) {
+		return
+	}
+	b.mu.Lock()
+	lk, ok := b.links[chatID]
+	tr := b.transport
+	b.mu.Unlock()
+	if !ok || lk.ChannelID == "" || tr == nil {
+		return
+	}
+	if err := tr.Post(lk.ChannelID, line); err != nil && b.deps.Warn != nil {
+		b.deps.Warn(fmt.Sprintf("bridge post to %s failed: %v", lk.ChannelID, err))
+	}
+}

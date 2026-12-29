@@ -203,6 +203,9 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if s.taskWakes != nil {
 				s.taskWakes.Rearm()
 			}
+			if s.arrivalWakes != nil {
+				s.arrivalWakes.Rearm()
+			}
 			if before.Speed <= 0 && snap.Speed > 0 {
 				// Matches perception/register.ts & perception.ts:1274-1279: drain queued & deferred items when clock resumes.
 				if s.perception != nil {
@@ -280,8 +283,21 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			_ = s.stage.ReleasePlayer(pc.ID, simMS)
 			if wasBroughtOn && personID != meta.UserID && personID != "owner" {
 				_ = s.stage.SetOnstage(pc.ID, false, simMS)
+				if s.msgSvc != nil {
+					s.msgSvc.Interrupt(pc.ID, nil)
+					var locRec location.LocationRecord
+					if s.store.GetAgentJSON(pc.ID, "location", &locRec) && locRec.PlaceID != "" {
+						s.msgSvc.LeavePlace(pc.ID, locRec.PlaceID, "", simMS)
+					}
+				}
 				if s.slots != nil {
 					s.slots.CancelWait(pc.ID)
+				}
+				if s.taskWakes != nil {
+					s.taskWakes.Set(pc.ID, nil)
+				}
+				if s.arrivalWakes != nil {
+					s.arrivalWakes.Set(pc.ID, nil)
 				}
 				if s.perception != nil {
 					s.perception.ForgetForeseen(pc.ID)
@@ -417,6 +433,9 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				if s.taskWakes != nil {
 					s.taskWakes.Set(id, nil)
 				}
+				if s.arrivalWakes != nil {
+					s.arrivalWakes.Set(id, nil)
+				}
 				if s.msgSvc != nil {
 					var locRec location.LocationRecord
 					placeID := ""
@@ -467,6 +486,14 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 					s.taskWakes.Set(id, &endAt)
 				}
 			}
+			if locRec.Trip != nil && s.stage.IsAIControlled(id) {
+				if locRec.Trip.ArriveAt <= simMS {
+					s.settleTripArrival(id, simMS)
+				} else {
+					arrAt := locRec.Trip.ArriveAt
+					s.scheduleTripArrival(id, &arrAt)
+				}
+			}
 			// Drain only pending inbox items that arrived while offstage (`perception.drain(id)`).
 			if s.perception != nil {
 				_ = s.perception.Drain(id)
@@ -512,11 +539,17 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				// Match stage/register.ts:171-174: a character brought onstage by a non-owner collaborator goes back offstage on release.
 				if wasBroughtOn && wasPlayedBy != "" && wasPlayedBy != meta.UserID && wasPlayedBy != "owner" {
 					_ = s.stage.SetOnstage(cur, false, simMS)
+					if s.msgSvc != nil {
+						s.msgSvc.Interrupt(cur, nil)
+					}
 					if s.slots != nil {
 						s.slots.CancelWait(cur)
 					}
 					if s.taskWakes != nil {
 						s.taskWakes.Set(cur, nil)
+					}
+					if s.arrivalWakes != nil {
+						s.arrivalWakes.Set(cur, nil)
 					}
 					if s.perception != nil {
 						s.perception.ForgetForeseen(cur)
@@ -616,7 +649,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if ws == "" {
 				return false
 			}
-			_, err := os.Stat(filepath.Join(ws, "wiki", target+".md"))
+			_, err := os.Stat(filepath.Join(ws, "wiki", "people", target+".md"))
 			return err == nil
 		},
 		Forget: func(id string) error {
@@ -759,6 +792,18 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if err != nil {
 				return nil, err
 			}
+			wsDirs := s.allWorkspaceDirs()
+			for _, remID := range outcome.Remove {
+				if _, remChanged, rerr := location.RemovePlacePages(s.wikiDir, wsDirs, remID, "", s.wikiDir, nil); rerr == nil {
+					outcome.Changed = append(outcome.Changed, remChanged...)
+				}
+			}
+			for _, ren := range outcome.Renamed {
+				if renChanged := location.RenameCards(wsDirs, ren.ID, ren.Name, s.wikiDir); len(renChanged) > 0 {
+					outcome.Changed = append(outcome.Changed, renChanged...)
+				}
+			}
+			s.invalidateFullMap()
 			invalidatePlacesCache()
 			s.invalidateFullMemoryIndex()
 			changed := outcome.Changed

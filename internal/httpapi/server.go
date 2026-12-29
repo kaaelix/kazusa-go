@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/bridges"
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
@@ -65,6 +66,7 @@ type Server struct {
 	ledger        *core.LedgerStore
 	userSettings  *core.UserSettingsStore
 	taskWakes     *taskman.WakeSchedule
+	arrivalWakes  *taskman.WakeSchedule
 	fullMap       *location.FullWorldMap
 	fullMapMu     sync.RWMutex
 	turnQ         *turnScheduler
@@ -73,7 +75,11 @@ type Server struct {
 	traces        *perception.TraceRing
 	llm           *providers.Client
 	rec           *recorder.Recorder
-	tts           *voices.Client
+	tts            *voices.Client
+	clipCache      *voices.ClipCache
+	clipCacheMu    sync.Mutex
+	voiceMoments   *voices.MomentTracker
+	voiceMomentsMu sync.Mutex
 	discord       *bridges.DiscordBridge
 	nextURL       string
 	wikiDir       string
@@ -125,10 +131,24 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 						"type":       "action",
 						"timestamp":  cm.Timestamp,
 					}
+					if cm.Face != nil && cm.Face.Name != "" {
+						msgMap["face"] = map[string]string{"name": cm.Face.Name}
+					}
 					s.world.Broadcast("message.sent", ev.Delivery.Audience, map[string]any{
 						"chatId":  ev.Delivery.ChatID,
 						"message": msgMap,
 					})
+				}
+				// Forward outbound messages to linked Discord channels (`bridges/register.ts:76`).
+				if ev.Delivery != nil && s.discord != nil && s.discord.Core() != nil && !strings.HasPrefix(ev.Delivery.Params.RequestID, "discord:") {
+					d := *ev.Delivery
+					txt := strings.TrimSpace(d.Params.Text)
+					if txt != "" {
+						go s.discord.Core().Outgoing(d.ChatID, d.ID, bridges.OutgoingLine{
+							Name: d.SenderName,
+							Text: txt,
+						})
+					}
 				}
 			case "typing":
 				if ev.Typing != nil {
@@ -144,7 +164,200 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 			}
 		})
 		s.initPerceptionWiring()
+		s.initDiscordBridge()
 	}
+}
+
+func (s *Server) sharedClipCache() *voices.ClipCache {
+	s.clipCacheMu.Lock()
+	defer s.clipCacheMu.Unlock()
+	if s.clipCache == nil {
+		s.clipCache = voices.NewClipCache(s.cfg.DataDir)
+	}
+	return s.clipCache
+}
+
+func (s *Server) voiceProviderConfig(provider string) (baseURL, apiKey string) {
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	if s.store != nil && prov != "" {
+		if k, addr, _, ok := s.store.GetProviderKey(prov); ok {
+			apiKey = k
+			baseURL = addr
+		}
+		var cps []providers.CustomProvider
+		if s.store.GetWorldJSON("custom_providers", &cps) {
+			for _, cp := range cps {
+				if strings.EqualFold(cp.ID, prov) {
+					if baseURL == "" {
+						baseURL = cp.Address
+					}
+					break
+				}
+			}
+		}
+	}
+	if apiKey == "" && prov != "" {
+		apiKey = os.Getenv(strings.ToUpper(strings.ReplaceAll(prov, "-", "_")) + "_API_KEY")
+	}
+	if baseURL == "" {
+		switch prov {
+		case "openrp":
+			baseURL = "https://api.openrp.ai/v1"
+		case "openai":
+			baseURL = "https://api.openai.com/v1"
+		case "speech-cpp", "irodori":
+			baseURL = s.cfg.TTSBaseURL
+		}
+	}
+	return baseURL, apiKey
+}
+
+func (s *Server) initDiscordBridge() {
+	if s.discord == nil || s.msgSvc == nil {
+		return
+	}
+	// Migrate legacy `discord_bridge_links` (chatID->channelID) into unified `discord_links` (channelID->chatID).
+	if s.store != nil {
+		var legacy map[string]string
+		if s.store.GetWorldJSON("discord_bridge_links", &legacy) && len(legacy) > 0 {
+			for chatID, chID := range legacy {
+				if chID != "" && chatID != "" {
+					_ = s.discord.LinkChannel(chID, chatID)
+				}
+			}
+			_ = s.store.SetWorldJSON("discord_bridge_links", map[string]string{})
+		}
+	}
+	deliverInbound := func(chatID, senderID, senderName, text, reqID string, byPlayer bool) (string, error) {
+		simMS := s.currentSimMS()
+		sk := s.canonicalSendSessionKey(senderID, chatID)
+		res, err := s.msgSvc.Send(senderID, senderName, messaging.SendRequest{
+			RequestID:  reqID,
+			SessionKey: sk,
+			Text:       text,
+		}, s.allRosterMap(), byPlayer)
+		if err != nil {
+			return "", err
+		}
+		bChat := res.ChatID
+		if bChat == "" {
+			bChat = chatID
+		}
+		_, _ = s.store.AppendMessage(float64(simMS)/1000.0, bChat, senderID, text)
+		aud := s.msgSvc.MembersOf(bChat)
+		s.world.Broadcast("message.sent", aud, map[string]any{
+			"chatId": bChat,
+			"message": map[string]any{
+				"id": res.Message.ID, "requestId": reqID, "sequence": res.Message.Sequence,
+				"senderId": senderID, "senderName": senderName, "text": text, "timestamp": simMS,
+			},
+		})
+		bURL, key, mdl := s.loadLLMConfig("")
+		isGrp := !strings.HasPrefix(bChat, "direct:")
+		for idx, member := range aud {
+			if member == senderID || strings.HasPrefix(member, "user:") || strings.HasPrefix(member, "guest:") || member == "owner" {
+				continue
+			}
+			peerSK := s.canonicalSendSessionKey(member, bChat)
+			item := perception.PendingItem{
+				ID: res.Message.ID, SessionKey: peerSK, Sender: senderID, SenderName: senderName,
+				Text: text, Timestamp: simMS, ByPlayer: byPlayer, OneToOne: !isGrp,
+			}
+			if s.perception != nil {
+				s.perception.Receive(member, item)
+			}
+			if s.stage != nil && !s.stage.IsAIControlled(member) {
+				continue
+			}
+			if s.turnQ != nil && bURL != "" && mdl != "" && s.llm != nil {
+				s.turnQ.enqueue(queuedStimulus{
+					chatID: bChat, sessionKey: peerSK, deliveryIDs: []string{res.Message.ID},
+					charID: member, planID: reqID, senderID: senderID, senderName: senderName, text: text,
+					simMS: simMS, isGroup: isGrp, byPlayer: byPlayer,
+					baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
+				}, s.coalesceDelayFor(member, item))
+			}
+		}
+		return res.Message.ID, nil
+	}
+	s.discord.SetCore(bridges.NewCoreBridge(bridges.BridgeDeps{
+		ChatExists: func(chatID string) bool {
+			return s.msgSvc.HasChat(chatID)
+		},
+		PersonOf: func(accountID string) *bridges.LinkedPerson {
+			if s.userSettings == nil {
+				return nil
+			}
+			personID, ok := s.userSettings.ByDiscord(accountID)
+			if !ok || personID == "" {
+				return nil
+			}
+			lp := &bridges.LinkedPerson{Person: personID}
+			if played := s.playingActorFor(personID); played != nil && played.ID != "" {
+				lp.ActorID = played.ID
+				lp.ActorName = played.Name
+			}
+			return lp
+		},
+		LinkAccount: func(person string, acc bridges.PlatformAccount) bool {
+			if s.userSettings == nil || person == "" {
+				return false
+			}
+			cur := s.userSettings.Get(person)
+			cur.Discord = &core.LinkedAccount{
+				ID:       acc.ID,
+				Name:     acc.Name,
+				LinkedAt: time.Now().UnixMilli(),
+			}
+			s.userSettings.Set(person, cur)
+			return true
+		},
+		PostAsCharacter: func(chatID string, linked bridges.LinkedPerson, text, requestID string, _ *bridges.IncomingPicture) (string, error) {
+			return deliverInbound(chatID, linked.ActorID, linked.ActorName, text, requestID, true)
+		},
+		PostAsGuest: func(chatID, guestID, guestName, text, requestID string, _ *bridges.IncomingPicture) error {
+			msgID, err := s.msgSvc.PostAsGuest(chatID, guestID, guestName, text, requestID, "")
+			if err != nil {
+				return err
+			}
+			simMS := s.currentSimMS()
+			_, _ = s.store.AppendMessage(float64(simMS)/1000.0, chatID, guestID, text)
+			aud := s.msgSvc.MembersOf(chatID)
+			s.world.Broadcast("message.sent", aud, map[string]any{
+				"chatId": chatID,
+				"message": map[string]any{
+					"id": msgID, "requestId": requestID, "senderId": guestID, "senderName": guestName,
+					"text": text, "timestamp": simMS,
+				},
+			})
+			bURL, key, mdl := s.loadLLMConfig("")
+			for idx, member := range aud {
+				if member == guestID || strings.HasPrefix(member, "user:") || strings.HasPrefix(member, "guest:") || member == "owner" {
+					continue
+				}
+				peerSK := s.canonicalSendSessionKey(member, chatID)
+				item := perception.PendingItem{
+					ID: msgID, SessionKey: peerSK, Sender: guestID, SenderName: guestName,
+					Text: text, Timestamp: simMS, ByPlayer: false, OneToOne: false,
+				}
+				if s.perception != nil {
+					s.perception.Receive(member, item)
+				}
+				if s.stage != nil && !s.stage.IsAIControlled(member) {
+					continue
+				}
+				if s.turnQ != nil && bURL != "" && mdl != "" && s.llm != nil {
+					s.turnQ.enqueue(queuedStimulus{
+						chatID: chatID, sessionKey: peerSK, deliveryIDs: []string{msgID},
+						charID: member, planID: requestID, senderID: guestID, senderName: guestName, text: text,
+						simMS: simMS, isGroup: true, byPlayer: false,
+						baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
+					}, s.coalesceDelayFor(member, item))
+				}
+			}
+			return nil
+		},
+	}))
 }
 
 func (s *Server) AttachPhase1Engines(
@@ -660,6 +873,25 @@ func (s *Server) handleVoicesSpeak(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Text == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
 		return
+	}
+	if req.Provider == "" {
+		if sel := s.readModelSelection(); sel.Voice != "" && sel.Voice != "off" {
+			if p, m, ok := strings.Cut(sel.Voice, "/"); ok {
+				req.Provider = p
+				if req.Model == "" {
+					req.Model = m
+				}
+			}
+		}
+	}
+	if req.BaseURL == "" || req.APIKey == "" {
+		vBase, vKey := s.voiceProviderConfig(req.Provider)
+		if req.BaseURL == "" {
+			req.BaseURL = vBase
+		}
+		if req.APIKey == "" {
+			req.APIKey = vKey
+		}
 	}
 	audio, ct, err := s.tts.Speak(r.Context(), req)
 	if err != nil {

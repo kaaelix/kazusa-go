@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -30,7 +31,6 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
-	"github.com/f1yingbanana/kazusa-go/internal/worldupdate"
 )
 
 func (s *Server) AttachDecisionDB(db *perception.DecisionDatabase) {
@@ -377,6 +377,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if s.taskWakes != nil {
 			s.taskWakes.Close()
 		}
+		if s.arrivalWakes != nil {
+			s.arrivalWakes.Close()
+		}
 		if s.clk != nil {
 			_ = s.clk.Close()
 		}
@@ -500,20 +503,144 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		}
 		return snap, err
 	})
+	describeDesires := func(cfg desires.Config, id string, rec *desires.DesireRecord, at int64) map[string]any {
+		lvls := desires.LevelsAt(cfg, rec, at)
+		byName := make(map[string]any, len(lvls))
+		for name, lvl := range lvls {
+			byName[name] = map[string]any{
+				"level": lvl,
+				"state": desires.StateOf(cfg, lvl),
+			}
+		}
+		out := map[string]any{
+			"agentId": id,
+			"at":      at,
+			"desires": byName,
+			"drain":   desires.DrainRates(cfg, rec),
+		}
+		if rec != nil && rec.Effects != nil {
+			out["effects"] = rec.Effects
+		}
+		return out
+	}
+	isCastCharacter := func(id string) bool {
+		if id == "" || id == "owner" || strings.HasPrefix(id, "user:") || strings.HasPrefix(id, "guest:") {
+			return false
+		}
+		meta := s.loadWorldMeta()
+		if id == meta.UserID || (meta.SystemAgent != "" && id == meta.SystemAgent) {
+			return false
+		}
+		return s.allRosterMap()[id]
+	}
 	rt.RegisterRPC("desires.get", func(_ context.Context, params map[string]any) (any, error) {
 		id, _ := params["agentId"].(string)
+		id = strings.TrimSpace(id)
+		if !isCastCharacter(id) {
+			return nil, fmt.Errorf("agentId must name a configured character")
+		}
+		cfg := desires.DefaultConfig()
+		if s.desiresSvc != nil {
+			cfg = s.desiresSvc.Config
+		}
 		var rec desires.DesireRecord
 		var ptr *desires.DesireRecord
 		if s.store.GetAgentJSON(id, "desires", &rec) {
 			ptr = &rec
 		}
-		return desires.LevelsAt(desires.DefaultConfig(), ptr, s.currentSimMS()), nil
+		return describeDesires(cfg, id, ptr, s.currentSimMS()), nil
 	})
-	rt.RegisterRPC("desires.configure", func(_ context.Context, _ map[string]any) (any, error) {
-		if s.desiresSvc != nil {
-			return s.desiresSvc.Config, nil
+	rt.RegisterRPC("desires.configure", func(_ context.Context, params map[string]any) (any, error) {
+		id, _ := params["agentId"].(string)
+		id = strings.TrimSpace(id)
+		if !isCastCharacter(id) {
+			return nil, fmt.Errorf("agentId must name a configured character")
 		}
-		return desires.DefaultConfig(), nil
+		cfg := desires.DefaultConfig()
+		if s.desiresSvc != nil {
+			cfg = s.desiresSvc.Config
+		}
+		validDesire := make(map[string]bool, len(cfg.Catalog))
+		for _, d := range cfg.Catalog {
+			validDesire[d.Name] = true
+		}
+		nowMS := s.currentSimMS()
+		var cur desires.DesireRecord
+		var curPtr *desires.DesireRecord
+		if s.store.GetAgentJSON(id, "desires", &cur) {
+			curPtr = &cur
+		}
+		anchored := desires.AnchorAt(cfg, curPtr, nowMS)
+		nextDrain := make(map[string]float64, len(anchored.Drain))
+		for k, v := range anchored.Drain {
+			nextDrain[k] = v
+		}
+		if rawDrainVal, hasDrain := params["drain"]; hasDrain && rawDrainVal != nil {
+			rawDrain, ok := rawDrainVal.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("drain must be an object")
+			}
+			for name, rawVal := range rawDrain {
+				if !validDesire[name] {
+					return nil, fmt.Errorf("unknown desire %q", name)
+				}
+				if rawVal == nil {
+					delete(nextDrain, name)
+					continue
+				}
+				rate, ok := rawVal.(float64)
+				if !ok || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
+					return nil, fmt.Errorf("invalid drain rate for %q", name)
+				}
+				nextDrain[name] = rate
+			}
+		}
+		nextLevels := make(map[string]float64, len(anchored.Levels))
+		for k, v := range anchored.Levels {
+			nextLevels[k] = v
+		}
+		if rawLevelsVal, hasLevels := params["levels"]; hasLevels && rawLevelsVal != nil {
+			rawLevels, ok := rawLevelsVal.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("levels must be an object")
+			}
+			for name, rawVal := range rawLevels {
+				if !validDesire[name] {
+					return nil, fmt.Errorf("unknown desire %q", name)
+				}
+				if rawVal == nil {
+					return nil, fmt.Errorf("invalid level for %q: null is not allowed", name)
+				}
+				switch v := rawVal.(type) {
+				case float64:
+					if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+						return nil, fmt.Errorf("invalid level for %q: must be 0..100", name)
+					}
+					nextLevels[name] = v
+				case string:
+					lvl, ok := desires.LevelOf(cfg, v)
+					if !ok {
+						return nil, fmt.Errorf("invalid state %q for %q", v, name)
+					}
+					nextLevels[name] = lvl
+				default:
+					return nil, fmt.Errorf("invalid level type for %q", name)
+				}
+			}
+		}
+		rec := desires.DesireRecord{
+			AnchorAt: anchored.AnchorAt,
+			Levels:   nextLevels,
+			Effects:  anchored.Effects,
+			Drain:    nextDrain,
+		}
+		if err := s.store.SetAgentJSON(id, "desires", rec); err != nil {
+			return nil, err
+		}
+		if s.world != nil {
+			s.world.Broadcast("desires", []string{id}, map[string]any{"characterId": id, "record": rec})
+		}
+		return describeDesires(cfg, id, &rec, nowMS), nil
 	})
 	rt.RegisterRPC("location.place", func(_ context.Context, params map[string]any) (any, error) {
 		actorID, _ := params["actorId"].(string)
@@ -521,11 +648,26 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if actorID == "" || placeID == "" {
 			return nil, fmt.Errorf("actorId and placeId required")
 		}
+		nowMS := s.currentSimMS()
+		var prev location.LocationRecord
+		oldPlace := ""
+		if s.store.GetAgentJSON(actorID, "location", &prev) {
+			pos := location.PositionAt(prev, nowMS)
+			if pos.Kind == "at" {
+				oldPlace = pos.PlaceID
+				// Match location/register.ts:1117-1118: no-op when already standing at placeID.
+				if oldPlace == placeID && prev.Trip == nil {
+					return prev, nil
+				}
+			}
+		}
 		if err := s.store.MoveCharacter(actorID, placeID); err != nil {
 			return nil, err
 		}
-		rec := location.LocationRecord{PlaceID: placeID, Since: s.currentSimMS()}
+		rec := location.LocationRecord{PlaceID: placeID, Since: nowMS}
 		_ = s.store.SetAgentJSON(actorID, "location", rec)
+		s.scheduleTripArrival(actorID, nil)
+		s.onLocationMoved(actorID, rec, oldPlace, nowMS)
 		s.world.Broadcast("move", []string{actorID}, map[string]any{"location": placeID})
 		return rec, nil
 	})
@@ -533,30 +675,45 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 	// --- Wire all 21 original Kazusa plugin tools ---
 	runtime.RegisterAllPluginTools(rt.Tools(), runtime.ToolDeps{
 		ChangeState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			// Match stats/register.ts:559-626: mutate own structured stats record (never desires).
+			// Match stats/register.ts:559-592: only allow character's own catalog states (e.g. outfits), never desires.
 			name, _ := args["name"].(string)
 			name = strings.TrimSpace(name)
 			if name == "" {
 				return "", fmt.Errorf("stat name is required")
 			}
-			val := args["value"]
-			if name == "mood" {
-				if sv, ok := val.(string); ok && sv != "" {
-					_ = s.store.UpdateCharacterMood(tc.AgentID, sv)
+			cat := s.statsCatalogFor(tc.AgentID)
+			own := stats.OwnChoices(cat)
+			if len(own) == 0 {
+				return "", fmt.Errorf("you have no changeable states right now (use start_task afterwards for desires)")
+			}
+			var targetDef *stats.StatDef
+			allowedNames := make([]string, 0, len(own))
+			for i := range own {
+				allowedNames = append(allowedNames, own[i].Name)
+				if own[i].Name == name {
+					targetDef = &own[i]
 				}
 			}
+			if targetDef == nil {
+				return "", fmt.Errorf("unknown state %q (changeable states: %s)", name, strings.Join(allowedNames, ", "))
+			}
+			val := args["value"]
 			var rec stats.FullRecord
 			_ = s.store.GetAgentJSON(tc.AgentID, "stats", &rec)
-			var ep *stats.StatEntry
-			if val != nil {
-				ep = &stats.StatEntry{Value: val, At: tc.SimTimeMS, By: "character"}
+			applied := stats.OwnChanges(cat, &rec, map[string]any{name: val})
+			if len(applied) == 0 {
+				return fmt.Sprintf("state %s unchanged", name), nil
 			}
-			updated := stats.WithEntry(&rec, stats.StatTarget{Name: name}, ep)
-			if err := s.store.SetAgentJSON(tc.AgentID, "stats", updated); err != nil {
+			for _, ch := range applied {
+				rec = stats.WithEntry(&rec, stats.StatTarget{Name: ch.Stat.Name}, &stats.StatEntry{
+					Value: ch.Value, At: tc.SimTimeMS, By: "character",
+				})
+			}
+			if err := s.store.SetAgentJSON(tc.AgentID, "stats", rec); err != nil {
 				return "", err
 			}
-			s.world.Broadcast("stats", []string{tc.AgentID}, map[string]any{"characterId": tc.AgentID, "record": updated})
-			return fmt.Sprintf("state %s updated", name), nil
+			s.world.Broadcast("stats", []string{tc.AgentID}, map[string]any{"characterId": tc.AgentID, "record": rec})
+			return fmt.Sprintf("state %s updated to %v", name, applied[0].Value), nil
 		},
 		CharacterVoice: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
 			// Match kazusa-ref `voices/register.ts:1205-1272` (`character_voice` tool: show/search/pick/describe/style/remove).
@@ -718,14 +875,39 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				if err != nil {
 					return nil, err
 				}
-				return []taskman.PreparedTaskCommit{
+				commits := []taskman.PreparedTaskCommit{
 					{
 						Commit: func(lease taskman.TaskLease) (*taskman.TaskCommitReport, error) {
 							s.applyTaskDesireTargets(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, desireTargets)
 							return nil, nil
 						},
 					},
-				}, nil
+				}
+				// Stretch active trip via location.PlanDelay (`location/register.ts:1009-1047`).
+				var locRec location.LocationRecord
+				if s.store.GetAgentJSON(tc.AgentID, "location", &locRec) && locRec.Trip != nil {
+					if fm := s.ensureFullMap(); fm != nil {
+						mv := location.PlanDelay(fm, &locRec, tr.AtMS, location.ActiveTaskInput{
+							ID: tr.Task.ID, Type: string(tr.Task.Type), Description: tr.Task.Description, EndAtMS: tr.Task.EndAtMS(),
+						})
+						if mv.Record != nil {
+							recCopy := *mv.Record
+							commits = append(commits, taskman.PreparedTaskCommit{
+								Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+									_ = s.store.SetAgentJSON(tc.AgentID, "location", recCopy)
+									if recCopy.Trip != nil {
+										arrAt := recCopy.Trip.ArriveAt
+										s.scheduleTripArrival(tc.AgentID, &arrAt)
+									} else {
+										s.scheduleTripArrival(tc.AgentID, nil)
+									}
+									return nil, nil
+								},
+							})
+						}
+					}
+				}
+				return commits, nil
 			}))
 			if !res.Success {
 				return "", fmt.Errorf("%s", res.Message)
@@ -803,12 +985,35 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if err != nil {
 				return "", err
 			}
+			wsDirs := s.allWorkspaceDirs()
+			for _, remID := range out.Remove {
+				if _, remChanged, rerr := location.RemovePlacePages(s.wikiDir, wsDirs, remID, "", s.wikiDir, nil); rerr == nil {
+					out.Changed = append(out.Changed, remChanged...)
+				}
+			}
+			s.invalidateFullMap()
 			invalidatePlacesCache()
+			s.invalidateFullMemoryIndex()
 			b, _ := json.Marshal(out)
 			return string(b), nil
 		},
 		MapRenamePlace: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["id"].(string)
+			from, _ := args["from"].(string)
+			to, _ := args["to"].(string)
+			if strings.TrimSpace(from) == "" {
+				from, _ = args["id"].(string)
+			}
+			if strings.TrimSpace(to) != "" {
+				changed, err := location.RenamePlacePages(s.wikiDir, s.allWorkspaceDirs(), from, to, s.wikiDir)
+				if err != nil {
+					return "", err
+				}
+				s.invalidateFullMap()
+				invalidatePlacesCache()
+				s.invalidateFullMemoryIndex()
+				b, _ := json.Marshal(map[string]any{"from": from, "to": to, "changed": changed})
+				return string(b), nil
+			}
 			name, _ := args["name"].(string)
 			wf, _ := location.LoadWorld(s.wikiDir, nil)
 			var fm *location.FullWorldMap
@@ -816,12 +1021,17 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				fm = wf.Map
 			}
 			out, err := location.ApplyPlaceEdit(s.wikiDir, fm, location.PlaceEditSpec{
-				Update: map[string]location.PlaceUpdateSpec{id: {Name: &name}},
+				Update: map[string]location.PlaceUpdateSpec{from: {Name: &name}},
 			}, s.wikiDir)
 			if err != nil {
 				return "", err
 			}
+			for _, ren := range out.Renamed {
+				out.Changed = append(out.Changed, location.RenameCards(s.allWorkspaceDirs(), ren.ID, ren.Name, s.wikiDir)...)
+			}
+			s.invalidateFullMap()
 			invalidatePlacesCache()
+			s.invalidateFullMemoryIndex()
 			b, _ := json.Marshal(out)
 			return string(b), nil
 		},
@@ -965,7 +1175,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						oldPlace := ""
 						if s.store.GetAgentJSON(tc.AgentID, "location", &locRec) && locRec.PlaceID != "" {
 							locPtr = &locRec
-							oldPlace = locRec.PlaceID
+							if pos := location.PositionAt(locRec, tr.AtMS); pos.Kind == "at" {
+								oldPlace = pos.PlaceID
+							}
 						}
 						mv, err := location.PlanStart(fm, locPtr, tr.AtMS, location.ActiveTaskInput{
 							ID: tr.Task.ID, Type: string(tr.Task.Type), Description: tr.Task.Description, EndAtMS: tr.Task.EndAtMS(),
@@ -982,30 +1194,25 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 							Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
 								if mv.Record != nil {
 									if mv.Record.Trip != nil {
-										if s.msgSvc != nil && oldPlace != "" {
-											destLabel := mv.Record.Trip.To
-											if s.worldMap != nil {
-												destLabel = s.worldMap.PlaceLabel(mv.Record.Trip.To)
-											}
-											s.msgSvc.LeavePlace(tc.AgentID, oldPlace, destLabel, tr.AtMS)
-										}
 										_ = s.store.SetAgentJSON(tc.AgentID, "location", *mv.Record)
-										s.checkEncounters(tc.AgentID, *mv.Record, tr.AtMS)
+										arrAt := mv.Record.Trip.ArriveAt
+										s.scheduleTripArrival(tc.AgentID, &arrAt)
+										s.onLocationMoved(tc.AgentID, *mv.Record, oldPlace, tr.AtMS)
 										s.world.Broadcast("travel", []string{tc.AgentID}, map[string]any{
 											"from": oldPlace, "to": mv.Record.Trip.To, "arriveAt": mv.Record.Trip.ArriveAt,
 										})
 									} else if mv.Record.PlaceID != "" {
-										if s.msgSvc != nil && oldPlace != "" && oldPlace != mv.Record.PlaceID {
-											destLabel := mv.Record.PlaceID
-											if s.worldMap != nil {
-												destLabel = s.worldMap.PlaceLabel(mv.Record.PlaceID)
-											}
-											s.msgSvc.LeavePlace(tc.AgentID, oldPlace, destLabel, tr.AtMS)
+										savedRec := *mv.Record
+										// Match location/register.ts:1032-1036: preserve Noticed when staying at the same place.
+										if oldPlace != "" && oldPlace == savedRec.PlaceID && len(locRec.Noticed) > 0 {
+											savedRec.Noticed = append([]string(nil), locRec.Noticed...)
 										}
-										_ = s.store.SetAgentJSON(tc.AgentID, "location", *mv.Record)
-										_ = s.store.MoveCharacter(tc.AgentID, mv.Record.PlaceID)
-										if oldPlace != mv.Record.PlaceID {
-											s.world.Broadcast("move", []string{tc.AgentID}, map[string]any{"location": mv.Record.PlaceID})
+										_ = s.store.SetAgentJSON(tc.AgentID, "location", savedRec)
+										s.scheduleTripArrival(tc.AgentID, nil)
+										_ = s.store.MoveCharacter(tc.AgentID, savedRec.PlaceID)
+										if oldPlace != savedRec.PlaceID {
+											s.onLocationMoved(tc.AgentID, savedRec, oldPlace, tr.AtMS)
+											s.world.Broadcast("move", []string{tc.AgentID}, map[string]any{"location": savedRec.PlaceID})
 										}
 									}
 								}
@@ -1025,20 +1232,23 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						return nil, nil
 					},
 				})
-				// Extension 3: State/outfit `changes` when starting the task.
+				// Extension 3: State/outfit `changes` filtered via `stats.OwnChanges` (`stats/register.ts:284-303`) + SSE broadcast.
 				if chRaw, ok := args["changes"].(map[string]any); ok && len(chRaw) > 0 {
 					commits = append(commits, taskman.PreparedTaskCommit{
 						Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
 							var stRec stats.FullRecord
 							_ = s.store.GetAgentJSON(tc.AgentID, "stats", &stRec)
-							for k, v := range chRaw {
-								if strings.TrimSpace(k) != "" {
-									stRec = stats.WithEntry(&stRec, stats.StatTarget{Name: k}, &stats.StatEntry{
-										Value: v, At: tr.AtMS, By: "character",
-									})
-								}
+							applied := stats.OwnChanges(s.statsCatalogFor(tc.AgentID), &stRec, chRaw)
+							if len(applied) == 0 {
+								return nil, nil
+							}
+							for _, ch := range applied {
+								stRec = stats.WithEntry(&stRec, stats.StatTarget{Name: ch.Stat.Name}, &stats.StatEntry{
+									Value: ch.Value, At: tr.AtMS, By: "character",
+								})
 							}
 							_ = s.store.SetAgentJSON(tc.AgentID, "stats", stRec)
+							s.world.Broadcast("stats", []string{tc.AgentID}, map[string]any{"characterId": tc.AgentID, "record": stRec})
 							return nil, nil
 						},
 					})
@@ -1101,16 +1311,8 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			})
 			return string(b), nil
 		},
-		WorldUpdate: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
-			if s.wikiDir == "" {
-				return `{"pending":false}`, nil
-			}
-			report, err := worldupdate.ReadReport(filepath.Dir(filepath.Dir(s.wikiDir)))
-			if err != nil {
-				return "", err
-			}
-			b, _ := json.Marshal(map[string]any{"pending": report != nil, "report": report})
-			return string(b), nil
+		WorldUpdate: func(ctx context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			return s.handleWorldUpdateTool(ctx, args)
 		},
 	})
 
@@ -1152,7 +1354,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					s.perception.RecordIgnored(c.ID, out, []perception.PendingItem{item}, cid)
 					return
 				}
-				_ = s.perception.Drain(c.ID)
+				s.perception.ConsumePending(c.ID)
 			}
 			reqID := fmt.Sprintf("auto-%s-%d", c.ID, time.Now().UnixNano())
 			s.runCharacterTurn(cid, c.ID, reqID, prompt, bURL, key, mdl, simMS, grp, false)
@@ -1367,23 +1569,45 @@ func (s *Server) runSleepConsolidation(ctx context.Context, agentID string, simM
 	if len(mems) > 0 {
 		_ = s.store.SetAgentJSON(agentID, "memory_backup", mems)
 	}
+	var sb strings.Builder
+	for _, m := range mems {
+		fmt.Fprintf(&sb, "- [memory:%s] %s\n", m.Topic, m.Content)
+	}
+	if s.ledger != nil {
+		if entries := s.ledger.ReadRows(agentID, "tasks", 0, 6); len(entries) > 0 {
+			for _, e := range entries {
+				if txt := strings.TrimSpace(e.Text); txt != "" {
+					fmt.Fprintf(&sb, "- [activity] %s\n", txt)
+				}
+			}
+		}
+	}
+	if s.msgSvc != nil {
+		chats := s.msgSvc.ListChats(agentID, "")
+		if len(chats) > 3 {
+			chats = chats[:3]
+		}
+		for _, ch := range chats {
+			chatID := strings.TrimPrefix(ch.SessionKey, "chat:")
+			if _, after, ok := strings.Cut(ch.SessionKey, ":chat:"); ok && after != "" {
+				chatID = after
+			}
+			hist := s.msgSvc.ObserveChatHistory(chatID, nil, 5)
+			for _, lm := range hist.Messages {
+				if txt := strings.TrimSpace(lm.Text); txt != "" {
+					fmt.Fprintf(&sb, "- [chat:%s] %s: %s\n", chatID, s.actorName(lm.SenderID), txt)
+				}
+			}
+		}
+	}
 	var refs []memory.Reflection
 	diary := ""
 	baseURL, apiKey, model := s.loadLLMConfig("")
-	if s.llm != nil && baseURL != "" && model != "" && len(mems) > 0 {
-		var sb strings.Builder
-		for _, m := range mems {
-			fmt.Fprintf(&sb, "- [%s] %s\n", m.Topic, m.Content)
-		}
-		if msgs, err := s.store.RecentMessages("direct:"+agentID, 10); err == nil {
-			for _, m := range msgs {
-				fmt.Fprintf(&sb, "- chat(%s): %s\n", s.actorName(m.ActorID), m.Content)
-			}
-		}
-		prompt := "Summarize these memories and recent chats for " + s.actorName(agentID) +
-			" into compact JSON: {\"diary\":\"1-2 sentence diary entry\",\"reflections\":[{\"topic\":\"...\",\"content\":\"...\"}]}\n\n" + sb.String()
+	if s.llm != nil && baseURL != "" && model != "" && sb.Len() > 0 {
+		prompt := "Summarize today's activities, memories, and recent chats for " + s.actorName(agentID) +
+			" into compact JSON: {\"diary\":\"1-2 sentence diary entry\",\"reflections\":[{\"about\":\"person or topic\",\"summary\":\"brief takeaway\",\"add\":\"concrete fact to remember\",\"dream\":\"optional dream\"}]}\n\n" + sb.String()
 		if raw, err := s.llm.ChatCompletion(ctx, baseURL, apiKey, model, []providers.ChatMessage{
-			{Role: "system", Content: "Return ONLY valid JSON."},
+			{Role: "system", Content: "Return ONLY valid JSON matching the requested schema."},
 			{Role: "user", Content: prompt},
 		}, 400); err == nil {
 			cleaned := strings.TrimSpace(raw)
@@ -1391,12 +1615,39 @@ func (s *Server) runSleepConsolidation(ctx context.Context, agentID string, simM
 			cleaned = strings.TrimPrefix(cleaned, "```")
 			cleaned = strings.TrimSuffix(cleaned, "```")
 			var parsed struct {
-				Diary       string              `json:"diary"`
-				Reflections []memory.Reflection `json:"reflections"`
+				Diary       string `json:"diary"`
+				Reflections []struct {
+					About   string `json:"about"`
+					Topic   string `json:"topic"`
+					Summary string `json:"summary"`
+					Add     string `json:"add"`
+					Content string `json:"content"`
+					Dream   string `json:"dream"`
+				} `json:"reflections"`
 			}
 			if json.Unmarshal([]byte(strings.TrimSpace(cleaned)), &parsed) == nil {
-				diary = parsed.Diary
-				refs = parsed.Reflections
+				diary = strings.TrimSpace(parsed.Diary)
+				for _, r := range parsed.Reflections {
+					about := strings.TrimSpace(r.About)
+					if about == "" {
+						about = strings.TrimSpace(r.Topic)
+					}
+					add := strings.TrimSpace(r.Add)
+					if add == "" {
+						add = strings.TrimSpace(r.Content)
+					}
+					summary := strings.TrimSpace(r.Summary)
+					dream := strings.TrimSpace(r.Dream)
+					if about == "" && summary == "" && add == "" && dream == "" {
+						continue
+					}
+					refs = append(refs, memory.Reflection{
+						About:   about,
+						Summary: summary,
+						Add:     add,
+						Dream:   dream,
+					})
+				}
 			}
 		}
 	}
@@ -1415,6 +1666,10 @@ func (s *Server) runSleepConsolidation(ctx context.Context, agentID string, simM
 				full := append(existing, []byte(entry)...)
 				_ = os.WriteFile(p, full, 0o644)
 				fullText = string(full)
+			} else if os.IsNotExist(err) {
+				_ = os.MkdirAll(filepath.Dir(p), 0o755)
+				_ = os.WriteFile(p, []byte(entry), 0o644)
+				fullText = entry
 			}
 			if s.memIndex != nil {
 				pg := markdown.ParsePage(fullText, "MEMORY.md")

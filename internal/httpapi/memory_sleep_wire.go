@@ -13,6 +13,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
+	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
@@ -61,6 +62,7 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 		EveryMinutes: cfg.Sleep.EveryMinutes,
 		NotesPerPage: cfg.Sleep.NotesPerPage,
 		Now:          func() int64 { return s.currentSimMS() },
+		Index:        s.ensureFullMemoryIndex(),
 		WorkspaceOf:  func(agentID string) string { return s.safeWorkspaceDir(agentID) },
 		Store:        sqliteSleepStore{st: s.store},
 		WentOver: func(agentID string) bool {
@@ -234,30 +236,33 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 			movedSet := map[string]bool{}
 			for _, ch := range changes {
 				rec = stats.WithEntry(&rec, stats.StatTarget{Name: ch.Stat.Name, Toward: ch.Toward}, &stats.StatEntry{
-					Value: ch.Value, At: nowMS, By: agentID,
+					Value: ch.Value, At: nowMS, By: "reviewed",
 				})
 				label := ch.Stat.Name
 				if ch.Toward != "" {
 					label = ch.Stat.Name + "→" + ch.Toward
 				}
 				moved = append(moved, label)
-				movedSet[ch.Stat.Name] = true
+				movedSet[ch.Stat.Name+"\x00"+ch.Toward] = true
 			}
 			if len(changes) > 0 {
 				if err := s.store.SetAgentJSON(agentID, "stats", rec); err != nil {
 					return nil, nil, err
 				}
+				if s.world != nil {
+					s.world.Broadcast("stats", []string{agentID}, map[string]any{"characterId": agentID, "record": rec})
+				}
 			}
 			var left []string
 			for k := range ownVals {
-				if !movedSet[k] {
+				if !movedSet[k+"\x00"] {
 					left = append(left, k)
 				}
 			}
-			for _, m := range towardVals {
+			for toward, m := range towardVals {
 				for k := range m {
-					if !movedSet[k] {
-						left = append(left, k)
+					if !movedSet[k+"\x00"+toward] {
+						left = append(left, k+"→"+toward)
 					}
 				}
 			}
@@ -328,9 +333,15 @@ func (s *Server) ensureFullMemoryIndex() *memory.MemoryIndex {
 	if s.fullMemIdx != nil {
 		return s.fullMemIdx
 	}
-	sharedVec := filepath.Join(filepath.Dir(s.wikiDir), "vectors.sqlite")
+	sharedVec := filepath.Join(filepath.Dir(s.wikiDir), "memory-vectors.sqlite")
 	if _, err := os.Stat(sharedVec); err != nil {
-		sharedVec = ""
+		// Legacy fallback name if present.
+		alt := filepath.Join(filepath.Dir(s.wikiDir), "vectors.sqlite")
+		if _, aerr := os.Stat(alt); aerr == nil {
+			sharedVec = alt
+		} else {
+			sharedVec = ""
+		}
 	}
 	localVec := ""
 	if s.cfg.DataDir != "" {
@@ -354,7 +365,51 @@ func (s *Server) ensureFullMemoryIndex() *memory.MemoryIndex {
 		return nil
 	}
 	s.fullMemIdx = mi
+	go s.embedPendingMemoriesAsync()
 	return mi
+}
+
+func (s *Server) activeBatchEmbedder() *memory.BatchEmbedder {
+	if s.embedSvc == nil {
+		return nil
+	}
+	choice := s.embedSvc.Current()
+	if choice == nil || !s.embedSvc.Usable(*choice) {
+		return nil
+	}
+	return memory.NewOpenAIBatchEmbedder(choice.BaseURL, choice.Model, choice.Vectors, func() string {
+		if k, _, _, ok := s.store.GetProviderKey(choice.Provider); ok && k != "" {
+			return k
+		}
+		if choice.Provider == s.cfg.DefaultProv && s.cfg.DefaultKey != "" {
+			return s.cfg.DefaultKey
+		}
+		return os.Getenv(strings.ToUpper(choice.Provider) + "_API_KEY")
+	}, nil)
+}
+
+func (s *Server) embedPendingMemoriesAsync() {
+	mi := s.ensureFullMemoryIndex()
+	emb := s.activeBatchEmbedder()
+	if mi == nil || emb == nil || s.store == nil {
+		return
+	}
+	chars, err := s.store.ListCharacters()
+	if err != nil {
+		return
+	}
+	ids := make([]string, 0, len(chars))
+	for _, c := range chars {
+		ids = append(ids, c.ID)
+	}
+	// Populate lazy index scans so Unembedded() finds world and personal chunks.
+	_ = mi.World()
+	for _, id := range ids {
+		_ = mi.Personal(id)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, _ = memory.EmbedPending(ctx, mi, emb, ids)
 }
 
 func (s *Server) invalidateFullMemoryIndex() {
@@ -369,22 +424,13 @@ func (s *Server) invalidateFullMemoryIndex() {
 // embedQueryVector embeds a single query text using the active EmbeddingModelsService
 // (returns nil silently when no embedding provider/key is configured).
 func (s *Server) embedQueryVector(query string) []float32 {
-	if s.embedSvc == nil || strings.TrimSpace(query) == "" {
+	if strings.TrimSpace(query) == "" {
 		return nil
 	}
-	choice := s.embedSvc.Current()
-	if choice == nil || !s.embedSvc.Usable(*choice) {
+	emb := s.activeBatchEmbedder()
+	if emb == nil {
 		return nil
 	}
-	emb := memory.NewOpenAIBatchEmbedder(choice.BaseURL, choice.Model, choice.Vectors, func() string {
-		if k, _, _, ok := s.store.GetProviderKey(choice.Provider); ok && k != "" {
-			return k
-		}
-		if choice.Provider == s.cfg.DefaultProv && s.cfg.DefaultKey != "" {
-			return s.cfg.DefaultKey
-		}
-		return os.Getenv(strings.ToUpper(choice.Provider) + "_API_KEY")
-	}, nil)
 	vecs, err := emb.Embed(context.Background(), []string{query}, time.Duration(memory.EmbedQueryMS)*time.Millisecond)
 	if err != nil || len(vecs) == 0 {
 		return nil
@@ -485,12 +531,16 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 			}
 			recalledTexts = append(recalledTexts, strings.Join(ep.Lines, "\n"))
 		}
-		ranked := memory.RetrieveFull(mi, memory.FullRetrievalRequest{
+		req := memory.FullRetrievalRequest{
 			AgentID:  charID,
 			Stimulus: query,
 			Recalled: recalledTexts,
 			Now:      simMS,
-		})
+		}
+		if qv := s.embedQueryVector(query); len(qv) > 0 {
+			req.QueryVector = qv
+		}
+		ranked := memory.RetrieveFull(mi, req)
 		allowed := map[memory.RetrievalSignal]bool{
 			memory.SigMention:  true,
 			memory.SigKeyword:  true,
@@ -617,15 +667,92 @@ func (s *Server) initSpeechHooks() {
 			}
 		},
 		JudgeSpeech: func(agentID string, facts *messaging.FloorFacts) messaging.FloorChoice {
-			if facts == nil || len(facts.Speaking) == 0 {
+			if facts == nil || (len(facts.Speaking) == 0 && facts.Turn == "" && facts.Waiting == 0) {
 				return messaging.FloorNext
 			}
-			// If someone else currently holds the floor in this huddle, wait politely in queue
-			// unless we are the one they just passed the turn to.
-			if facts.Turn == agentID {
+			// Match perception/perception.ts:2286-2356 (`judgeSpeech`) + shared/skills/perception/SKILL.md:232-243.
+			var curUnsaid string
+			var curSaid []string
+			var curSK string
+			if s.msgSvc != nil {
+				if sp, ok := s.msgSvc.CurrentSpeech(agentID); ok && sp != nil {
+					curSaid = sp.Said
+					curSK = sp.SessionKey
+					if len(sp.Unsaid) > 0 {
+						curUnsaid = strings.Join(sp.Unsaid, " / ")
+					}
+				}
+			}
+			speakingNames := make([]string, 0, len(facts.Speaking))
+			for _, sid := range facts.Speaking {
+				speakingNames = append(speakingNames, s.actorName(sid))
+			}
+			if len(speakingNames) == 0 && facts.Turn != "" {
+				speakingNames = append(speakingNames, s.actorName(facts.Turn))
+			}
+			timeout := time.Duration(perception.DefaultConfig().DecisionTimeoutMS) * time.Millisecond
+			if timeout <= 0 || timeout > 8*time.Second {
+				timeout = 5 * time.Second
+			}
+			jctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			if endpointURL, apiKey, model, isJev := s.resolveJevDecisionEndpoint(); isJev && endpointURL != "" && model != "" && decisionCB.Allow(time.Now()) {
+				stateObj := map[string]any{
+					"character":   map[string]any{"id": agentID, "name": s.actorName(agentID)},
+					"brainStatus": "busy_thinking",
+					"currentSpeech": map[string]any{
+						"sessionKey": curSK,
+						"medium":     "speaking",
+						"said":       curSaid,
+						"unsaid":     curUnsaid,
+					},
+					"speech": map[string]any{
+						"sessionKey": curSK,
+						"medium":     "speaking",
+						"floor": map[string]any{
+							"speaking": speakingNames,
+							"turn":     facts.Turn,
+							"waiting":  facts.Waiting,
+						},
+					},
+				}
+				stateBytes, _ := json.Marshal(stateObj)
+				questions := map[string]any{
+					"floor": map[string]any{
+						"type":         "choice",
+						"instructions": "The character is about to say currentSpeech.unsaid in a face-to-face conversation, and someone else has the floor. How badly do they want in?",
+						"criteria": map[string]string{
+							"CUT_IN": "Rare: speak right now over the current speaker out of anger, alarm, urgent correction, or a habit of interrupting.",
+							"NEXT":   "Ordinary lively conversation: jump in at the next pause.",
+							"WAIT":   "Let the current speaker finish completely and let more eager people speak first out of deference, shyness, laziness, or low urgency.",
+						},
+					},
+				}
+				ans, usage, err := callJevEvaluate(jctx, endpointURL, apiKey, model, string(stateBytes), questions)
+				s.recordDecisionUsage(agentID, "jev", model, usage, err != nil)
+				if err == nil {
+					switch jevAnswerChoice(ans, "floor") {
+					case "CUT_IN":
+						return messaging.FloorCutIn
+					case "WAIT":
+						return messaging.FloorWait
+					case "NEXT":
+						return messaging.FloorNext
+					}
+				}
 				return messaging.FloorNext
 			}
-			return messaging.FloorWait
+			if bURL, key, mdl := s.loadDecisionLLMConfig(); s.perception != nil && s.llm != nil && bURL != "" && mdl != "" {
+				switch s.perception.JudgeSpeech(jctx, s.llm, bURL, key, mdl, s.actorName(agentID), strings.Join(speakingNames, ", "), curUnsaid) {
+				case perception.FloorCutIn:
+					return messaging.FloorCutIn
+				case perception.FloorWait:
+					return messaging.FloorWait
+				default:
+					return messaging.FloorNext
+				}
+			}
+			return messaging.FloorNext
 		},
 	})
 }

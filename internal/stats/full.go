@@ -19,7 +19,41 @@ import (
 	"github.com/google/uuid"
 )
 
-const WorldKey = "world"
+const (
+	WorldKey    = "world"
+	Outfit      = "outfit"
+	UsualOutfit = "usual"
+)
+
+// OutfitStat builds the built-in outfit choice stat for a character's non-usual outfits
+// (mirrors `outfitStat` in `@kazusa/client/src/stats.ts:163-177`).
+func OutfitStat(outfits []ChoiceValue) StatDef {
+	vals := make([]ChoiceValue, 0, len(outfits)+1)
+	vals = append(vals, ChoiceValue{Name: UsualOutfit, Description: "your usual clothes"})
+	vals = append(vals, outfits...)
+	return StatDef{
+		Name:        Outfit,
+		Description: "What you are wearing.",
+		On:          "character",
+		ChangedBy:   "character",
+		Shown:       "everyone",
+		Kind:        "choice",
+		Values:      vals,
+		Initial:     UsualOutfit,
+	}
+}
+
+// StatsOf returns the world catalog prepended with a character's outfit stat when they have outfits
+// (mirrors `statsOf` in `@kazusa/client/src/stats.ts:189-193`).
+func StatsOf(catalog []StatDef, outfits []ChoiceValue) []StatDef {
+	if len(outfits) == 0 {
+		return catalog
+	}
+	out := make([]StatDef, 0, len(catalog)+1)
+	out = append(out, OutfitStat(outfits))
+	out = append(out, catalog...)
+	return out
+}
 
 var (
 	ErrStaleCatalog      = errors.New("stats catalog changed since it was read")

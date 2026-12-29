@@ -14,6 +14,7 @@ import (
 
 	"github.com/f1yingbanana/kazusa-go/internal/bridges"
 	"github.com/f1yingbanana/kazusa-go/internal/config"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/httpapi"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
@@ -32,7 +33,7 @@ import (
 )
 
 func main() {
-	debug.SetMemoryLimit(48 << 20)
+	// Respect GOMEMLIMIT if configured by the operator (do not force a 48 MiB ceiling that thrashes GC on large casts).
 	cfg := config.Load()
 
 	st, err := store.Open(cfg.DBPath())
@@ -178,7 +179,15 @@ func main() {
 			}
 			return id
 		},
-		ConsoleMember: func() string { return "arona" },
+		ConsoleMember: func() string {
+			if wikiDir != "" {
+				worldDir := filepath.Dir(filepath.Dir(wikiDir))
+				if face := core.ReadFace(worldDir); face != "" {
+					return face
+				}
+			}
+			return sysAgentID
+		},
 	})
 	statsPath := filepath.Join(cfg.DataDir, "shared", "stats.json")
 	if wikiDir != "" {
@@ -186,8 +195,12 @@ func main() {
 	}
 	engine.AttachRuntime(memIdx, percEngine, stats.NewCatalogFile(statsPath, nil), workspacesDir)
 
-	if cfg.DiscordToken != "" {
-		if err := discord.Start(cfg.DiscordToken); err != nil {
+	discordToken := cfg.DiscordToken
+	if discordToken == "" {
+		_ = st.GetWorldJSON("discord_bot_token", &discordToken)
+	}
+	if discordToken != "" {
+		if err := discord.Start(discordToken); err != nil {
 			log.Printf("[discord] startup warning: %v", err)
 		}
 	}

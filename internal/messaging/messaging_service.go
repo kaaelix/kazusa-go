@@ -393,7 +393,13 @@ func NewService(deps MessagingDeps) *Service {
 	chats := make(map[string]ChatConversation)
 	if deps.Store != nil {
 		seq = deps.Store.LastSequence()
+		for _, c := range deps.Store.LoadChatMetas() {
+			chats[c.ID] = c
+		}
 		for _, id := range deps.Store.ListChatIDs() {
+			if _, exists := chats[id]; exists {
+				continue
+			}
 			kind := "group"
 			if strings.HasPrefix(id, "direct:") {
 				kind = "direct"
@@ -504,6 +510,9 @@ func (m *Service) validateMembersLocked(members []string, roster map[string]bool
 func (m *Service) saveChatLocked(chat ChatConversation) *MessagingEvent {
 	prev, existed := m.chats[chat.ID]
 	m.chats[chat.ID] = chat
+	if m.deps.Store != nil {
+		_ = m.deps.Store.SaveChatMeta(chat)
+	}
 	if !existed || !slices.Equal(prev.Members, chat.Members) {
 		seen := make(map[string]bool)
 		var aud []string
@@ -588,6 +597,9 @@ func (m *Service) SetJoinable(chatID string, joinable bool) error {
 	}
 	chat.Joinable = joinable
 	m.chats[chatID] = chat
+	if m.deps.Store != nil {
+		_ = m.deps.Store.SaveChatMeta(chat)
+	}
 	m.mu.Unlock()
 	return nil
 }
@@ -964,9 +976,9 @@ func (m *Service) Send(sender, senderName string, req SendRequest, roster map[st
 		}
 	}
 	if del.ID == "" {
-		var chatEv *MessagingEvent
+		var chatEvs []MessagingEvent
 		var err error
-		chat, chatEv, err = m.resolveChatLocked(sender, req, roster)
+		chat, chatEvs, err = m.resolveChatLocked(sender, req, roster)
 		if err != nil {
 			m.mu.Unlock()
 			return SendMessageResult{}, err
@@ -976,9 +988,7 @@ func (m *Service) Send(sender, senderName string, req SendRequest, roster map[st
 			return SendMessageResult{}, err
 		}
 		hasChat = true
-		if chatEv != nil {
-			events = append(events, *chatEv)
-		}
+		events = append(events, chatEvs...)
 		var accEvs []MessagingEvent
 		del, accEvs, err = m.acceptLocked(sender, senderName, chat, id, params, byPlayer, nil)
 		if err != nil {
@@ -1074,7 +1084,7 @@ func (m *Service) PostAsGuest(chatID, guest, name, text, requestID, picture stri
 	return id, nil
 }
 
-func (m *Service) resolveChatLocked(sender string, req SendRequest, roster map[string]bool) (ChatConversation, *MessagingEvent, error) {
+func (m *Service) resolveChatLocked(sender string, req SendRequest, roster map[string]bool) (ChatConversation, []MessagingEvent, error) {
 	if req.SessionKey != "" {
 		parsed, err := ParseChatSession(req.SessionKey)
 		if err != nil {
@@ -1118,19 +1128,21 @@ func (m *Service) resolveChatLocked(sender string, req SendRequest, roster map[s
 			}
 			chat := ChatConversation{ID: chatID, Kind: "direct", Members: members}
 			ev := m.saveChatLocked(chat)
-			return chat, ev, nil
+			if ev != nil {
+				return chat, []MessagingEvent{*ev}, nil
+			}
+			return chat, nil, nil
 		}
 		return ChatConversation{}, nil, fmt.Errorf("%s is not a member of this chat", sender)
 	}
 	if req.Aloud {
-		chat, evs, err := m.startHuddleLocked(sender, req.Members)
-		var ev *MessagingEvent
-		if len(evs) > 0 {
-			ev = &evs[0]
-		}
-		return chat, ev, err
+		return m.startHuddleLocked(sender, req.Members)
 	}
-	return m.textChatLocked(sender, req.Members, req.Title, roster)
+	chat, ev, err := m.textChatLocked(sender, req.Members, req.Title, roster)
+	if ev != nil {
+		return chat, []MessagingEvent{*ev}, err
+	}
+	return chat, nil, err
 }
 
 func (m *Service) standingPlace(who string, alone bool) (PlaceRef, error) {
@@ -1299,7 +1311,7 @@ func (m *Service) startHuddleLocked(sender string, others []string) (ChatConvers
 	return target, evs, nil
 }
 
-func (m *Service) joinHuddleLocked(sender string, addressed *ChatConversation) (ChatConversation, *MessagingEvent, error) {
+func (m *Service) joinHuddleLocked(sender string, addressed *ChatConversation) (ChatConversation, []MessagingEvent, error) {
 	chat := addressed
 	for chat != nil && chat.MergedInto != "" {
 		next, ok := m.chats[chat.MergedInto]
@@ -1321,14 +1333,16 @@ func (m *Service) joinHuddleLocked(sender string, addressed *ChatConversation) (
 			return ChatConversation{}, nil, errors.New("You are not there.")
 		}
 	}
-	_ = m.leaveOtherHuddlesLocked(sender, chat.ID)
+	evs := m.leaveOtherHuddlesLocked(sender, chat.ID)
 	members := append(append([]string(nil), chat.Members...), sender)
 	sort.Strings(members)
 	joined := *chat
 	joined.Members = members
 	joined.JoinedAt = m.joinedAtMap(joined, members, []string{sender})
-	ev := m.saveChatLocked(joined)
-	return joined, ev, nil
+	if ev := m.saveChatLocked(joined); ev != nil {
+		evs = append(evs, *ev)
+	}
+	return joined, evs, nil
 }
 
 func (m *Service) HuddlesAt(placeID string) []Huddle {
@@ -1350,6 +1364,9 @@ func (m *Service) RenamePlace(from, to string) {
 		if c.Kind == "huddle" && c.PlaceID == from {
 			c.PlaceID = to
 			m.chats[id] = c
+			if m.deps.Store != nil {
+				_ = m.deps.Store.SaveChatMeta(c)
+			}
 		}
 	}
 }

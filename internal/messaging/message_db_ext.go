@@ -112,20 +112,31 @@ func (m *MessageDB) PendingChunks(model string, limit int) ([]PendingChunkItem, 
 	if err != nil {
 		return nil, state.EmbeddedThrough, err
 	}
-	defer rows.Close()
+	type rawRow struct {
+		n   int64
+		txt string
+	}
+	var rawRows []rawRow
+	for rows.Next() {
+		var rr rawRow
+		if err := rows.Scan(&rr.n, &rr.txt); err != nil {
+			continue
+		}
+		rawRows = append(rawRows, rr)
+	}
+	rerr := rows.Err()
+	rows.Close()
+	if rerr != nil {
+		return nil, state.EmbeddedThrough, rerr
+	}
 	through := state.EmbeddedThrough
 	seen := make(map[string]bool)
 	var items []PendingChunkItem
-	for rows.Next() {
-		var n int64
-		var txt string
-		if err := rows.Scan(&n, &txt); err != nil {
-			continue
+	for _, rr := range rawRows {
+		if rr.n > through {
+			through = rr.n
 		}
-		if n > through {
-			through = n
-		}
-		sum := sha256.Sum256([]byte(txt))
+		sum := sha256.Sum256([]byte(rr.txt))
 		h := hex.EncodeToString(sum[:])
 		if seen[h] {
 			continue
@@ -135,9 +146,9 @@ func (m *MessageDB) PendingChunks(model string, limit int) ([]PendingChunkItem, 
 			continue
 		}
 		seen[h] = true
-		items = append(items, PendingChunkItem{Hash: h, Text: txt})
+		items = append(items, PendingChunkItem{Hash: h, Text: rr.txt})
 	}
-	return items, through, rows.Err()
+	return items, through, nil
 }
 
 func encodeVec(v []float32) []byte {
