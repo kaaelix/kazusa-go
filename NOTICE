@@ -1,0 +1,7 @@
+kazusa-go
+
+This project is an independent Go rewrite of the backend from Kazusa
+(https://github.com/f1yingbanana/kazusa), originally licensed under the
+Apache License, Version 2.0.
+
+This project is not affiliated with or endorsed by f1yingbanana or OpenRP.
