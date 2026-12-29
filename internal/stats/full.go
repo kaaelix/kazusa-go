@@ -1,0 +1,794 @@
+package stats
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
+	"github.com/google/uuid"
+)
+
+const WorldKey = "world"
+
+var (
+	ErrStaleCatalog      = errors.New("stats catalog changed since it was read")
+	ErrUnreadableCatalog = errors.New("stats catalog file cannot be read")
+)
+
+type ChoiceValue struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type FullBand struct {
+	Name        string  `json:"name"`
+	Min         float64 `json:"min"`
+	Description string  `json:"description,omitempty"`
+}
+
+type StatDef struct {
+	Name        string        `json:"name"`
+	Description string        `json:"description"`
+	On          string        `json:"on"`        // "character" | "pair" | "world"
+	Shown       string        `json:"shown"`     // "self" | "everyone" | "nobody"
+	ChangedBy   string        `json:"changedBy"` // "character" | "reviewed" | "manual"
+	Kind        string        `json:"kind"`      // "number" | "choice"
+	Min         float64       `json:"min,omitempty"`
+	Max         float64       `json:"max,omitempty"`
+	Step        float64       `json:"step,omitempty"`
+	Initial     any           `json:"initial"`
+	Bands       []FullBand    `json:"bands,omitempty"`
+	Values      []ChoiceValue `json:"values,omitempty"`
+}
+
+// MarshalJSON ensures number stats always emit `min` and `max` even when 0 (matching NumberStatSchema).
+func (d StatDef) MarshalJSON() ([]byte, error) {
+	if d.Kind == "number" {
+		type numberWire struct {
+			Name        string     `json:"name"`
+			Description string     `json:"description"`
+			On          string     `json:"on"`
+			Shown       string     `json:"shown"`
+			ChangedBy   string     `json:"changedBy"`
+			Kind        string     `json:"kind"`
+			Min         float64    `json:"min"`
+			Max         float64    `json:"max"`
+			Step        float64    `json:"step,omitempty"`
+			Initial     any        `json:"initial"`
+			Bands       []FullBand `json:"bands,omitempty"`
+		}
+		return json.Marshal(numberWire{
+			Name: d.Name, Description: d.Description, On: d.On, Shown: d.Shown, ChangedBy: d.ChangedBy,
+			Kind: d.Kind, Min: d.Min, Max: d.Max, Step: d.Step, Initial: d.Initial, Bands: d.Bands,
+		})
+	}
+	type choiceWire struct {
+		Name        string        `json:"name"`
+		Description string        `json:"description"`
+		On          string        `json:"on"`
+		Shown       string        `json:"shown"`
+		ChangedBy   string        `json:"changedBy"`
+		Kind        string        `json:"kind"`
+		Initial     any           `json:"initial"`
+		Values      []ChoiceValue `json:"values,omitempty"`
+	}
+	return json.Marshal(choiceWire{
+		Name: d.Name, Description: d.Description, On: d.On, Shown: d.Shown, ChangedBy: d.ChangedBy,
+		Kind: d.Kind, Initial: d.Initial, Values: d.Values,
+	})
+}
+
+type StatEntry struct {
+	Value any    `json:"value"`
+	At    int64  `json:"at"`
+	By    string `json:"by"`
+}
+
+type FullRecord struct {
+	Own    map[string]StatEntry            `json:"own"`
+	Toward map[string]map[string]StatEntry `json:"toward"`
+}
+
+type StatTarget struct {
+	Name   string
+	Toward string
+}
+
+type LabelledPerson struct {
+	ID    string
+	Label string
+}
+
+type PresentPerson struct {
+	Label   string
+	Catalog []StatDef
+	Record  *FullRecord
+}
+
+type StatsView struct {
+	Catalog []StatDef
+	Record  *FullRecord
+	World   *FullRecord
+	Toward  []LabelledPerson
+	Present []PresentPerson
+}
+
+type StatChange struct {
+	Stat   StatDef `json:"stat"`
+	Toward string  `json:"toward,omitempty"`
+	Value  any     `json:"value"`
+}
+
+func CatalogRevision(catalog []StatDef) string {
+	if catalog == nil {
+		catalog = []StatDef{}
+	}
+	b, _ := json.Marshal(catalog)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// CatalogFile caches and atomically persists `shared/stats.json` (`stats/catalog.ts`).
+type CatalogFile struct {
+	mu     sync.Mutex
+	path   string
+	warn   func(string)
+	stamp  string
+	loaded []StatDef
+	failed bool
+	has    bool
+}
+
+func NewCatalogFile(file string, warn func(string)) *CatalogFile {
+	if warn == nil {
+		warn = func(string) {}
+	}
+	return &CatalogFile{path: file, warn: warn}
+}
+
+func (cf *CatalogFile) loadLocked() {
+	fi, err := os.Stat(cf.path)
+	if err != nil {
+		cf.has = false
+		cf.loaded = nil
+		cf.failed = false
+		cf.stamp = ""
+		return
+	}
+	stamp := fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size())
+	if cf.has && cf.stamp == stamp {
+		return
+	}
+	cf.has = true
+	cf.stamp = stamp
+	raw, err := os.ReadFile(cf.path)
+	if err != nil {
+		cf.failed = true
+		cf.loaded = nil
+		cf.warn(fmt.Sprintf("States: can't read %s: %v", cf.path, err))
+		return
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		cf.failed = true
+		cf.loaded = nil
+		cf.warn(fmt.Sprintf("States: can't read %s: %v", cf.path, err))
+		return
+	}
+	var out []StatDef
+	for _, e := range entries {
+		var d StatDef
+		if err := json.Unmarshal(e, &d); err != nil {
+			continue
+		}
+		if d.On == "player" {
+			cf.warn(fmt.Sprintf(`States: "%s" is a state of the player; it is left out, as the person plays characters now.`, d.Name))
+			continue
+		}
+		if d.Name != "" {
+			out = append(out, d)
+		}
+	}
+	cf.failed = false
+	cf.loaded = out
+}
+
+func (cf *CatalogFile) Read() []StatDef {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	cf.loadLocked()
+	return append([]StatDef(nil), cf.loaded...)
+}
+
+func (cf *CatalogFile) Readable() bool {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	cf.loadLocked()
+	return !cf.failed
+}
+
+func (cf *CatalogFile) Write(catalog []StatDef) error {
+	cf.mu.Lock()
+	defer cf.mu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(cf.path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(catalog, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp := cf.path + "." + uuid.NewString() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, cf.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	cf.has = false
+	cf.stamp = ""
+	return nil
+}
+
+func EntryOf(rec *FullRecord, t StatTarget) (StatEntry, bool) {
+	if rec == nil {
+		return StatEntry{}, false
+	}
+	if t.Toward == "" {
+		e, ok := rec.Own[t.Name]
+		return e, ok
+	}
+	m, ok := rec.Toward[t.Toward]
+	if !ok {
+		return StatEntry{}, false
+	}
+	e, ok := m[t.Name]
+	return e, ok
+}
+
+func WithEntry(rec *FullRecord, t StatTarget, entry *StatEntry) FullRecord {
+	out := FullRecord{
+		Own:    make(map[string]StatEntry),
+		Toward: make(map[string]map[string]StatEntry),
+	}
+	if rec != nil {
+		for k, v := range rec.Own {
+			out.Own[k] = v
+		}
+		for p, m := range rec.Toward {
+			cp := make(map[string]StatEntry, len(m))
+			for k, v := range m {
+				cp[k] = v
+			}
+			out.Toward[p] = cp
+		}
+	}
+	if t.Toward == "" {
+		if entry == nil {
+			delete(out.Own, t.Name)
+		} else {
+			out.Own[t.Name] = *entry
+		}
+		return out
+	}
+	m := out.Toward[t.Toward]
+	if m == nil {
+		m = make(map[string]StatEntry)
+	}
+	if entry == nil {
+		delete(m, t.Name)
+	} else {
+		m[t.Name] = *entry
+	}
+	if len(m) == 0 {
+		delete(out.Toward, t.Toward)
+	} else {
+		out.Toward[t.Toward] = m
+	}
+	return out
+}
+
+func StatValue(def StatDef, entry *StatEntry) any {
+	if entry != nil && entry.Value != nil {
+		return entry.Value
+	}
+	return def.Initial
+}
+
+// StatStride mirrors `statStride` in kazusa-ref `packages/client/src/stats.ts:389-399`.
+func StatStride(def StatDef) float64 {
+	if def.Kind != "number" || len(def.Bands) < 2 {
+		return 1
+	}
+	step := def.Step
+	if step <= 0 {
+		step = 1
+	}
+	gaps := make([]float64, 0, len(def.Bands)-1)
+	for i := 1; i < len(def.Bands); i++ {
+		gaps = append(gaps, def.Bands[i].Min-def.Bands[i-1].Min)
+	}
+	sort.Float64s(gaps)
+	med := gaps[len(gaps)/2]
+	return math.Max(1, math.Round(med/step))
+}
+
+func toFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func bandsAt(def StatDef, value float64) (at, below, above *FullBand) {
+	idx := -1
+	for i := range def.Bands {
+		if value >= def.Bands[i].Min {
+			idx = i
+		}
+	}
+	if idx >= 0 {
+		at = &def.Bands[idx]
+	}
+	if idx > 0 {
+		below = &def.Bands[idx-1]
+	}
+	if idx >= 0 && idx+1 < len(def.Bands) {
+		above = &def.Bands[idx+1]
+	}
+	return at, below, above
+}
+
+// StatStanding mirrors `statStanding` in kazusa-ref `packages/client/src/stats.ts:364-379`.
+func StatStanding(def StatDef, value any) string {
+	word, _ := StatWordAndMeaning(def, value)
+	if def.Kind == "choice" {
+		return word
+	}
+	num, ok := toFloat(value)
+	if !ok {
+		return word
+	}
+	at, below, above := bandsAt(def, num)
+	if at == nil {
+		return word
+	}
+	step := def.Step
+	if step <= 0 {
+		step = 1
+	}
+	moved := func(by float64) float64 {
+		v := num + by
+		if def.Max > def.Min {
+			if v < def.Min {
+				v = def.Min
+			}
+			if v > def.Max {
+				v = def.Max
+			}
+		}
+		return v
+	}
+	if above != nil && moved(step) >= above.Min {
+		return fmt.Sprintf("%s, close to %s", at.Name, above.Name)
+	}
+	if below != nil && moved(-step) < at.Min {
+		return fmt.Sprintf("%s, close to %s", at.Name, below.Name)
+	}
+	return at.Name
+}
+
+func StatWordAndMeaning(def StatDef, value any) (word, meaning string) {
+	if def.Kind == "choice" {
+		s := fmt.Sprint(value)
+		for _, cv := range def.Values {
+			if cv.Name == s {
+				return cv.Name, cv.Description
+			}
+		}
+		return s, ""
+	}
+	num, _ := toFloat(value)
+	if len(def.Bands) == 0 {
+		return fmt.Sprintf("%s/%s", strconv.FormatFloat(num, 'f', -1, 64), strconv.FormatFloat(def.Max, 'f', -1, 64)), ""
+	}
+	at, _, _ := bandsAt(def, num)
+	if at == nil {
+		return fmt.Sprintf("%s/%s", strconv.FormatFloat(num, 'f', -1, 64), strconv.FormatFloat(def.Max, 'f', -1, 64)), ""
+	}
+	return at.Name, at.Description
+}
+
+// StatMoved mirrors `statMoved` in kazusa-ref `packages/client/src/stats.ts:409-426`:
+// a number stat with bands moves strictly one `step` up or down.
+func StatMoved(def StatDef, current, raw any) (any, bool) {
+	if raw == nil {
+		return nil, false
+	}
+	if def.Kind == "choice" {
+		want := strings.TrimSpace(fmt.Sprint(raw))
+		for _, cv := range def.Values {
+			if strings.EqualFold(cv.Name, want) {
+				return cv.Name, true
+			}
+		}
+		return nil, false
+	}
+	cur, ok := toFloat(current)
+	if !ok {
+		cur, _ = toFloat(def.Initial)
+	}
+	step := def.Step
+	if step <= 0 {
+		step = 1
+	}
+	word := ""
+	if s, ok := raw.(string); ok {
+		word = strings.TrimSpace(strings.ToLower(s))
+	}
+	var next float64
+	if len(def.Bands) > 0 {
+		switch word {
+		case "up":
+			next = cur + step
+		case "down":
+			next = cur - step
+		default:
+			return nil, false
+		}
+	} else if word != "" && (strings.HasPrefix(word, "+") || strings.HasPrefix(word, "-")) {
+		d, err := strconv.ParseFloat(word, 64)
+		if err != nil {
+			return nil, false
+		}
+		next = cur + d
+	} else {
+		v, ok := toFloat(raw)
+		if !ok {
+			return nil, false
+		}
+		next = v
+	}
+	if def.Max > def.Min {
+		if next < def.Min {
+			next = def.Min
+		}
+		if next > def.Max {
+			next = def.Max
+		}
+	}
+	return next, true
+}
+
+func OwnChoices(catalog []StatDef) []StatDef {
+	var out []StatDef
+	for _, d := range catalog {
+		if d.On == "character" && d.ChangedBy == "character" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func Reviewed(catalog []StatDef) []StatDef {
+	var out []StatDef
+	for _, d := range catalog {
+		if d.On != "world" && d.ChangedBy == "reviewed" {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func DescribeStat(d StatDef) string {
+	var vals string
+	switch {
+	case d.Kind == "choice":
+		parts := make([]string, 0, len(d.Values))
+		for _, v := range d.Values {
+			if v.Description != "" {
+				parts = append(parts, v.Name+" ("+v.Description+")")
+			} else {
+				parts = append(parts, v.Name)
+			}
+		}
+		vals = "One of: " + strings.Join(parts, ", ") + "."
+	case len(d.Bands) > 0:
+		parts := make([]string, 0, len(d.Bands))
+		for _, b := range d.Bands {
+			if b.Description != "" {
+				parts = append(parts, b.Name+" ("+b.Description+")")
+			} else {
+				parts = append(parts, b.Name)
+			}
+		}
+		stride := StatStride(d)
+		how := `To move it a step, give "up" or "down".`
+		if stride >= 2 {
+			how = fmt.Sprintf(`It moves in small steps, about %v from one of these to the next: give "up" or "down" for a step.`, stride)
+		}
+		vals = "From lowest to highest: " + strings.Join(parts, ", ") + ". " + how
+	default:
+		vals = fmt.Sprintf(`A number from %v to %v: give the new number, or a change like "-3".`, d.Min, d.Max)
+	}
+	return d.Name + ": " + d.Description + " " + vals
+}
+
+func ChangesParameter(catalog []StatDef) map[string]any {
+	own := OwnChoices(catalog)
+	if len(own) == 0 {
+		return nil
+	}
+	descs := make([]string, len(own))
+	names := make([]string, len(own))
+	for i, d := range own {
+		descs[i] = DescribeStat(d)
+		names[i] = d.Name
+	}
+	return map[string]any{
+		"type":                 "object",
+		"description":          strings.Join(descs, "\n"),
+		"propertyNames":        map[string]any{"enum": names},
+		"additionalProperties": map[string]any{"type": []string{"string", "number"}},
+	}
+}
+
+func OwnChanges(catalog []StatDef, rec *FullRecord, changes map[string]any) []StatChange {
+	var out []StatChange
+	for _, d := range OwnChoices(catalog) {
+		raw, ok := changes[d.Name]
+		if !ok {
+			continue
+		}
+		var ep *StatEntry
+		if e, found := EntryOf(rec, StatTarget{Name: d.Name}); found {
+			ep = &e
+		}
+		cur := StatValue(d, ep)
+		next, ok := StatMoved(d, cur, raw)
+		if !ok || fmt.Sprint(next) == fmt.Sprint(cur) {
+			continue
+		}
+		out = append(out, StatChange{Stat: d, Value: next})
+	}
+	return out
+}
+
+func ReviewedChanges(catalog []StatDef, rec *FullRecord, ownVals map[string]any, towardVals map[string]map[string]any, people []string) []StatChange {
+	var out []StatChange
+	rev := Reviewed(catalog)
+	apply := func(vals map[string]any, toward string) {
+		wantOn := "character"
+		if toward != "" {
+			wantOn = "pair"
+		}
+		for _, d := range rev {
+			if d.On != wantOn {
+				continue
+			}
+			raw, ok := vals[d.Name]
+			if !ok {
+				continue
+			}
+			var ep *StatEntry
+			if e, found := EntryOf(rec, StatTarget{Name: d.Name, Toward: toward}); found {
+				ep = &e
+			}
+			cur := StatValue(d, ep)
+			next, ok := StatMoved(d, cur, raw)
+			if !ok || fmt.Sprint(next) == fmt.Sprint(cur) {
+				continue
+			}
+			out = append(out, StatChange{Stat: d, Toward: toward, Value: next})
+		}
+	}
+	if ownVals != nil {
+		apply(ownVals, "")
+	}
+	allowed := make(map[string]bool, len(people))
+	for _, p := range people {
+		allowed[p] = true
+	}
+	for id, vals := range towardVals {
+		if allowed[id] {
+			apply(vals, id)
+		}
+	}
+	return out
+}
+
+// StatsTextFull mirrors `statsText` in kazusa-ref `stats/stats.ts`.
+func StatsTextFull(view StatsView) string {
+	var named []StatDef
+	seen := make(map[string]bool)
+	says := func(d StatDef, val any, own bool) string {
+		if !seen[d.Name] {
+			seen[d.Name] = true
+			named = append(named, d)
+		}
+		word, meaning := StatWordAndMeaning(d, val)
+		if own {
+			word = StatStanding(d, val)
+		}
+		if meaning != "" {
+			return fmt.Sprintf("%s: %s (%s)", d.Name, word, meaning)
+		}
+		return fmt.Sprintf("%s: %s", d.Name, word)
+	}
+	var lines []string
+	var ownParts []string
+	for _, d := range view.Catalog {
+		if d.Shown == "nobody" || d.On != "character" {
+			continue
+		}
+		var ep *StatEntry
+		if e, ok := EntryOf(view.Record, StatTarget{Name: d.Name}); ok {
+			ep = &e
+		}
+		ownParts = append(ownParts, says(d, StatValue(d, ep), true))
+	}
+	if len(ownParts) > 0 {
+		lines = append(lines, strings.Join(ownParts, "; "))
+	}
+	for _, p := range view.Toward {
+		var parts []string
+		for _, d := range view.Catalog {
+			if d.Shown == "nobody" || d.On != "pair" {
+				continue
+			}
+			var ep *StatEntry
+			if e, ok := EntryOf(view.Record, StatTarget{Name: d.Name, Toward: p.ID}); ok {
+				ep = &e
+			}
+			parts = append(parts, says(d, StatValue(d, ep), true))
+		}
+		if len(parts) > 0 {
+			lines = append(lines, fmt.Sprintf("Toward %s: %s", p.Label, strings.Join(parts, "; ")))
+		}
+	}
+	for _, pres := range view.Present {
+		var vis []string
+		for _, d := range pres.Catalog {
+			if d.On != "character" || d.Shown != "everyone" {
+				continue
+			}
+			var ep *StatEntry
+			if e, ok := EntryOf(pres.Record, StatTarget{Name: d.Name}); ok {
+				ep = &e
+			}
+			val := StatValue(d, ep)
+			if fmt.Sprint(val) == fmt.Sprint(d.Initial) {
+				continue
+			}
+			vis = append(vis, says(d, val, false))
+		}
+		if len(vis) > 0 {
+			lines = append(lines, fmt.Sprintf("%s: %s", pres.Label, strings.Join(vis, "; ")))
+		}
+	}
+	var worldParts []string
+	for _, d := range view.Catalog {
+		if d.Shown == "nobody" || d.On != "world" {
+			continue
+		}
+		var ep *StatEntry
+		if e, ok := EntryOf(view.World, StatTarget{Name: d.Name}); ok {
+			ep = &e
+		}
+		worldParts = append(worldParts, says(d, StatValue(d, ep), true))
+	}
+	if len(worldParts) > 0 {
+		lines = append(lines, "The world: "+strings.Join(worldParts, "; "))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	lines = append(lines, "What these are:")
+	for _, d := range named {
+		lines = append(lines, fmt.Sprintf("- %s: %s", d.Name, d.Description))
+	}
+	return strings.Join(lines, "\n")
+}
+
+type HTTPDeps struct {
+	Cast        func() []string
+	Catalog     func() []StatDef
+	Records     func() map[string]FullRecord
+	Outfits     func(id string) []ChoiceValue
+	SaveCatalog func(catalog []StatDef, base string) error
+	SetValue    func(subject, name, toward string, value any, by string) error
+}
+
+func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
+	readResp := func() map[string]any {
+		cat := deps.Catalog()
+		stored := deps.Records()
+		recs := make(map[string]FullRecord)
+		outfits := make(map[string][]ChoiceValue)
+		for _, id := range deps.Cast() {
+			if r, ok := stored[id]; ok {
+				recs[id] = r
+			}
+			if deps.Outfits != nil {
+				if ofs := deps.Outfits(id); len(ofs) > 0 {
+					outfits[id] = ofs
+				}
+			}
+		}
+		worldOwn := map[string]StatEntry{}
+		if w, ok := stored[WorldKey]; ok && w.Own != nil {
+			worldOwn = w.Own
+		}
+		if cat == nil {
+			cat = []StatDef{}
+		}
+		return map[string]any{
+			"catalog":  cat,
+			"revision": CatalogRevision(cat),
+			"records":  recs,
+			"world":    worldOwn,
+			"outfits":  outfits,
+		}
+	}
+
+	mux.HandleFunc("GET /kazusa/stats", func(w http.ResponseWriter, _ *http.Request) {
+		httphelper.SendJSON(w, http.StatusOK, readResp())
+	})
+	mux.HandleFunc("POST /kazusa/stats/catalog", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Catalog []StatDef `json:"catalog"`
+			Base    string    `json:"base"`
+		}
+		if err := httphelper.ReadJSONBody(r, &body, 512_000); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := deps.SaveCatalog(body.Catalog, body.Base); err != nil {
+			if errors.Is(err, ErrStaleCatalog) || errors.Is(err, ErrUnreadableCatalog) {
+				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
+				return
+			}
+			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			return
+		}
+		httphelper.SendJSON(w, http.StatusOK, readResp())
+	})
+	mux.HandleFunc("POST /kazusa/stats/set", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Subject string `json:"subject"`
+			Name    string `json:"name"`
+			Toward  string `json:"toward"`
+			Value   any    `json:"value"`
+		}
+		if err := httphelper.ReadJSONBody(r, &body, 64_000); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := deps.SetValue(body.Subject, body.Name, body.Toward, body.Value, "user"); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		httphelper.SendJSON(w, http.StatusOK, readResp())
+	})
+}

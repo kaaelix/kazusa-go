@@ -1,0 +1,26 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Build outputs & binaries
+bin/
+*.exe
+*.out
+*.test
+
+# Runtime SQLite databases & world data
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Logs, caches, temp files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db

@@ -1,0 +1,367 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/f1yingbanana/kazusa-go/internal/providers"
+)
+
+// AllPluginTools lists all 21 plugin tools extracted from kazusa-ref/apps/kazusa/plugins/kazusa/src.
+var AllPluginTools = []string{
+	"change_state",
+	"character_voice",
+	"clock_advance",
+	"clock_now",
+	"clock_set_speed",
+	"continue_work",
+	"delay_task",
+	"grep",
+	"knowledge_explain",
+	"map_remove_place",
+	"map_rename_place",
+	"map_route",
+	"memory_consolidate",
+	"memory_preview",
+	"memory_restore",
+	"refresh_skills",
+	"set_state",
+	"start_task",
+	"wiki_lint",
+	"world_audit",
+	"world_update",
+}
+
+// ToolContext identifies who invoked a tool call.
+type ToolContext struct {
+	AgentID   string
+	ChatID    string
+	RunID     string
+	SimTimeMS int64
+}
+
+// ToolHandler executes a registered tool.
+type ToolHandler func(ctx context.Context, tc ToolContext, args map[string]any) (string, error)
+
+// ToolSpec pairs an OpenAI-compatible schema with a pure-Go handler.
+type ToolSpec struct {
+	Def      providers.ToolDef
+	Operator bool // true = world/console operator tool (arona/system)
+	Handler  ToolHandler
+}
+
+// ToolRegistry holds Kazusa's pure-Go plugin tools (replacing OpenClaw's api.registerTool).
+type ToolRegistry struct {
+	mu    sync.RWMutex
+	specs map[string]ToolSpec
+}
+
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{specs: make(map[string]ToolSpec)}
+}
+
+func (tr *ToolRegistry) Register(spec ToolSpec) {
+	if spec.Def.Name == "" || spec.Handler == nil {
+		return
+	}
+	tr.mu.Lock()
+	tr.specs[spec.Def.Name] = spec
+	tr.mu.Unlock()
+}
+
+func (tr *ToolRegistry) Defs(includeOperator bool) []providers.ToolDef {
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	names := make([]string, 0, len(tr.specs))
+	for n, sp := range tr.specs {
+		if sp.Operator && !includeOperator {
+			continue
+		}
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	out := make([]providers.ToolDef, 0, len(names))
+	for _, n := range names {
+		out = append(out, tr.specs[n].Def)
+	}
+	return out
+}
+
+func (tr *ToolRegistry) Names() []string {
+	tr.mu.RLock()
+	defer tr.mu.RUnlock()
+	names := make([]string, 0, len(tr.specs))
+	for n := range tr.specs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// ValidateToolArgs mirrors kazusa-ref's Zod schema validation before executing a tool handler.
+func ValidateToolArgs(schema map[string]any, args map[string]any) error {
+	if schema == nil {
+		return nil
+	}
+	props, _ := schema["properties"].(map[string]any)
+	// Check required fields.
+	var req []string
+	switch rv := schema["required"].(type) {
+	case []string:
+		req = rv
+	case []any:
+		for _, x := range rv {
+			if s, ok := x.(string); ok {
+				req = append(req, s)
+			}
+		}
+	}
+	for _, field := range req {
+		val, exists := args[field]
+		if !exists || val == nil {
+			return fmt.Errorf("missing required parameter %q", field)
+		}
+		if pdef, ok := props[field].(map[string]any); ok {
+			if ptype, _ := pdef["type"].(string); ptype == "string" {
+				s, ok := val.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return fmt.Errorf("parameter %q must be a non-empty string", field)
+				}
+			}
+		}
+	}
+	// Check types, enums, and array bounds on provided fields.
+	for k, val := range args {
+		if val == nil {
+			continue
+		}
+		pdef, ok := props[k].(map[string]any)
+		if !ok {
+			continue
+		}
+		ptype, _ := pdef["type"].(string)
+		switch ptype {
+		case "string":
+			s, ok := val.(string)
+			if !ok {
+				return fmt.Errorf("parameter %q must be a string", k)
+			}
+			if minL, ok := asInt(pdef["minLength"]); ok && len(strings.TrimSpace(s)) < minL {
+				return fmt.Errorf("parameter %q must be at least %d characters", k, minL)
+			}
+			if enums := asStringSlice(pdef["enum"]); len(enums) > 0 {
+				matched := false
+				for _, e := range enums {
+					if s == e {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return fmt.Errorf("invalid %q=%q: must be one of %s", k, s, strings.Join(enums, ", "))
+				}
+			}
+		case "number":
+			n, ok := val.(float64)
+			if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+				return fmt.Errorf("parameter %q must be a finite number", k)
+			}
+		case "boolean":
+			if _, ok := val.(bool); !ok {
+				return fmt.Errorf("parameter %q must be a boolean", k)
+			}
+		case "array":
+			arr, ok := val.([]any)
+			if !ok {
+				return fmt.Errorf("parameter %q must be an array", k)
+			}
+			if minI, ok := asInt(pdef["minItems"]); ok && len(arr) < minI {
+				return fmt.Errorf("parameter %q requires at least %d item(s)", k, minI)
+			}
+		case "object":
+			if _, ok := val.(map[string]any); !ok {
+				return fmt.Errorf("parameter %q must be an object", k)
+			}
+		}
+	}
+	return nil
+}
+
+func asInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func asStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, x := range s {
+			if str, ok := x.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (tr *ToolRegistry) Execute(ctx context.Context, bus *Bus, tc ToolContext, name, argsJSON string) (string, error) {
+	tr.mu.RLock()
+	sp, ok := tr.specs[name]
+	tr.mu.RUnlock()
+	if !ok {
+		return "", fmt.Errorf("unknown tool: %s", name)
+	}
+	var args map[string]any
+	if argsJSON != "" {
+		if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+			return "", fmt.Errorf("invalid JSON arguments for %s: %v", name, err)
+		}
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	if err := ValidateToolArgs(sp.Def.Parameters, args); err != nil {
+		return "", err
+	}
+	ev := &HookEvent{
+		AgentID:   tc.AgentID,
+		ChatID:    tc.ChatID,
+		RunID:     tc.RunID,
+		SimTimeMS: tc.SimTimeMS,
+		ToolName:  name,
+		ToolArgs:  argsJSON,
+	}
+	if bus != nil {
+		bus.Emit(ctx, HookBeforeToolCall, ev)
+		if ev.Cancel {
+			reason := ev.Reason
+			if reason == "" {
+				reason = "cancelled by before_tool_call hook"
+			}
+			return "", fmt.Errorf("%s", reason)
+		}
+	}
+	out, err := sp.Handler(ctx, tc, args)
+	ev.ToolOut = out
+	ev.Err = err
+	if bus != nil {
+		bus.Emit(ctx, HookAfterToolCall, ev)
+	}
+	return out, err
+}
+
+// ToolDeps supplies domain callbacks to register all 21 original Kazusa plugin tools.
+type ToolDeps struct {
+	ChangeState       ToolHandler
+	CharacterVoice    ToolHandler
+	ClockAdvance      ToolHandler
+	ClockNow          ToolHandler
+	ClockSetSpeed     ToolHandler
+	ContinueWork      ToolHandler
+	DelayTask         ToolHandler
+	Grep              ToolHandler
+	KnowledgeExplain  ToolHandler
+	MapRemovePlace    ToolHandler
+	MapRenamePlace    ToolHandler
+	MapRoute          ToolHandler
+	MemoryConsolidate ToolHandler
+	MemoryPreview     ToolHandler
+	MemoryRestore     ToolHandler
+	RefreshSkills     ToolHandler
+	SetState          ToolHandler
+	StartTask         ToolHandler
+	WikiLint          ToolHandler
+	WorldAudit        ToolHandler
+	WorldUpdate       ToolHandler
+}
+
+// RegisterAllPluginTools registers all 21 Kazusa plugin tools on tr.
+func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
+	reg := func(name, desc string, props map[string]any, req []string, op bool, h ToolHandler) {
+		if h == nil {
+			h = func(_ context.Context, _ ToolContext, _ map[string]any) (string, error) {
+				return "", fmt.Errorf("tool %s not configured", name)
+			}
+		}
+		if props == nil {
+			props = map[string]any{}
+		}
+		params := map[string]any{"type": "object", "properties": props}
+		if len(req) > 0 {
+			params["required"] = req
+		}
+		tr.Register(ToolSpec{
+			Def:      providers.ToolDef{Name: name, Description: desc, Parameters: params},
+			Operator: op,
+			Handler:  h,
+		})
+	}
+	str := func(d string) map[string]any { return map[string]any{"type": "string", "description": d} }
+	num := func(d string) map[string]any { return map[string]any{"type": "number", "description": d} }
+	obj := func(d string) map[string]any { return map[string]any{"type": "object", "description": d} }
+	taskTypeEnum := map[string]any{
+		"type":        "string",
+		"enum":        []string{"sleeping", "traveling", "eating", "studying", "working", "socializing", "having fun", "miscellaneous"},
+		"description": "What kind of activity",
+	}
+
+	reg("change_state", "Change one of your own stats (e.g. outfit or condition).", map[string]any{"name": str("stat name"), "value": str("new value")}, []string{"name", "value"}, false, d.ChangeState)
+	reg("character_voice", "Manage a character's TTS voice: show, search (ElevenLabs Voice Library), pick, describe, style, or remove.", map[string]any{
+		"action":      map[string]any{"type": "string", "enum": []string{"show", "search", "describe", "pick", "style", "remove"}, "description": "Voice action"},
+		"character":   str("character id"),
+		"id":          str("alias for character id"),
+		"voice":       str("voice id or Voice Library URL for pick"),
+		"description": str("voice description for describe"),
+		"style":       str("speaking style cue for style"),
+		"query":       str("search keywords for ElevenLabs Voice Library"),
+	}, nil, true, d.CharacterVoice)
+	reg("clock_advance", "Advance simulation time forward by minutes.", map[string]any{"minutes": num("minutes to advance")}, []string{"minutes"}, true, d.ClockAdvance)
+	reg("clock_now", "Read current simulation clock time and speed.", nil, nil, true, d.ClockNow)
+	reg("clock_set_speed", "Set simulation clock speed (0 = paused).", map[string]any{"speed": num("speed multiplier")}, []string{"speed"}, true, d.ClockSetSpeed)
+	reg("continue_work", "Request continuation of current work/task on the next tick.", map[string]any{"note": str("continuation note")}, nil, true, d.ContinueWork)
+	reg("delay_task", "Extend the current active task deadline by minutes.", map[string]any{
+		"minutesLeft": num("How much longer in minutes"),
+		"reason":      str("Why it's taking longer"),
+		"monologue":   str("One or two sentences of what was running through your head"),
+		"afterwards":  obj("Updated desire shifts (e.g. {\"energy\":\"low→full\"})"),
+	}, []string{"minutesLeft"}, false, d.DelayTask)
+	reg("grep", "Search inside world wiki Markdown files safely.", map[string]any{"pattern": str("regex or literal pattern")}, []string{"pattern"}, true, d.Grep)
+	reg("knowledge_explain", "Explain who knows about a wiki page or section.", map[string]any{"id": str("wiki page id")}, []string{"id"}, true, d.KnowledgeExplain)
+	reg("map_remove_place", "Remove a place from the world map.", map[string]any{"id": str("place id")}, []string{"id"}, true, d.MapRemovePlace)
+	reg("map_rename_place", "Rename an existing place on the world map.", map[string]any{"id": str("place id"), "name": str("new name")}, []string{"id", "name"}, true, d.MapRenamePlace)
+	reg("map_route", "Find routes and connected places from a place id.", map[string]any{"from": str("origin place id"), "to": str("destination place id")}, []string{"from"}, true, d.MapRoute)
+	reg("memory_consolidate", "Run sleep memory consolidation for a character.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryConsolidate)
+	reg("memory_preview", "Preview a character's recent stored memories.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryPreview)
+	reg("memory_restore", "Restore a character's last saved memory snapshot.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryRestore)
+	reg("refresh_skills", "Rescan world and character skills from disk.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.RefreshSkills)
+	reg("set_state", "Set a structured stat entry for a character.", map[string]any{"characterId": str("target character id (optional)"), "name": str("stat name"), "toward": str("optional target actor"), "value": str("value or null to reset")}, []string{"name"}, true, d.SetState)
+	reg("start_task", "Choose what you do next, starting now.", map[string]any{
+		"type":        taskTypeEnum,
+		"description": str("What you're doing, plain words, what and where"),
+		"duration":    num("How long it'll take from now in minutes (at least 10)"),
+		"where":       str("Place ID where you will do this task or travel to"),
+		"afterwards":  obj("Desire shifts once done, e.g. {\"energy\":\"low→full\"}"),
+		"changes":     obj("State/outfit changes when starting, e.g. {\"outfit\":\"pajamas\"}"),
+		"summary":     str("Plain record of how your previous activity went"),
+		"monologue":   str("One or two sentences of what you thought about the previous activity"),
+	}, []string{"type", "description", "duration", "where"}, false, d.StartTask)
+	reg("wiki_lint", "Run structural lint checks over the world wiki.", nil, nil, true, d.WikiLint)
+	reg("world_audit", "Report current world counts, clock state, and active tasks.", nil, nil, true, d.WorldAudit)
+	reg("world_update", "Check pending world update report and layout status.", nil, nil, true, d.WorldUpdate)
+}

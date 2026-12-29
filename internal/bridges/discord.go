@@ -1,0 +1,337 @@
+package bridges
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/f1yingbanana/kazusa-go/internal/sim"
+	"github.com/f1yingbanana/kazusa-go/internal/store"
+)
+
+// DiscordBridge connects Discord channels to the Kazusa world simulation
+// and implements BridgeTransport for CoreBridge (webhooks, /link, Remove, PicturesOf, Readable).
+type DiscordBridge struct {
+	mu       sync.Mutex
+	session  *discordgo.Session
+	store    *store.Store
+	world    *sim.World
+	core     *CoreBridge
+	links    map[string]string            // discordChannelID -> worldLocationID
+	webhooks map[string]*discordgo.Webhook // discordChannelID -> Kazusa webhook
+}
+
+func NewDiscordBridge(st *store.Store, w *sim.World) *DiscordBridge {
+	b := &DiscordBridge{
+		store:    st,
+		world:    w,
+		links:    make(map[string]string),
+		webhooks: make(map[string]*discordgo.Webhook),
+	}
+	_ = st.GetWorldJSON("discord_links", &b.links)
+	b.core = NewCoreBridge(BridgeDeps{
+		ChatExists: func(chatID string) bool { return chatID != "" },
+		PostAsGuest: func(chatID, gID, gName, text, _ string, _ *IncomingPicture) error {
+			_, _, simTime := w.State()
+			_, err := st.AppendMessage(simTime, chatID, gID+":"+gName, text)
+			w.Broadcast("message", []string{gName}, map[string]any{
+				"location": chatID,
+				"sender":   gID,
+				"content":  text,
+			})
+			return err
+		},
+		Warn: func(msg string) { log.Println("[discord]", msg) },
+	})
+	b.core.SetTransport(b)
+	b.syncCoreLinksLocked()
+	return b
+}
+
+func (b *DiscordBridge) Core() *CoreBridge {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.core
+}
+
+func (b *DiscordBridge) SetCore(core *CoreBridge) {
+	b.mu.Lock()
+	b.core = core
+	if core != nil {
+		core.SetTransport(b)
+		b.syncCoreLinksLocked()
+	}
+	b.mu.Unlock()
+}
+
+func (b *DiscordBridge) syncCoreLinksLocked() {
+	if b.core == nil {
+		return
+	}
+	mapped := make(map[string]BridgeLink, len(b.links))
+	for chID, locID := range b.links {
+		mapped[locID] = BridgeLink{Platform: "discord", ChannelID: chID}
+	}
+	b.core.SetLinks(mapped)
+}
+
+func (b *DiscordBridge) Start(token string) error {
+	if token == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.session != nil {
+		_ = b.session.Close()
+	}
+	dg, err := discordgo.New("Bot " + token)
+	if err != nil {
+		return fmt.Errorf("discord init: %w", err)
+	}
+	dg.AddHandler(b.onMessage)
+	dg.AddHandler(b.onInteraction)
+	dg.Identify.Intents = discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentMessageContent
+	if err := dg.Open(); err != nil {
+		return fmt.Errorf("discord open: %w", err)
+	}
+	if dg.State != nil && dg.State.User != nil {
+		_, _ = dg.ApplicationCommandCreate(dg.State.User.ID, "", &discordgo.ApplicationCommand{
+			Name:        "link",
+			Description: "Link your Discord account to Kazusa, with the code it shows you",
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "code",
+					Description: "The six-letter code from Kazusa's Settings, Chat apps",
+					Required:    true,
+				},
+			},
+		})
+	}
+	b.session = dg
+	log.Println("[discord] bridge connected (CoreBridge transport active)")
+	return nil
+}
+
+func (b *DiscordBridge) Stop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.session != nil {
+		_ = b.session.Close()
+		b.session = nil
+	}
+	b.webhooks = make(map[string]*discordgo.Webhook)
+}
+
+func (b *DiscordBridge) LinkChannel(channelID, locationID string) error {
+	b.mu.Lock()
+	b.links[channelID] = locationID
+	err := b.store.SetWorldJSON("discord_links", b.links)
+	b.syncCoreLinksLocked()
+	b.mu.Unlock()
+	return err
+}
+
+func (b *DiscordBridge) Status() map[string]any {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return map[string]any{
+		"connected": b.session != nil,
+		"links":     b.links,
+	}
+}
+
+func (b *DiscordBridge) webhookFor(s *discordgo.Session, channelID string) (*discordgo.Webhook, error) {
+	b.mu.Lock()
+	wh := b.webhooks[channelID]
+	b.mu.Unlock()
+	if wh != nil {
+		return wh, nil
+	}
+	existing, err := s.ChannelWebhooks(channelID)
+	if err != nil {
+		return nil, err
+	}
+	for _, w := range existing {
+		if w.Name == "Kazusa" && w.Token != "" {
+			b.mu.Lock()
+			b.webhooks[channelID] = w
+			b.mu.Unlock()
+			return w, nil
+		}
+	}
+	created, err := s.WebhookCreate(channelID, "Kazusa", "")
+	if err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.webhooks[channelID] = created
+	b.mu.Unlock()
+	return created, nil
+}
+
+// Post implements BridgeTransport using per-channel Kazusa webhooks (`bridges/discord.ts`).
+func (b *DiscordBridge) Post(channelID string, line OutgoingLine) error {
+	b.mu.Lock()
+	s := b.session
+	b.mu.Unlock()
+	if s == nil {
+		return fmt.Errorf("discord not connected")
+	}
+	wh, err := b.webhookFor(s, channelID)
+	if err != nil {
+		return err
+	}
+	text, _ := WithMentions(line.Text, nil)
+	params := &discordgo.WebhookParams{
+		Content:   text,
+		Username:  WebhookName(line.Name),
+		AvatarURL: line.AvatarURL,
+	}
+	if line.File != nil {
+		params.Files = []*discordgo.File{{Name: line.File.Name, Reader: bytes.NewReader(line.File.Data)}}
+	}
+	_, err = s.WebhookExecute(wh.ID, wh.Token, true, params)
+	return err
+}
+
+// Remove deletes a replaced user message, returning ErrMissingPermission on HTTP 403.
+func (b *DiscordBridge) Remove(channelID, messageID string) error {
+	b.mu.Lock()
+	s := b.session
+	b.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	err := s.ChannelMessageDelete(channelID, messageID)
+	if err == nil {
+		return nil
+	}
+	var restErr *discordgo.RESTError
+	if errors.As(err, &restErr) && restErr.Response != nil {
+		if restErr.Response.StatusCode == http.StatusForbidden {
+			return ErrMissingPermission
+		}
+		if restErr.Response.StatusCode == http.StatusNotFound {
+			return nil
+		}
+	}
+	return err
+}
+
+// MarkUndelivered reacts and optionally notifies the author best-effort.
+func (b *DiscordBridge) MarkUndelivered(line IncomingLine, reason string) {
+	b.mu.Lock()
+	s := b.session
+	b.mu.Unlock()
+	if s == nil {
+		return
+	}
+	_ = s.MessageReactionAdd(line.ChannelID, line.MessageID, "⚠️")
+	if reason != "" && line.AuthorID != "" {
+		if ch, err := s.UserChannelCreate(line.AuthorID); err == nil {
+			_, _ = s.ChannelMessageSend(ch.ID, reason)
+		}
+	}
+}
+
+// Check verifies the bot can read the channel and reports its name/server or problem.
+func (b *DiscordBridge) Check(channelID string) ChannelCheck {
+	b.mu.Lock()
+	s := b.session
+	b.mu.Unlock()
+	if s == nil {
+		return ChannelCheck{Problem: "Bot is not connected."}
+	}
+	ch, err := s.Channel(channelID)
+	if err != nil {
+		return ChannelCheck{Problem: fmt.Sprintf("Cannot see channel %s: %v", channelID, err)}
+	}
+	server := ""
+	if ch.GuildID != "" {
+		if g, err := s.Guild(ch.GuildID); err == nil {
+			server = g.Name
+		}
+	}
+	return ChannelCheck{Name: ch.Name, Server: server}
+}
+
+func (b *DiscordBridge) onInteraction(s *discordgo.Session, ic *discordgo.InteractionCreate) {
+	if ic.Type != discordgo.InteractionApplicationCommand || ic.ApplicationCommandData().Name != "link" {
+		return
+	}
+	code := ""
+	for _, opt := range ic.ApplicationCommandData().Options {
+		if opt.Name == "code" {
+			code = opt.StringValue()
+		}
+	}
+	userID, userName := "", ""
+	if ic.Member != nil && ic.Member.User != nil {
+		userID = ic.Member.User.ID
+		userName = ic.Member.User.Username
+	} else if ic.User != nil {
+		userID = ic.User.ID
+		userName = ic.User.Username
+	}
+	reply := "Linking is unavailable."
+	b.mu.Lock()
+	core := b.core
+	b.mu.Unlock()
+	if core != nil {
+		reply = core.Redeem(code, PlatformAccount{ID: userID, Name: userName}, time.Now())
+	}
+	_ = s.InteractionRespond(ic.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseChannelMessageWithSource,
+		Data: &discordgo.InteractionResponseData{
+			Content: reply,
+			Flags:   discordgo.MessageFlagsEphemeral,
+		},
+	})
+}
+
+func (b *DiscordBridge) onMessage(s *discordgo.Session, m *discordgo.MessageCreate) {
+	if m.Author == nil || m.Author.Bot || m.WebhookID != "" {
+		return
+	}
+	mentions := make(map[string]string, len(m.Mentions))
+	for _, u := range m.Mentions {
+		name := u.GlobalName
+		if name == "" {
+			name = u.Username
+		}
+		mentions[u.ID] = name
+	}
+	refAuthor := ""
+	refWebhook := false
+	if m.ReferencedMessage != nil && m.ReferencedMessage.Author != nil {
+		refWebhook = m.ReferencedMessage.WebhookID != ""
+		refAuthor = m.ReferencedMessage.Author.GlobalName
+		if refAuthor == "" {
+			refAuthor = m.ReferencedMessage.Author.Username
+		}
+	}
+	atts := make([]IncomingPicture, 0, len(m.Attachments))
+	for _, a := range m.Attachments {
+		atts = append(atts, IncomingPicture{URL: a.URL, ContentType: a.ContentType})
+	}
+	line := IncomingLine{
+		ChannelID: m.ChannelID,
+		MessageID: m.ID,
+		AuthorID:  m.Author.ID,
+		Author:    m.Author.Username,
+		Text:      Readable(m.Content, mentions, refAuthor, refWebhook),
+		Pictures:  PicturesOf(atts),
+	}
+	b.mu.Lock()
+	core := b.core
+	b.mu.Unlock()
+	if core != nil {
+		core.Incoming(line)
+	}
+}

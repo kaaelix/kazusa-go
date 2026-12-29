@@ -1,0 +1,458 @@
+package decisions
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
+)
+
+const (
+	ModelOff        = "off"
+	MaxBudgetMS     = 30_000
+	FailuresToOpen  = 3
+	CooldownMS      = 10_000
+	MaxCooldownMS   = 60_000
+)
+
+type JevRoute struct {
+	Provider string         `json:"provider"`
+	Model    string         `json:"model"`
+	Name     string         `json:"name"`
+	URL      string         `json:"url"`
+	Format   DecisionFormat `json:"format,omitempty"`
+	Own      string         `json:"own,omitempty"`
+}
+
+func (r JevRoute) Ref() string { return r.Provider + "/" + r.Model }
+
+// JevRoutes mirrors `JEV_ROUTES` in kazusa-ref `decisions/jev.ts`.
+var JevRoutes = []JevRoute{
+	{Provider: "openrouter", Model: "jev-latest", Name: "Jev", URL: "https://openrouter.ai/api/v1/systemone"},
+	{Provider: "typesafe", Model: "jev-latest", Name: "Jev", URL: "https://api.typesafe.ai/v1/systemone"},
+	{Provider: "openrp", Model: "typesafe/jev-1.14.0", Name: "Jev", URL: "https://openrp.ai/api/v1/systemone"},
+}
+
+func PickRoute(picked string, keyConfigured func(string) bool, wanted, providers []string, routes []JevRoute) JevRoute {
+	if len(routes) == 0 {
+		routes = JevRoutes
+	}
+	var chosen *JevRoute
+	for i := range routes {
+		if routes[i].Ref() == picked {
+			chosen = &routes[i]
+			break
+		}
+	}
+	if chosen != nil && keyConfigured(chosen.Provider) {
+		return *chosen
+	}
+	var usable []JevRoute
+	var cands []models.Candidate
+	byRef := make(map[string]JevRoute)
+	for _, r := range routes {
+		if keyConfigured(r.Provider) {
+			usable = append(usable, r)
+			cands = append(cands, models.Candidate{Ref: r.Ref(), Provider: r.Provider})
+			byRef[r.Ref()] = r
+		}
+	}
+	if c, ok := models.Preferred(cands, wanted, providers); ok {
+		return byRef[c.Ref]
+	}
+	if len(usable) > 0 {
+		return usable[0]
+	}
+	if chosen != nil {
+		return *chosen
+	}
+	return JevRoutes[0]
+}
+
+var reTooLong = regexp.MustCompile(`(?i)context (size|length|window)|too (long|large)|max.{0,20}token`)
+
+type Outcome struct {
+	OK           bool
+	Reason       string
+	Why          string
+	RetryAfterMS int64
+	Model        string
+	Answers      map[string]Answer
+	Usage        *Usage
+}
+
+func classifyHTTPFailure(status int, body, retryAfter string) Outcome {
+	badKey := status == 400 && strings.Contains(strings.ToLower(body), "api key not valid")
+	if badKey || status == 401 || status == 402 || status == 403 {
+		why := "auth"
+		if status == 402 {
+			why = "billing"
+		}
+		return Outcome{Reason: "authentication", Why: why}
+	}
+	if status == 400 || status == 413 || status == 422 {
+		why := "format"
+		if status == 413 || reTooLong.MatchString(body) {
+			why = "context_overflow"
+		}
+		return Outcome{Reason: "unsupported-input", Why: why}
+	}
+	if status == 429 {
+		var ra int64
+		if secs, err := strconv.ParseFloat(strings.TrimSpace(retryAfter), 64); err == nil && secs >= 0 {
+			ra = int64(secs * 1000)
+		}
+		return Outcome{Reason: "rate-limited", Why: "rate_limit", RetryAfterMS: ra}
+	}
+	why := "server_error"
+	if status == 404 {
+		why = "model_not_found"
+	}
+	return Outcome{Reason: "transport", Why: why}
+}
+
+func takesObjects(r JevRoute) bool {
+	for _, jr := range JevRoutes {
+		if jr.Ref() == r.Ref() {
+			return true
+		}
+	}
+	return false
+}
+
+// RunFailure mirrors `RunFailure` in `decisions/failures.ts`.
+type RunFailure struct {
+	Error    string `json:"error"`
+	At       int64  `json:"at"`
+	Reason   string `json:"reason"`
+	Provider string `json:"provider,omitempty"`
+}
+
+// FailureTracker mirrors `decisionFailures` in `decisions/failures.ts`.
+type FailureTracker struct {
+	mu     sync.Mutex
+	failed map[string]RunFailure
+}
+
+func NewFailureTracker() *FailureTracker {
+	return &FailureTracker{failed: make(map[string]RunFailure)}
+}
+
+func (ft *FailureTracker) Of(agentID string) (RunFailure, bool) {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	f, ok := ft.failed[agentID]
+	return f, ok
+}
+
+func (ft *FailureTracker) Note(agentID string, f *RunFailure) {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	if f == nil {
+		delete(ft.failed, agentID)
+		return
+	}
+	ft.failed[agentID] = *f
+}
+
+func (ft *FailureTracker) Clear() {
+	ft.mu.Lock()
+	defer ft.mu.Unlock()
+	ft.failed = make(map[string]RunFailure)
+}
+
+// CircuitBreaker mirrors `sharedHealth` / `trip` in `decisions/direct.ts`.
+type CircuitBreaker struct {
+	mu        sync.Mutex
+	failures  int
+	openUntil time.Time
+}
+
+func (cb *CircuitBreaker) Allow(now time.Time) bool {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return !cb.openUntil.After(now)
+}
+
+func (cb *CircuitBreaker) Success() {
+	cb.mu.Lock()
+	cb.failures = 0
+	cb.mu.Unlock()
+}
+
+func (cb *CircuitBreaker) Trip(now time.Time, retryAfterMS int64) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	cb.failures++
+	if cb.failures < FailuresToOpen && retryAfterMS <= 0 {
+		return
+	}
+	cb.failures = 0
+	wait := int64(CooldownMS)
+	if retryAfterMS > wait {
+		wait = retryAfterMS
+	}
+	if wait > MaxCooldownMS {
+		wait = MaxCooldownMS
+	}
+	cb.openUntil = now.Add(time.Duration(wait) * time.Millisecond)
+}
+
+func (cb *CircuitBreaker) Reset() {
+	cb.mu.Lock()
+	cb.failures = 0
+	cb.openUntil = time.Time{}
+	cb.mu.Unlock()
+}
+
+// AnswersAll verifies every question is answered with matching type and valid bounds (`answersAll` in `direct.ts`).
+func AnswersAll(batch Batch, answers map[string]Answer) bool {
+	for id, q := range batch.Questions {
+		a, ok := answers[id]
+		if !ok {
+			return false
+		}
+		if q.Type == "boolean" {
+			if a.Type != "boolean" && a.Type != "noul" {
+				return false
+			}
+			continue
+		}
+		if a.Type != q.Type {
+			return false
+		}
+		if q.Type == "choice" {
+			cm := criteriaMap(q.Criteria)
+			if _, ok := cm[a.Choice]; !ok {
+				return false
+			}
+		}
+		if q.Type == "score" {
+			cs := criteriaSlice(q.Criteria)
+			if math.IsNaN(a.Score) || math.IsInf(a.Score, 0) || a.Score < 0 || a.Score > float64(len(cs)-1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Call executes one decision batch against a JevRoute with circuit breaking and normalization.
+func Call(ctx context.Context, client *http.Client, route JevRoute, apiKey string, batch Batch, cb *CircuitBreaker) Outcome {
+	if cb != nil && !cb.Allow(time.Now()) {
+		return Outcome{Reason: "circuit-open"}
+	}
+	if apiKey == "" {
+		return Outcome{Reason: "credentials-unavailable"}
+	}
+	if client == nil {
+		client = &http.Client{Timeout: MaxBudgetMS * time.Millisecond}
+	}
+	bodyBytes, err := json.Marshal(RequestBody(route.Format, route.Model, batch, !takesObjects(route)))
+	if err != nil {
+		return Outcome{Reason: "unsupported-input", Why: "format"}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, route.URL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return Outcome{Reason: "transport", Why: "unreachable"}
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	if route.Format == FormatGoogle {
+		req.Header.Set("x-goog-api-key", apiKey)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Outcome{Reason: "deadline", Why: "timeout"}
+		}
+		if cb != nil {
+			cb.Trip(time.Now(), 0)
+		}
+		return Outcome{Reason: "transport", Why: "unreachable"}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		out := classifyHTTPFailure(resp.StatusCode, string(raw), resp.Header.Get("Retry-After"))
+		if cb != nil && out.Reason != "unsupported-input" {
+			cb.Trip(time.Now(), out.RetryAfterMS)
+		}
+		return out
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if cb != nil {
+			cb.Trip(time.Now(), 0)
+		}
+		return Outcome{Reason: "invalid-response", Why: "bad_answer"}
+	}
+	outModel, answers, usage, ok := ToSystemOne(route.Format, route.Model, parsed)
+	if !ok {
+		if cb != nil {
+			cb.Trip(time.Now(), 0)
+		}
+		return Outcome{Reason: "invalid-response", Why: "bad_answer", Usage: usage}
+	}
+	for id, a := range answers {
+		if a.Type == "noul" {
+			a.Type = "boolean"
+			a.ProbabilityTrue = a.Noul
+			answers[id] = a
+		} else if a.Type == "score" {
+			cs := criteriaSlice(batch.Questions[id].Criteria)
+			scores := make([]float64, len(cs))
+			for i := range cs {
+				if p, exists := a.Probabilities[strconv.Itoa(i)]; exists {
+					scores[i] = p
+				} else {
+					scores[i] = math.NaN()
+				}
+			}
+			a.Scores = scores
+			answers[id] = a
+		}
+	}
+	if !AnswersAll(batch, answers) {
+		if cb != nil {
+			cb.Trip(time.Now(), 0)
+		}
+		return Outcome{Reason: "invalid-response", Why: "bad_answer", Usage: usage}
+	}
+	if cb != nil {
+		cb.Success()
+	}
+	return Outcome{OK: true, Model: outModel, Answers: answers, Usage: usage}
+}
+
+// UsageBucket mirrors `DecisionUsageBucket` in `decisions/usage.ts`.
+type UsageBucket struct {
+	Date     string  `json:"date"`
+	AgentID  string  `json:"agentId,omitempty"`
+	Provider string  `json:"provider"`
+	Model    string  `json:"model"`
+	Calls    int     `json:"calls"`
+	Input    int     `json:"input"`
+	Output   int     `json:"output"`
+	Cost     float64 `json:"cost"`
+	Unpriced int     `json:"unpriced"`
+}
+
+// HTTPDeps configures `GET /kazusa/models/decision` and `POST /kazusa/models/decision/select`.
+type HTTPDeps struct {
+	Routes        func() []JevRoute
+	KeyConfigured func(provider string) bool
+	GetPicked     func() string
+	SetPicked     func(ref string) error
+	Breaker       *CircuitBreaker
+	Failures      *FailureTracker
+}
+
+func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
+	state := func() map[string]any {
+		routes := JevRoutes
+		if deps.Routes != nil {
+			if r := deps.Routes(); len(r) > 0 {
+				routes = r
+			}
+		}
+		picked := ""
+		if deps.GetPicked != nil {
+			picked = deps.GetPicked()
+		}
+		keyFn := func(string) bool { return false }
+		if deps.KeyConfigured != nil {
+			keyFn = deps.KeyConfigured
+		}
+		opts := make([]map[string]any, 0, len(routes))
+		seen := make(map[string]bool)
+		for _, r := range routes {
+			ref := r.Ref()
+			if seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			avail := keyFn(r.Provider)
+			item := map[string]any{"ref": ref, "provider": r.Provider, "name": r.Name, "available": avail}
+			if !avail {
+				item["unavailableReason"] = "missing-auth"
+			}
+			opts = append(opts, item)
+		}
+		out := map[string]any{"options": opts}
+		if picked != ModelOff {
+			cur := PickRoute(picked, keyFn, nil, nil, routes)
+			out["current"] = cur.Ref()
+		}
+		return out
+	}
+
+	mux.HandleFunc("GET /kazusa/models/decision", func(w http.ResponseWriter, _ *http.Request) {
+		httphelper.SendJSON(w, http.StatusOK, state())
+	})
+	mux.HandleFunc("POST /kazusa/models/decision/select", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Ref string `json:"ref"`
+		}
+		if err := httphelper.ReadJSONBody(r, &body, 32_000); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if body.Ref == "" || body.Ref == ModelOff {
+			if deps.SetPicked != nil {
+				_ = deps.SetPicked(body.Ref)
+			}
+			if deps.Breaker != nil {
+				deps.Breaker.Reset()
+			}
+			if deps.Failures != nil {
+				deps.Failures.Clear()
+			}
+			httphelper.SendJSON(w, http.StatusOK, state())
+			return
+		}
+		routes := JevRoutes
+		if deps.Routes != nil {
+			if rr := deps.Routes(); len(rr) > 0 {
+				routes = rr
+			}
+		}
+		var found *JevRoute
+		for i := range routes {
+			if routes[i].Ref() == body.Ref {
+				found = &routes[i]
+				break
+			}
+		}
+		if found == nil {
+			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": body.Ref + " isn't a decision model."})
+			return
+		}
+		if deps.KeyConfigured != nil && !deps.KeyConfigured(found.Provider) {
+			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": found.Name + " through " + found.Provider + " needs its key first."})
+			return
+		}
+		if deps.SetPicked != nil {
+			_ = deps.SetPicked(body.Ref)
+		}
+		if deps.Breaker != nil {
+			deps.Breaker.Reset()
+		}
+		if deps.Failures != nil {
+			deps.Failures.Clear()
+		}
+		httphelper.SendJSON(w, http.StatusOK, state())
+	})
+}

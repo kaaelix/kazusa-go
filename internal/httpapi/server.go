@@ -1,0 +1,711 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/f1yingbanana/kazusa-go/internal/bridges"
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
+	"github.com/f1yingbanana/kazusa-go/internal/config"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
+	"github.com/f1yingbanana/kazusa-go/internal/desires"
+	"github.com/f1yingbanana/kazusa-go/internal/location"
+	"github.com/f1yingbanana/kazusa-go/internal/memory"
+	"github.com/f1yingbanana/kazusa-go/internal/messaging"
+	"github.com/f1yingbanana/kazusa-go/internal/perception"
+	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/recorder"
+	krt "github.com/f1yingbanana/kazusa-go/internal/runtime"
+	"github.com/f1yingbanana/kazusa-go/internal/sentpictures"
+	"github.com/f1yingbanana/kazusa-go/internal/sim"
+	"github.com/f1yingbanana/kazusa-go/internal/stage"
+	"github.com/f1yingbanana/kazusa-go/internal/store"
+	"github.com/f1yingbanana/kazusa-go/internal/taskman"
+	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/world"
+)
+
+type Server struct {
+	cfg           config.Config
+	store         *store.Store
+	world         *sim.World
+	clk           *clock.Clock
+	desiresSvc    *desires.Service
+	worldMap      *location.WorldMap
+	engine        *messaging.Engine
+	floors        *messaging.Floors
+	msgDB         *messaging.MessageDB
+	msgStore      *messaging.MessageStore
+	msgSvc        *messaging.Service
+	friends       *messaging.FriendsManager
+	memIndex      *memory.IndexDB
+	fullMemIdx    *memory.MemoryIndex
+	fullMemMu     sync.Mutex
+	embedSvc      *memory.EmbeddingModelsService
+	picDescriber  *sentpictures.Describer
+	vecStore      *memory.VectorStore
+	sleepSvc      *memory.SleepService
+	sleepMu       sync.Mutex
+	perception    *perception.PerceptionEngine
+	decDB         *perception.DecisionDatabase
+	rt            *krt.Runtime
+	slots         *perception.BrainSlots
+	limiter       *perception.RunLimiter
+	cont          *perception.Continuations
+	turns         *core.TurnTracker
+	ledger        *core.LedgerStore
+	userSettings  *core.UserSettingsStore
+	taskWakes     *taskman.WakeSchedule
+	fullMap       *location.FullWorldMap
+	fullMapMu     sync.RWMutex
+	turnQ         *turnScheduler
+	stage         *stage.Manager
+	absence       *stage.Absence
+	traces        *perception.TraceRing
+	llm           *providers.Client
+	rec           *recorder.Recorder
+	tts           *voices.Client
+	discord       *bridges.DiscordBridge
+	nextURL       string
+	wikiDir       string
+	workspacesDir string
+}
+
+func (s *Server) AttachBrainSlots(slots *perception.BrainSlots) {
+	s.slots = slots
+}
+
+func (s *Server) AttachRunLimiter(rl *perception.RunLimiter) {
+	s.limiter = rl
+}
+
+func (s *Server) AttachRecorder(rec *recorder.Recorder) {
+	s.rec = rec
+}
+
+func (s *Server) AttachVectorStore(vs *memory.VectorStore) {
+	s.vecStore = vs
+}
+
+func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messaging.Service) {
+	s.msgStore = ms
+	s.msgSvc = svc
+	if svc != nil {
+		s.initSpeechHooks()
+		svc.OnEvent(func(ev messaging.MessagingEvent) {
+			if s.world == nil {
+				return
+			}
+			switch ev.Type {
+			case "chats":
+				if ev.ChatID != "" {
+					s.world.Broadcast("chat.created", ev.Members, map[string]any{"chatId": ev.ChatID})
+				}
+			case "message":
+				// Forward system/action notices (leaves the chat, has left, joins, adds, renames, steps back)
+				// directly to SSE so UI shows them live without duplicating regular speech broadcasts.
+				if ev.Delivery != nil && ev.Delivery.Params.Type == "action" {
+					cm := messaging.ClientMessage(*ev.Delivery, nil)
+					msgMap := map[string]any{
+						"id":         cm.ID,
+						"requestId":  cm.RequestID,
+						"sequence":   cm.Sequence,
+						"senderId":   cm.SenderID,
+						"senderName": cm.SenderName,
+						"text":       cm.Text,
+						"type":       "action",
+						"timestamp":  cm.Timestamp,
+					}
+					s.world.Broadcast("message.sent", ev.Delivery.Audience, map[string]any{
+						"chatId":  ev.Delivery.ChatID,
+						"message": msgMap,
+					})
+				}
+			case "typing":
+				if ev.Typing != nil {
+					s.world.Broadcast("typing", ev.Audience, map[string]any{"typing": ev.Typing})
+					if ev.Typing.SenderID != "" {
+						s.world.Broadcast("status", []string{ev.Typing.SenderID}, map[string]any{"id": ev.Typing.SenderID})
+					}
+				}
+			case "read":
+				if ev.Read != nil {
+					s.world.Broadcast("read", ev.Audience, map[string]any{"read": ev.Read})
+				}
+			}
+		})
+		s.initPerceptionWiring()
+	}
+}
+
+func (s *Server) AttachPhase1Engines(
+	msgDB *messaging.MessageDB,
+	friends *messaging.FriendsManager,
+	memIndex *memory.IndexDB,
+	perc *perception.PerceptionEngine,
+) {
+	s.msgDB = msgDB
+	s.friends = friends
+	s.memIndex = memIndex
+	s.perception = perc
+	s.initPerceptionWiring()
+}
+
+func NewServer(
+	cfg config.Config,
+	st *store.Store,
+	w *sim.World,
+	wm *location.WorldMap,
+	eng *messaging.Engine,
+	stg *stage.Manager,
+	tr *perception.TraceRing,
+	llm *providers.Client,
+	tts *voices.Client,
+	d *bridges.DiscordBridge,
+	wikiDir string,
+	workspacesDir string,
+) *Server {
+	srv := &Server{
+		cfg:           cfg,
+		store:         st,
+		world:         w,
+		worldMap:      wm,
+		engine:        eng,
+		floors:        messaging.NewFloors(),
+		cont:          perception.NewContinuations(),
+		turns:         core.NewTurnTracker(),
+		ledger:        core.NewLedgerStore(st),
+		userSettings:  core.NewPersistentUserSettingsStore(st),
+		stage:         stg,
+		traces:        tr,
+		llm:           llm,
+		tts:           tts,
+		discord:       d,
+		nextURL:       os.Getenv("KAZUSA_NEXT_URL"),
+		wikiDir:       wikiDir,
+		workspacesDir: workspacesDir,
+	}
+	srv.turnQ = newTurnScheduler(srv.processCoalescedBatch)
+	srv.turnQ.steerCheckFn = srv.evaluateMidSpeechSteer
+	return srv
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /api/world", s.handleWorldGet)
+	mux.HandleFunc("POST /api/world/import", s.handleWorldImport)
+	mux.HandleFunc("POST /api/clock", s.handleClockPost)
+	mux.HandleFunc("GET /api/events", s.handleEventsSSE)
+	mux.HandleFunc("GET /kazusa/events", s.handleKazusaEventsSSE)
+
+	mux.HandleFunc("GET /api/characters", s.handleCharactersGet)
+	mux.HandleFunc("POST /api/characters", s.handleCharactersPost)
+	mux.HandleFunc("GET /api/characters/{id}", s.handleCharacterDetail)
+	mux.HandleFunc("POST /api/characters/{id}/turn", s.handleCharacterTurn)
+	mux.HandleFunc("GET /api/desires/{id}", s.handleDesiresGet)
+
+	mux.HandleFunc("GET /api/places", s.handlePlacesGet)
+	mux.HandleFunc("POST /api/places", s.handlePlacesPost)
+	mux.HandleFunc("POST /api/move", s.handleMove)
+
+	mux.HandleFunc("GET /api/messages", s.handleMessagesGet)
+	mux.HandleFunc("POST /api/messages", s.handleMessagesPost)
+
+	mux.HandleFunc("GET /api/providers", s.handleProvidersGet)
+	mux.HandleFunc("POST /api/providers/key", s.handleProvidersKey)
+	mux.HandleFunc("POST /api/chat", s.handleChat)
+	mux.HandleFunc("GET /api/usage", s.handleUsageGet)
+
+	mux.HandleFunc("GET /api/bridges", s.handleBridgesGet)
+	mux.HandleFunc("POST /api/bridges/token", s.handleBridgesToken)
+	mux.HandleFunc("POST /api/bridges/link", s.handleBridgesLink)
+
+	mux.HandleFunc("POST /api/voices/speak", s.handleVoicesSpeak)
+
+	s.registerExtendedRoutes(mux)
+	s.registerPhase1Routes(mux)
+	s.registerFullRoutes(mux)
+	s.registerObserveRoutes(mux)
+	s.registerParityRoutes(mux)
+	s.registerRealRoutes(mux)
+	s.registerWiredRoutes(mux)
+	s.initRuntime(mux)
+	s.syncWorldDefaults()
+	s.syncLegacyChatsToV4()
+
+	mux.Handle("/", s.handleFrontend())
+	return s.withSecurityHeaders(s.withKazusaAccess(mux))
+}
+
+func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		if strings.HasPrefix(r.URL.Path, "/api/") && s.cfg.OwnerToken != "" {
+			if tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); tok != s.cfg.OwnerToken {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"allocMB":    float64(ms.Alloc) / (1024 * 1024),
+		"sysMB":      float64(ms.Sys) / (1024 * 1024),
+		"goroutines": runtime.NumGoroutine(),
+	})
+}
+
+func (s *Server) handleWorldGet(w http.ResponseWriter, _ *http.Request) {
+	running, speed, simTime := s.world.State()
+	chars, _ := s.store.ListCharacters()
+	places, _ := s.store.ListPlaces()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"running":        running,
+		"speed":          speed,
+		"simTime":        simTime,
+		"characterCount": len(chars),
+		"placeCount":     len(places),
+	})
+}
+
+func (s *Server) handleWorldImport(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WikiDir string `json:"wikiDir"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.WikiDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wikiDir is required"})
+		return
+	}
+	pl, ch, err := world.LoadWikiDir(body.WikiDir, s.store, s.worldMap)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"places": pl, "characters": ch})
+}
+
+func (s *Server) handleClockPost(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Running *bool    `json:"running"`
+		Speed   *float64 `json:"speed"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.world.SetClock(body.Running, body.Speed)
+	running, speed, simTime := s.world.State()
+	writeJSON(w, http.StatusOK, map[string]any{"running": running, "speed": speed, "simTime": simTime})
+}
+
+func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch, unsub := s.world.Subscribe()
+	defer unsub()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-ch:
+			b, _ := json.Marshal(ev)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+	}
+}
+
+func (s *Server) handleCharactersGet(w http.ResponseWriter, _ *http.Request) {
+	chars, err := s.store.ListCharacters()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"characters": chars})
+}
+
+func (s *Server) handleCharactersPost(w http.ResponseWriter, r *http.Request) {
+	var c store.Character
+	if err := json.NewDecoder(r.Body).Decode(&c); err != nil || c.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid character payload"})
+		return
+	}
+	if err := s.store.UpsertCharacter(c); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.workspacesDir != "" && !strings.Contains(c.ID, "..") && !strings.ContainsAny(c.ID, "/\\") {
+		_ = os.MkdirAll(filepath.Join(s.workspacesDir, c.ID), 0o755)
+	}
+	writeJSON(w, http.StatusOK, c)
+}
+
+func (s *Server) handleCharacterDetail(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	chars, err := s.store.ListCharacters()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var found *store.Character
+	for i := range chars {
+		if chars[i].ID == id {
+			found = &chars[i]
+			break
+		}
+	}
+	if found == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "character not found"})
+		return
+	}
+	_, _, simSec := s.world.State()
+	simMS := int64(simSec * 1000)
+
+	var desRec desires.DesireRecord
+	var desPtr *desires.DesireRecord
+	if s.store.GetAgentJSON(id, "desires", &desRec) {
+		desPtr = &desRec
+	}
+	levels := desires.LevelsAt(desires.DefaultConfig(), desPtr, simMS)
+
+	var t taskman.ActiveTask
+	hasTask := s.store.GetAgentJSON(id, "task", &t)
+	mems, _ := s.store.SearchMemories(id, "", 10)
+
+	resp := map[string]any{
+		"character": found,
+		"desires":   levels,
+		"memories":  mems,
+	}
+	if hasTask {
+		resp["task"] = t
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCharacterTurn(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	dec, err := s.engine.TriggerTurn(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, dec)
+}
+
+func (s *Server) handleDesiresGet(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	_, _, simSec := s.world.State()
+	var desRec desires.DesireRecord
+	var desPtr *desires.DesireRecord
+	if s.store.GetAgentJSON(id, "desires", &desRec) {
+		desPtr = &desRec
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agentId": id,
+		"levels":  desires.LevelsAt(desires.DefaultConfig(), desPtr, int64(simSec*1000)),
+	})
+}
+
+func (s *Server) handlePlacesGet(w http.ResponseWriter, _ *http.Request) {
+	places, err := s.store.ListPlaces()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"places": places})
+}
+
+func (s *Server) handlePlacesPost(w http.ResponseWriter, r *http.Request) {
+	var p store.Place
+	if err := json.NewDecoder(r.Body).Decode(&p); err != nil || p.ID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid place payload"})
+		return
+	}
+	s.worldMap.AddPlace(location.PlaceNode{ID: p.ID, Name: p.Name, Summary: p.Description, EntryMinutes: 1})
+	if err := s.store.UpsertPlace(p); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		CharacterID string `json:"characterId"`
+		Location    string `json:"location"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.CharacterID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid move payload"})
+		return
+	}
+	if err := s.store.MoveCharacter(body.CharacterID, body.Location); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_, _, simSec := s.world.State()
+	_ = s.store.SetAgentJSON(body.CharacterID, "location", location.LocationRecord{
+		PlaceID: body.Location,
+		Since:   int64(simSec * 1000),
+	})
+	s.world.Broadcast("move", []string{body.CharacterID}, map[string]any{"location": body.Location})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleMessagesGet(w http.ResponseWriter, r *http.Request) {
+	loc := r.URL.Query().Get("location")
+	if loc == "" {
+		loc = "console_room"
+	}
+	limit := 30
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
+			limit = n
+		}
+	}
+	msgs, err := s.store.RecentMessages(loc, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"location": loc, "messages": msgs})
+}
+
+func (s *Server) handleMessagesPost(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Location string `json:"location"`
+		ActorID  string `json:"actorId"`
+		Content  string `json:"content"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Content == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "content is required"})
+		return
+	}
+	if body.Location == "" {
+		body.Location = "console_room"
+	}
+	if body.ActorID == "" {
+		body.ActorID = "player"
+	}
+	_, _, simSec := s.world.State()
+	id, err := s.store.AppendMessage(simSec*1000, body.Location, body.ActorID, body.Content)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.msgDB != nil {
+		_, _ = s.msgDB.Append(messaging.StoredMessage{
+			ID:        fmt.Sprintf("msg_%d", id),
+			ChatID:    "huddle:" + body.Location,
+			Sender:    body.ActorID,
+			Text:      body.Content,
+			Type:      "speech",
+			Timestamp: int64(simSec * 1000),
+			Place:     body.Location,
+		})
+	}
+	s.world.Broadcast("message", []string{body.ActorID}, map[string]any{
+		"id":       id,
+		"location": body.Location,
+		"content":  body.Content,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "ok": true})
+}
+
+func (s *Server) handleProvidersGet(w http.ResponseWriter, _ *http.Request) {
+	configured, _ := s.store.ListConfiguredProviders()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"catalog":    providers.BuiltinCatalog,
+		"configured": configured,
+	})
+}
+
+func (s *Server) handleProvidersKey(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Provider string `json:"provider"`
+		APIKey   string `json:"apiKey"`
+		BaseURL  string `json:"baseUrl"`
+		Model    string `json:"model"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Provider == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid provider key payload"})
+		return
+	}
+	if err := s.store.SaveProviderKey(body.Provider, body.APIKey, body.BaseURL, body.Model); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Provider string                  `json:"provider"`
+		Model    string                  `json:"model"`
+		Messages []providers.ChatMessage `json:"messages"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if body.Provider == "" {
+		body.Provider = s.cfg.DefaultProv
+	}
+	spec, hasSpec := providers.BuiltinCatalog[body.Provider]
+	apiKey, baseURL, savedModel, ok := s.store.GetProviderKey(body.Provider)
+	if !ok {
+		apiKey = s.cfg.DefaultKey
+	}
+	if baseURL == "" {
+		if body.Provider == s.cfg.DefaultProv && s.cfg.DefaultBaseURL != "" {
+			baseURL = s.cfg.DefaultBaseURL
+		} else if hasSpec {
+			baseURL = spec.BaseURL
+		}
+	}
+	if body.Model == "" {
+		if savedModel != "" {
+			body.Model = savedModel
+		} else if body.Provider == s.cfg.DefaultProv && s.cfg.DefaultModel != "" {
+			body.Model = s.cfg.DefaultModel
+		} else if hasSpec {
+			body.Model = spec.DefaultModel
+		}
+	}
+	if baseURL == "" || body.Model == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown provider or missing baseUrl/model"})
+		return
+	}
+	reply, err := s.llm.ChatCompletion(r.Context(), baseURL, apiKey, body.Model, body.Messages, 1024)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.store.RecordUsage(body.Provider, body.Model, 0, len(reply)/4)
+	writeJSON(w, http.StatusOK, map[string]string{"reply": reply})
+}
+
+func (s *Server) handleUsageGet(w http.ResponseWriter, _ *http.Request) {
+	rows, err := s.store.ListUsage()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"usage": rows})
+}
+
+func (s *Server) handleBridgesGet(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"discord": s.discord.Status()})
+}
+
+func (s *Server) handleBridgesToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.discord.Start(body.Token); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleBridgesLink(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ChannelID  string `json:"channelId"`
+		LocationID string `json:"locationId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ChannelID == "" || body.LocationID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "channelId and locationId required"})
+		return
+	}
+	if err := s.discord.LinkChannel(body.ChannelID, body.LocationID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleVoicesSpeak(w http.ResponseWriter, r *http.Request) {
+	var req voices.SpeakRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Text == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
+		return
+	}
+	audio, ct, err := s.tts.Speak(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(audio)
+}
+
+func (s *Server) handleFrontend() http.Handler {
+	var proxy http.Handler
+	if s.nextURL != "" {
+		if target, err := url.Parse(s.nextURL); err == nil {
+			proxy = httputil.NewSingleHostReverseProxy(target)
+		}
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Never proxy backend API paths back to Next.js (prevents infinite proxy loops).
+		if strings.HasPrefix(r.URL.Path, "/kazusa/") || strings.HasPrefix(r.URL.Path, "/api/") {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found: " + r.URL.Path})
+			return
+		}
+		if proxy != nil {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		info, err := os.Stat(s.cfg.WebDir)
+		if err == nil && info.IsDir() {
+			target := filepath.Join(s.cfg.WebDir, filepath.Clean(r.URL.Path))
+			if st, err := os.Stat(target); err == nil && !st.IsDir() {
+				http.ServeFile(w, r, target)
+				return
+			}
+			http.ServeFile(w, r, filepath.Join(s.cfg.WebDir, "index.html"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(fallbackDashboardHTML))
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

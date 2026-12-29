@@ -1,0 +1,1419 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
+	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
+	"github.com/f1yingbanana/kazusa-go/internal/desires"
+	"github.com/f1yingbanana/kazusa-go/internal/location"
+	"github.com/f1yingbanana/kazusa-go/internal/markdown"
+	"github.com/f1yingbanana/kazusa-go/internal/memory"
+	"github.com/f1yingbanana/kazusa-go/internal/messaging"
+	"github.com/f1yingbanana/kazusa-go/internal/milestones"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
+	"github.com/f1yingbanana/kazusa-go/internal/perception"
+	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/reposearch"
+	"github.com/f1yingbanana/kazusa-go/internal/runtime"
+	"github.com/f1yingbanana/kazusa-go/internal/schale"
+	"github.com/f1yingbanana/kazusa-go/internal/skills"
+	"github.com/f1yingbanana/kazusa-go/internal/stats"
+	"github.com/f1yingbanana/kazusa-go/internal/store"
+	"github.com/f1yingbanana/kazusa-go/internal/taskman"
+	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/worldupdate"
+)
+
+func (s *Server) AttachDecisionDB(db *perception.DecisionDatabase) {
+	s.decDB = db
+}
+
+func (s *Server) AttachRuntime(rt *runtime.Runtime) {
+	s.rt = rt
+}
+
+// initRuntime wires all 15 lifecycle hooks, 4 services, 7 RPC methods, and 21 Kazusa plugin tools.
+func (s *Server) initRuntime(mux *http.ServeMux) {
+	if s.rt == nil {
+		s.rt = runtime.New()
+	}
+	rt := s.rt
+
+	// --- Wire all 15 OpenClaw lifecycle hook subscribers (zero NO-OP hooks) ---
+	ms := milestones.NewManager(s.store)
+	rt.Bus.On(runtime.HookBeforeAgentRun, func(_ context.Context, ev *runtime.HookEvent) error {
+		if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" && !strings.HasSuffix(sk, ":brain") {
+			ev.Cancel = true
+			ev.Reason = "Kazusa character turns require agent:<id>:brain"
+			return nil
+		}
+		if s.perception != nil {
+			s.perception.Started(ev.AgentID, ev.RunID)
+		}
+		if ev.AgentID != "" {
+			s.ensureSleepService().RunStarted(ev.AgentID)
+			s.world.Broadcast("status", []string{ev.AgentID}, map[string]any{"id": ev.AgentID})
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookBeforePromptBuild, func(_ context.Context, _ *runtime.HookEvent) error {
+		// Matches clock/register.ts: capture elapsed sim time before prompt build.
+		if s.clk != nil {
+			_ = s.clk.Persist()
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookBeforeModelResolve, func(_ context.Context, ev *runtime.HookEvent) error {
+		// Matches models/register.ts:123-130: resolve BOTH providerOverride and modelOverride.
+		eff := models.NewSelectionStore(s.store).Read(ev.AgentID)
+		if m := strings.TrimSpace(eff.Model); m != "" {
+			if prov, after, ok := strings.Cut(m, "/"); ok && prov != "" && after != "" {
+				ev.Provider = prov
+				ev.Model = after
+			} else {
+				ev.Model = m
+			}
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookModelCallStarted, func(_ context.Context, ev *runtime.HookEvent) error {
+		if s.perception != nil && ev.AgentID != "" {
+			s.perception.Thinking(ev.AgentID)
+			s.world.Broadcast("status", []string{ev.AgentID}, map[string]any{"id": ev.AgentID})
+		}
+		if s.limiter != nil && ev.RunID != "" {
+			callID := ev.RunID
+			if v, ok := ev.Meta["callId"].(string); ok && v != "" {
+				callID = v
+			}
+			s.limiter.OnModelStart(ev.RunID, callID)
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookLLMInput, func(_ context.Context, ev *runtime.HookEvent) error {
+		if s.rec != nil {
+			s.rec.RecordPrompt(ev.SimTimeMS, ev.AgentID, ev.RunID, "chat", ev.System, ev.Prompt)
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookBeforeToolCall, func(_ context.Context, ev *runtime.HookEvent) error {
+		// Matches repo-search/register.ts: block path traversal in grep/read tools.
+		if (ev.ToolName == "grep" || ev.ToolName == "grep_wiki" || ev.ToolName == "read_wiki") && strings.Contains(ev.ToolArgs, "..") {
+			ev.Cancel = true
+			ev.Reason = "path outside wiki sandbox is not allowed"
+			return nil
+		}
+		callID := ""
+		if v, ok := ev.Meta["toolCallId"].(string); ok {
+			callID = v
+		}
+		// Matches perception/run-limits.ts + core/turn.ts: lookup-limit (MaxLookups=2) & one activity choice per turn.
+		if s.turns != nil && ev.AgentID != "" {
+			if core.LookupNames[ev.ToolName] {
+				turn := s.turns.TurnOf(ev.AgentID)
+				if turn.Lookups[ev.ToolName] >= core.MaxLookups {
+					ev.Cancel = true
+					ev.Reason = "lookup-limit"
+					return nil
+				}
+				turn.Lookups[ev.ToolName]++
+			}
+			if activityToolNames[ev.ToolName] && !s.turns.ChooseActivity(ev.AgentID, callID) {
+				ev.Cancel = true
+				ev.Reason = "second-activity"
+				return nil
+			}
+		}
+		if s.limiter != nil && ev.RunID != "" {
+			isLeave := ev.ToolName == "manage_chat" && strings.Contains(ev.ToolArgs, `"leave"`)
+			if ok, why := s.limiter.CheckToolCall(ev.RunID, ev.ToolName, callID, isLeave); !ok {
+				ev.Cancel = true
+				ev.Reason = why
+			}
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookAfterToolCall, func(_ context.Context, ev *runtime.HookEvent) error {
+		// Matches perception/run-limits.ts:408: release activity slot if activity tool failed.
+		if ev.Err != nil && s.turns != nil && activityToolNames[ev.ToolName] {
+			callID := ""
+			if v, ok := ev.Meta["toolCallId"].(string); ok {
+				callID = v
+			}
+			s.turns.RejectActivityChoice(ev.AgentID, callID)
+		}
+		if s.rec != nil {
+			s.rec.RecordCall(map[string]any{
+				"simTime": ev.SimTimeMS, "agentId": ev.AgentID, "runId": ev.RunID,
+				"tool": ev.ToolName, "args": ev.ToolArgs, "result": ev.ToolOut, "error": fmt.Sprint(ev.Err),
+			})
+		}
+		if s.traces != nil {
+			s.traces.Add(perception.BrainTrace{
+				AgentID: ev.AgentID, SimTimeMS: ev.SimTimeMS, Choice: "TOOL:" + ev.ToolName,
+				Reason: ev.ToolArgs + " -> " + ev.ToolOut,
+			})
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookLLMOutput, func(_ context.Context, ev *runtime.HookEvent) error {
+		if s.rec != nil {
+			s.rec.RecordReply(map[string]any{
+				"simTime": ev.SimTimeMS, "agentId": ev.AgentID, "runId": ev.RunID,
+				"model": ev.Model, "reply": ev.Reply,
+			})
+		}
+		if ev.PromptTok > 0 || ev.CompTok > 0 {
+			_ = s.store.RecordUsage(ev.Provider, ev.Model, ev.PromptTok, ev.CompTok)
+			cacheRead, _ := ev.Meta["cacheRead"].(int)
+			cacheWrite, _ := ev.Meta["cacheWrite"].(int)
+			costVal, _ := ev.Meta["cost"].(float64)
+			hasCost, _ := ev.Meta["hasCost"].(bool)
+			toolCalls, _ := ev.Meta["toolCalls"].(int)
+			unpriced := 1
+			if hasCost {
+				unpriced = 0
+			}
+			_ = s.store.RecordUsageBucket(store.UsageBucket{
+				Date:         time.Now().UTC().Format("2006-01-02"),
+				AgentID:      ev.AgentID,
+				Provider:     ev.Provider,
+				Model:        ev.Model,
+				Kind:         "chat",
+				Calls:        1,
+				InputTokens:  ev.PromptTok,
+				OutputTokens: ev.CompTok,
+				CacheRead:    cacheRead,
+				CacheWrite:   cacheWrite,
+				Cost:         costVal,
+				Unpriced:     unpriced,
+				ToolCalls:    toolCalls,
+			})
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookModelCallEnded, func(_ context.Context, ev *runtime.HookEvent) error {
+		if s.limiter != nil && ev.RunID != "" {
+			callID := ev.RunID
+			if v, ok := ev.Meta["callId"].(string); ok && v != "" {
+				callID = v
+			}
+			var durMS int64
+			if v, ok := ev.Meta["durationMs"].(int64); ok {
+				durMS = v
+			}
+			s.limiter.OnModelEnd(ev.RunID, callID, durMS)
+		}
+		if s.perception != nil {
+			if ev.Err == nil && ev.AgentID != "" {
+				s.perception.Thought(ev.AgentID)
+			}
+			errMsg := ""
+			if ev.Err != nil {
+				errMsg = ev.Err.Error()
+			}
+			s.perception.NoteRunOutcome(ev.AgentID, ev.RunID, ev.Err == nil, errMsg, ev.Provider)
+		}
+		// Match providers/pause.ts + ClockHoldSchema (`packages/client/src/index.ts:534-540`):
+		// auto-pause the world when credit is exhausted or key is rejected, respecting `provider_pause_on_problem`.
+		if ev.Err != nil && s.clk != nil {
+			pauseEnabled := true
+			_ = s.store.GetWorldJSON("provider_pause_on_problem", &pauseEnabled)
+			if pauseEnabled {
+				if reason, msg, shouldPause := classifyProviderFailure(ev.Err.Error()); shouldPause {
+					prov := ev.Provider
+					if prov == "" {
+						prov = s.cfg.DefaultProv
+					}
+					if prov == "" {
+						prov = "custom"
+					}
+					nowWall := time.Now().UnixMilli()
+					if snap, err := s.clk.SetHold(clock.Hold{Provider: prov, Problem: reason, At: nowWall}); err == nil && snap != nil {
+						s.world.SyncFromClock(false, 0, float64(snap.SimTime)/1000.0)
+						s.world.Broadcast("clock.hold", nil, map[string]any{"provider": prov, "problem": reason, "at": nowWall, "message": msg})
+					}
+				}
+			}
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookBeforeAgentReply, func(_ context.Context, ev *runtime.HookEvent) error {
+		// Matches perception/register.ts:562: reset turn tracker & record attended thought.
+		if s.turns != nil && ev.AgentID != "" {
+			s.turns.BeginTurn(ev.AgentID)
+		}
+		if s.perception != nil && ev.AgentID != "" {
+			s.perception.Attending(ev.AgentID, ev.Prompt)
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookBeforeDispatch, func(_ context.Context, ev *runtime.HookEvent) error {
+		// Matches perception/register.ts:271: reject empty self-loops on dispatch.
+		if strings.TrimSpace(ev.Prompt) == "" {
+			ev.Cancel = true
+			ev.Reason = "empty dispatch input"
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookAgentEnd, func(_ context.Context, ev *runtime.HookEvent) error {
+		if s.perception != nil {
+			// Match perception/register.ts: failed/errored turns must NOT mark stimuli as read.
+			s.perception.Ended(ev.AgentID, ev.RunID, ev.Cancel || ev.Err != nil)
+		}
+		if ev.AgentID != "" {
+			s.ensureSleepService().RunEnded(ev.AgentID)
+			s.world.Broadcast("status", []string{ev.AgentID}, map[string]any{"id": ev.AgentID})
+		}
+		if ev.Err == nil && strings.TrimSpace(ev.Reply) != "" {
+			ms.Reach("firstTurn")
+		}
+		if s.traces != nil {
+			choice := "RESPOND"
+			reason := ev.Reply
+			errMsg := ""
+			if ev.Err != nil {
+				choice = "ERROR"
+				reason = ev.Err.Error()
+				errMsg = ev.Err.Error()
+			}
+			if reason != "" || ev.PromptTok > 0 || ev.CompTok > 0 {
+				s.traces.Add(perception.BrainTrace{
+					AgentID:   ev.AgentID,
+					RunID:     ev.RunID,
+					SimTimeMS: ev.SimTimeMS,
+					Choice:    choice,
+					Reason:    reason,
+					Prompt:    ev.Prompt,
+					Provider:  ev.Provider,
+					Model:     ev.Model,
+					InputTok:  ev.PromptTok,
+					OutputTok: ev.CompTok,
+					ErrMsg:    errMsg,
+				})
+			}
+		}
+		// Match taskman/register.ts agent_end: persist closing line via taskman.KeepNote/DropNote.
+		if ev.Err == nil && ev.AgentID != "" {
+			if noteText, ok := taskman.NoteFromClosingText(ev.Reply); ok && !taskman.EndedOnUnsaidSpeech(ev.Reply) {
+				var curTask taskman.ActiveTask
+				if s.store.GetAgentJSON(ev.AgentID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(ev.SimTimeMS) {
+					_ = taskman.KeepNote(s.store, ev.AgentID, curTask.ID, taskman.TurnNote{
+						RunID: ev.RunID,
+						AtMS:  ev.SimTimeMS,
+						Text:  noteText,
+					})
+				}
+			} else if ev.RunID != "" {
+				_ = taskman.DropNote(s.store, ev.AgentID, ev.RunID)
+			}
+		}
+		// Match perception/register.ts continue_work execution after a clean agent_end.
+		if s.cont != nil && ev.Err == nil {
+			if note, ok := s.cont.Take(ev.AgentID); ok && strings.TrimSpace(note) != "" {
+				bURL, key, mdl := s.loadLLMConfig("")
+				if bURL != "" && mdl != "" {
+					agentID := ev.AgentID
+					chatID := ev.ChatID
+					simMS := ev.SimTimeMS
+					go func() {
+						prompt := "Carry on with your work: " + note
+						if s.perception != nil {
+							s.perception.Receive(agentID, perception.PendingItem{
+								ID:         fmt.Sprintf("continue:%s:%d", agentID, time.Now().UnixNano()),
+								SessionKey: "agent:" + agentID + ":tasks",
+								Sender:     "kazusa:taskman",
+								Text:       prompt,
+								Timestamp:  simMS,
+								Idle:       true,
+							})
+						}
+						s.runCharacterTurn(chatID, agentID, fmt.Sprintf("cont-%d", time.Now().UnixNano()), prompt, bURL, key, mdl, simMS, false, false)
+					}()
+				}
+			}
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookCronReconciled, func(_ context.Context, _ *runtime.HookEvent) error {
+		// Matches taskman/register.ts:225-232: task wakes are synchronized on gateway_start
+		// and on task/stage transitions, NEVER re-armed for already-expired leases every 15s.
+		if s.engine != nil {
+			s.engine.Wake()
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookGatewayStart, func(_ context.Context, _ *runtime.HookEvent) error {
+		// Matches gateway_start listeners across perception, taskman, location, and context settings.
+		s.ensureFullMap()
+		s.syncAllTaskWakes()
+		if s.slots != nil {
+			var cs struct {
+				MaxConcurrentBrains int  `json:"maxConcurrentBrains"`
+				AnswerPlayersFirst  *bool `json:"answerPlayersFirst"`
+			}
+			if s.store.GetWorldJSON("context_settings", &cs) {
+				if cs.MaxConcurrentBrains > 0 {
+					s.slots.ChooseLimit(&cs.MaxConcurrentBrains, perception.DefaultConfig().MaxConcurrentBrains)
+				}
+				if cs.AnswerPlayersFirst != nil {
+					s.slots.ChoosePlayersFirst(cs.AnswerPlayersFirst)
+				}
+			}
+		}
+		return nil
+	})
+	rt.Bus.On(runtime.HookGatewayStop, func(_ context.Context, _ *runtime.HookEvent) error {
+		// Matches clock/register.ts gateway_stop: flush clock anchor & stop wake schedule.
+		if s.taskWakes != nil {
+			s.taskWakes.Close()
+		}
+		if s.clk != nil {
+			_ = s.clk.Close()
+		}
+		return nil
+	})
+
+	// --- Wire all 5 background services ---
+	rt.RegisterService("kazusa-first-play", func(ctx context.Context) error {
+		if ms.Read()["firstPlay"] == "" && s.clk != nil && s.clk.HasRun() {
+			ms.Reach("firstPlay")
+		}
+		<-ctx.Done()
+		return nil
+	})
+	rt.RegisterService("kazusa-welcome", func(ctx context.Context) error {
+		if ms.Read()["welcome"] == "" {
+			ms.Reach("welcome")
+		}
+		<-ctx.Done()
+		return nil
+	})
+	rt.RegisterService("kazusa-machine", func(ctx context.Context) error {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		// Match `taskman/supervisor.ts:125-130`: initial supervisor tick after 2s settle, then every 60s.
+		initSup := time.NewTimer(2 * time.Second)
+		defer initSup.Stop()
+		supTicker := time.NewTicker(60 * time.Second)
+		defer supTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-initSup.C:
+				s.runIdleSupervisorTick()
+			case <-ticker.C:
+				rt.Bus.Emit(ctx, runtime.HookCronReconciled, &runtime.HookEvent{SimTimeMS: s.currentSimMS()})
+			case <-supTicker.C:
+				s.runIdleSupervisorTick()
+			}
+		}
+	})
+	rt.RegisterService("kazusa-messaging", func(ctx context.Context) error {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				nowMS := s.currentSimMS()
+				if s.msgDB != nil {
+					_ = s.msgDB.CloseQuiet(nowMS)
+				}
+				if s.msgStore != nil {
+					s.msgStore.CloseQuiet(nowMS)
+				}
+			}
+		}
+	})
+	rt.RegisterService("schale-duty", func(ctx context.Context) error {
+		if s.wikiDir == "" {
+			<-ctx.Done()
+			return nil
+		}
+		worldDir := filepath.Dir(filepath.Dir(s.wikiDir))
+		return schale.RunServiceLoop(ctx, schale.ServiceDeps{
+			WorldDir: worldDir,
+			SimNowMS: s.currentSimMS,
+			Speed: func() float64 {
+				if s.clk != nil {
+					return s.clk.Now().Speed
+				}
+				running, sp, _ := s.world.State()
+				if !running {
+					return 0
+				}
+				return sp
+			},
+			Onstage: func() map[string]bool {
+				if s.stage == nil {
+					return nil
+				}
+				chars, _ := s.store.ListCharacters()
+				out := make(map[string]bool, len(chars))
+				for _, c := range chars {
+					if s.stage.IsOnstage(c.ID) {
+						out[c.ID] = true
+					}
+				}
+				return out
+			},
+		})
+	})
+
+	// --- Wire all 7 gateway RPC methods ---
+	rt.RegisterRPC("clock.now", func(_ context.Context, _ map[string]any) (any, error) {
+		if s.clk != nil {
+			return s.clk.Now(), nil
+		}
+		return map[string]any{"simTime": s.currentSimMS()}, nil
+	})
+	rt.RegisterRPC("clock.time", func(_ context.Context, _ map[string]any) (any, error) {
+		return s.currentSimMS(), nil
+	})
+	rt.RegisterRPC("clock.setSpeed", func(_ context.Context, params map[string]any) (any, error) {
+		sp, _ := params["speed"].(float64)
+		if s.clk == nil {
+			return nil, fmt.Errorf("clock not initialized")
+		}
+		return s.clk.SetSpeed(sp)
+	})
+	rt.RegisterRPC("clock.advance", func(ctx context.Context, params map[string]any) (any, error) {
+		mins, _ := params["minutes"].(float64)
+		if s.clk == nil {
+			return nil, fmt.Errorf("clock not initialized")
+		}
+		snap, err := s.clk.Advance(mins)
+		if err == nil {
+			rt.Bus.Emit(ctx, runtime.HookCronReconciled, &runtime.HookEvent{SimTimeMS: snap.SimTime})
+		}
+		return snap, err
+	})
+	rt.RegisterRPC("desires.get", func(_ context.Context, params map[string]any) (any, error) {
+		id, _ := params["agentId"].(string)
+		var rec desires.DesireRecord
+		var ptr *desires.DesireRecord
+		if s.store.GetAgentJSON(id, "desires", &rec) {
+			ptr = &rec
+		}
+		return desires.LevelsAt(desires.DefaultConfig(), ptr, s.currentSimMS()), nil
+	})
+	rt.RegisterRPC("desires.configure", func(_ context.Context, _ map[string]any) (any, error) {
+		if s.desiresSvc != nil {
+			return s.desiresSvc.Config, nil
+		}
+		return desires.DefaultConfig(), nil
+	})
+	rt.RegisterRPC("location.place", func(_ context.Context, params map[string]any) (any, error) {
+		actorID, _ := params["actorId"].(string)
+		placeID, _ := params["placeId"].(string)
+		if actorID == "" || placeID == "" {
+			return nil, fmt.Errorf("actorId and placeId required")
+		}
+		if err := s.store.MoveCharacter(actorID, placeID); err != nil {
+			return nil, err
+		}
+		rec := location.LocationRecord{PlaceID: placeID, Since: s.currentSimMS()}
+		_ = s.store.SetAgentJSON(actorID, "location", rec)
+		s.world.Broadcast("move", []string{actorID}, map[string]any{"location": placeID})
+		return rec, nil
+	})
+
+	// --- Wire all 21 original Kazusa plugin tools ---
+	runtime.RegisterAllPluginTools(rt.Tools(), runtime.ToolDeps{
+		ChangeState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			// Match stats/register.ts:559-626: mutate own structured stats record (never desires).
+			name, _ := args["name"].(string)
+			name = strings.TrimSpace(name)
+			if name == "" {
+				return "", fmt.Errorf("stat name is required")
+			}
+			val := args["value"]
+			if name == "mood" {
+				if sv, ok := val.(string); ok && sv != "" {
+					_ = s.store.UpdateCharacterMood(tc.AgentID, sv)
+				}
+			}
+			var rec stats.FullRecord
+			_ = s.store.GetAgentJSON(tc.AgentID, "stats", &rec)
+			var ep *stats.StatEntry
+			if val != nil {
+				ep = &stats.StatEntry{Value: val, At: tc.SimTimeMS, By: "character"}
+			}
+			updated := stats.WithEntry(&rec, stats.StatTarget{Name: name}, ep)
+			if err := s.store.SetAgentJSON(tc.AgentID, "stats", updated); err != nil {
+				return "", err
+			}
+			s.world.Broadcast("stats", []string{tc.AgentID}, map[string]any{"characterId": tc.AgentID, "record": updated})
+			return fmt.Sprintf("state %s updated", name), nil
+		},
+		CharacterVoice: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			// Match kazusa-ref `voices/register.ts:1205-1272` (`character_voice` tool: show/search/pick/describe/style/remove).
+			action, _ := args["action"].(string)
+			action = strings.ToLower(strings.TrimSpace(action))
+			id, _ := args["character"].(string)
+			if strings.TrimSpace(id) == "" {
+				id, _ = args["id"].(string)
+			}
+			if strings.TrimSpace(id) == "" {
+				id = tc.AgentID
+			}
+			ws := s.safeWorkspaceDir(id)
+			if ws == "" {
+				return "", fmt.Errorf("No character %s.", id)
+			}
+			sel := s.readModelSelection()
+			provider := ""
+			if idx := strings.IndexByte(sel.Voice, '/'); idx > 0 {
+				provider = sel.Voice[:idx]
+			}
+			switch action {
+			case "", "show":
+				// fall through to show profile
+			case "search":
+				key, _, _, ok := s.store.GetProviderKey(voices.ElevenLabsID)
+				if !ok || strings.TrimSpace(key) == "" {
+					key = strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
+				}
+				if key == "" {
+					return "", fmt.Errorf("ElevenLabs API key is not configured for voice library search.")
+				}
+				q, _ := args["query"].(string)
+				var vs map[string]any
+				_ = s.store.GetWorldJSON("voice_settings", &vs)
+				lang, _ := vs["language"].(string)
+				found, err := voices.SearchElevenLabs(ctx, key, q, lang, nil)
+				if err != nil {
+					return "", err
+				}
+				b, _ := json.Marshal(map[string]any{
+					"voices": found,
+					"note":   "The most used library voices that match. Give one to the character with `pick` and its `id`.",
+				})
+				return string(b), nil
+			case "pick":
+				pasted, _ := args["voice"].(string)
+				pasted = strings.TrimSpace(pasted)
+				if pasted == "" {
+					return "", fmt.Errorf("`pick` needs a `voice` id.")
+				}
+				vid := pasted
+				if extracted, ok := voices.VoiceIDIn(pasted); ok {
+					vid = extracted
+				}
+				vname := ""
+				kept := provider
+				if kept == "" {
+					kept = voices.ElevenLabsID
+				}
+				if kept == voices.ElevenLabsID {
+					if key, _, _, ok := s.store.GetProviderKey(voices.ElevenLabsID); ok && key != "" {
+						if lv, err := voices.ElevenLabsVoice(ctx, key, vid, nil); err == nil && lv != nil {
+							vid = lv.ID
+							vname = lv.Name
+						}
+					}
+				}
+				if err := voices.PickVoice(ws, kept, voices.CharacterVoice{ID: vid, Name: vname, Source: "preset"}); err != nil {
+					return "", err
+				}
+			case "style":
+				style, _ := args["style"].(string)
+				if err := voices.SaveVoiceStyle(ws, style); err != nil {
+					return "", err
+				}
+			case "describe":
+				desc, _ := args["description"].(string)
+				if strings.TrimSpace(desc) == "" {
+					return "", fmt.Errorf("`describe` needs a `description`.")
+				}
+				if err := voices.SaveVoiceStyle(ws, desc); err != nil {
+					return "", err
+				}
+			case "remove":
+				kept := provider
+				if kept == "" {
+					kept = voices.ElevenLabsID
+				}
+				if err := voices.RemoveVoice(ws, kept, true); err != nil {
+					return "", err
+				}
+			default:
+				return "", fmt.Errorf("unknown character_voice action: %s", action)
+			}
+			vf, ver := voices.ReadVoiceProfile(ws)
+			out := map[string]any{"character": id, "style": vf.Style, "voices": vf.Voices}
+			if cv, has := voices.VoiceFor(vf, ver, provider, true, id); has {
+				out["voice"] = cv
+			}
+			b, _ := json.Marshal(out)
+			return string(b), nil
+		},
+		ClockNow: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
+			if s.clk == nil {
+				return fmt.Sprintf(`{"simTime":%d}`, s.currentSimMS()), nil
+			}
+			b, _ := json.Marshal(s.clk.Now())
+			return string(b), nil
+		},
+		ClockAdvance: func(ctx context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			mins, _ := args["minutes"].(float64)
+			res, err := rt.CallRPC(ctx, "clock.advance", map[string]any{"minutes": mins})
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(res)
+			return string(b), nil
+		},
+		ClockSetSpeed: func(ctx context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			sp, _ := args["speed"].(float64)
+			res, err := rt.CallRPC(ctx, "clock.setSpeed", map[string]any{"speed": sp})
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(res)
+			return string(b), nil
+		},
+		ContinueWork: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			note, _ := args["note"].(string)
+			if strings.TrimSpace(note) == "" {
+				return "", fmt.Errorf("note is required")
+			}
+			if s.cont == nil {
+				s.cont = perception.NewContinuations()
+			}
+			limit := perception.DefaultConfig().SystemAgent.MaxContinuations
+			accepted := s.cont.Request(tc.AgentID, note, limit)
+			if accepted {
+				return "A fresh run starts when this one ends. Finish your turn now.", nil
+			}
+			return "No more runs without the user. Tell them where things stand and that they can say continue.", nil
+		},
+		DelayTask: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			mins, hasEst := args["minutesLeft"].(float64)
+			if !hasEst {
+				mins, hasEst = args["minutes"].(float64)
+			}
+			reason, _ := args["reason"].(string)
+			monologue, _ := args["monologue"].(string)
+			res := taskman.ExecuteDelayTask(taskman.DelayTaskParams{
+				MinutesLeft: mins,
+				HasEstimate: hasEst,
+				Reason:      reason,
+				Monologue:   monologue,
+				Extra:       args,
+			}, s.taskExecContext(tc.AgentID, tc.SimTimeMS, func(tr taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error) {
+				return []taskman.PreparedTaskCommit{
+					{
+						Commit: func(lease taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+							s.applyTaskDesireEffects(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, args["afterwards"])
+							return nil, nil
+						},
+					},
+				}, nil
+			}))
+			if !res.Success {
+				return "", fmt.Errorf("%s", res.Message)
+			}
+			s.initTaskWakes()
+			endAt := res.Task.EndAtMS()
+			s.taskWakes.Set(tc.AgentID, &endAt)
+			var active taskman.ActiveTask
+			_ = s.store.GetAgentJSON(tc.AgentID, "task", &active)
+			payload := map[string]any{"id": tc.AgentID, "taskId": res.Task.ID, "task": active}
+			for k, v := range res.Payload {
+				payload[k] = v
+			}
+			payload["seq"] = journalSeq(res.SimTime, "task.delayed", []string{tc.AgentID}, payload)
+			s.world.Broadcast("task.delayed", []string{tc.AgentID}, payload)
+			s.world.Broadcast("status", []string{tc.AgentID}, map[string]any{"id": tc.AgentID, "task": active})
+			return res.Message, nil
+		},
+		Grep: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			pat, _ := args["pattern"].(string)
+			if s.wikiDir == "" || pat == "" {
+				return `{"matches":[]}`, nil
+			}
+			res, err := reposearch.GrepRepo(s.wikiDir, s.wikiDir, reposearch.GrepOptions{Pattern: pat, MaxResults: 15})
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(res)
+			return string(b), nil
+		},
+		KnowledgeExplain: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["id"].(string)
+			agent, _ := args["agent"].(string)
+			mi := s.ensureFullMemoryIndex()
+			if mi == nil {
+				return "", fmt.Errorf("wiki index not available")
+			}
+			wm := mi.World()
+			if _, ok := wm.Pages[id]; !ok {
+				return "", fmt.Errorf("page not found: %s", id)
+			}
+			if agent != "" {
+				_, hasOwn := mi.Personal(agent)[id]
+				k := wm.Depth(agent, id, hasOwn)
+				b, _ := json.Marshal(map[string]any{"id": id, "agent": agent, "knowledge": k})
+				return string(b), nil
+			}
+			chars, _ := s.store.ListCharacters()
+			well, knows, heard := []string{}, []string{}, []string{}
+			for _, c := range chars {
+				if c.ID == id {
+					continue
+				}
+				_, hasOwn := mi.Personal(c.ID)[id]
+				switch wm.Depth(c.ID, id, hasOwn).Depth {
+				case memory.DepthIntimate:
+					well = append(well, c.ID)
+				case memory.DepthFamiliar:
+					knows = append(knows, c.ID)
+				case memory.DepthHeardOf:
+					heard = append(heard, c.ID)
+				}
+			}
+			b, _ := json.Marshal(map[string]any{"id": id, "well": well, "knows": knows, "heard": heard})
+			return string(b), nil
+		},
+		MapRemovePlace: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["id"].(string)
+			wf, _ := location.LoadWorld(s.wikiDir, nil)
+			var fm *location.FullWorldMap
+			if wf != nil {
+				fm = wf.Map
+			}
+			out, err := location.ApplyPlaceEdit(s.wikiDir, fm, location.PlaceEditSpec{Remove: []string{id}}, s.wikiDir)
+			if err != nil {
+				return "", err
+			}
+			invalidatePlacesCache()
+			b, _ := json.Marshal(out)
+			return string(b), nil
+		},
+		MapRenamePlace: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["id"].(string)
+			name, _ := args["name"].(string)
+			wf, _ := location.LoadWorld(s.wikiDir, nil)
+			var fm *location.FullWorldMap
+			if wf != nil {
+				fm = wf.Map
+			}
+			out, err := location.ApplyPlaceEdit(s.wikiDir, fm, location.PlaceEditSpec{
+				Update: map[string]location.PlaceUpdateSpec{id: {Name: &name}},
+			}, s.wikiDir)
+			if err != nil {
+				return "", err
+			}
+			invalidatePlacesCache()
+			b, _ := json.Marshal(out)
+			return string(b), nil
+		},
+		MapRoute: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			from, _ := args["from"].(string)
+			if s.worldMap == nil {
+				return `{"routes":[]}`, nil
+			}
+			b, _ := json.Marshal(map[string]any{"from": from, "routes": s.worldMap.RoutesFrom(from)})
+			return string(b), nil
+		},
+		MemoryConsolidate: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["agentId"].(string)
+			if id == "" {
+				id = tc.AgentID
+			}
+			run, err := s.runSleepConsolidation(ctx, id, tc.SimTimeMS)
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(run)
+			return string(b), nil
+		},
+		MemoryPreview: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["agentId"].(string)
+			if id == "" {
+				id = tc.AgentID
+			}
+			stimulus, _ := args["stimulus"].(string)
+			if stimulus == "" {
+				stimulus, _ = args["query"].(string)
+			}
+			if oym := s.recollectOnYourMind(id, stimulus, "", "", nil, tc.SimTimeMS, 1500); oym != "" {
+				return oym, nil
+			}
+			mems, err := s.store.SearchMemories(id, stimulus, 15)
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(mems)
+			return string(b), nil
+		},
+		MemoryRestore: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["agentId"].(string)
+			if id == "" {
+				id = tc.AgentID
+			}
+			sleepSvc := s.ensureSleepService()
+			if runs := sleepSvc.Runs(id); len(runs) > 0 {
+				if ok, err := sleepSvc.Restore(id, runs[0].ID); err == nil && ok {
+					return fmt.Sprintf(`{"restoredSleepRun":%q}`, runs[0].ID), nil
+				}
+			}
+			var snap []store.MemoryNote
+			if !s.store.GetAgentJSON(id, "memory_backup", &snap) {
+				return `{"restored":0}`, nil
+			}
+			for _, m := range snap {
+				_ = s.store.AppendMemory(id, m.Topic, m.Content, m.SimTimeMS)
+			}
+			return fmt.Sprintf(`{"restored":%d}`, len(snap)), nil
+		},
+		RefreshSkills: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			id, _ := args["agentId"].(string)
+			if id == "" {
+				id = tc.AgentID
+			}
+			var extra []string
+			if s.wikiDir != "" {
+				ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")
+				if fi, err := os.Stat(ws); err == nil && fi.IsDir() {
+					extra = append(extra, ws)
+				}
+			}
+			found := skills.CharacterSkills(extra, []string{id}, skills.EngineSkills(), s.safeWorkspaceDir)
+			names := make([]string, 0, len(found))
+			for n := range found {
+				names = append(names, n)
+			}
+			b, _ := json.Marshal(map[string]any{"skills": names})
+			return string(b), nil
+		},
+		SetState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			name, _ := args["name"].(string)
+			name = strings.TrimSpace(name)
+			if name == "" {
+				return "", fmt.Errorf("stat name is required")
+			}
+			targetID, _ := args["characterId"].(string)
+			if strings.TrimSpace(targetID) == "" {
+				targetID = tc.AgentID
+			}
+			toward, _ := args["toward"].(string)
+			val := args["value"]
+			var rec stats.FullRecord
+			_ = s.store.GetAgentJSON(targetID, "stats", &rec)
+			var ep *stats.StatEntry
+			if val != nil {
+				ep = &stats.StatEntry{Value: val, At: tc.SimTimeMS, By: "system"}
+			}
+			updated := stats.WithEntry(&rec, stats.StatTarget{Name: name, Toward: toward}, ep)
+			if err := s.store.SetAgentJSON(targetID, "stats", updated); err != nil {
+				return "", err
+			}
+			s.world.Broadcast("stats", []string{targetID}, map[string]any{"characterId": targetID, "record": updated})
+			return fmt.Sprintf("stat %s set for %s", name, targetID), nil
+		},
+		StartTask: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			rawKind, _ := args["type"].(string)
+			if strings.TrimSpace(rawKind) == "" {
+				return "", fmt.Errorf("missing required parameter \"type\"")
+			}
+			cat := normalizeTaskCategory(rawKind)
+			desc, _ := args["description"].(string)
+			if strings.TrimSpace(desc) == "" {
+				return "", fmt.Errorf("missing required parameter \"description\"")
+			}
+			mins := 20.0
+			if mv, ok := args["duration"].(float64); ok && mv >= 1 {
+				mins = mv
+			} else if mv, ok := args["minutes"].(float64); ok && mv >= 1 {
+				mins = mv
+			}
+			prevSum, _ := args["summary"].(string)
+			prevMono, _ := args["monologue"].(string)
+
+			res := taskman.ExecuteStartTask(taskman.StartTaskParams{
+				Type:        cat,
+				Description: desc,
+				Duration:    mins,
+				Summary:     prevSum,
+				Monologue:   prevMono,
+				Extra:       args,
+			}, s.taskExecContext(tc.AgentID, tc.SimTimeMS, func(tr taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error) {
+				var commits []taskman.PreparedTaskCommit
+				// Extension 1: Location (`location.PlanStart` + `LeavePlace` + `checkEncounters` + SSE broadcast).
+				if where, _ := args["where"].(string); strings.TrimSpace(where) != "" {
+					if fm := s.ensureFullMap(); fm != nil {
+						var locRec location.LocationRecord
+						var locPtr *location.LocationRecord
+						oldPlace := ""
+						if s.store.GetAgentJSON(tc.AgentID, "location", &locRec) && locRec.PlaceID != "" {
+							locPtr = &locRec
+							oldPlace = locRec.PlaceID
+						}
+						mv, err := location.PlanStart(fm, locPtr, tr.AtMS, location.ActiveTaskInput{
+							ID: tr.Task.ID, Type: string(tr.Task.Type), Description: tr.Task.Description, EndAtMS: tr.Task.EndAtMS(),
+						}, where, cat == taskman.CatTraveling)
+						if err != nil {
+							return nil, err
+						}
+						rep := taskman.TaskCommitReport{Note: mv.Note}
+						if mv.Record != nil && mv.Record.Trip != nil && cat == taskman.CatTraveling && mv.Record.Trip.ArriveAt > tr.AtMS {
+							rep.EndAtMS = mv.Record.Trip.ArriveAt
+						}
+						commits = append(commits, taskman.PreparedTaskCommit{
+							Report: rep,
+							Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+								if mv.Record != nil {
+									if mv.Record.Trip != nil {
+										if s.msgSvc != nil && oldPlace != "" {
+											destLabel := mv.Record.Trip.To
+											if s.worldMap != nil {
+												destLabel = s.worldMap.PlaceLabel(mv.Record.Trip.To)
+											}
+											s.msgSvc.LeavePlace(tc.AgentID, oldPlace, destLabel, tr.AtMS)
+										}
+										_ = s.store.SetAgentJSON(tc.AgentID, "location", *mv.Record)
+										s.checkEncounters(tc.AgentID, *mv.Record, tr.AtMS)
+										s.world.Broadcast("travel", []string{tc.AgentID}, map[string]any{
+											"from": oldPlace, "to": mv.Record.Trip.To, "arriveAt": mv.Record.Trip.ArriveAt,
+										})
+									} else if mv.Record.PlaceID != "" {
+										if s.msgSvc != nil && oldPlace != "" && oldPlace != mv.Record.PlaceID {
+											destLabel := mv.Record.PlaceID
+											if s.worldMap != nil {
+												destLabel = s.worldMap.PlaceLabel(mv.Record.PlaceID)
+											}
+											s.msgSvc.LeavePlace(tc.AgentID, oldPlace, destLabel, tr.AtMS)
+										}
+										_ = s.store.SetAgentJSON(tc.AgentID, "location", *mv.Record)
+										_ = s.store.MoveCharacter(tc.AgentID, mv.Record.PlaceID)
+										if oldPlace != mv.Record.PlaceID {
+											s.world.Broadcast("move", []string{tc.AgentID}, map[string]any{"location": mv.Record.PlaceID})
+										}
+									}
+								}
+								return &rep, nil
+							},
+						})
+					}
+				}
+				// Extension 2: Desires (`AnchorAt` + `StartEffects` committed against the final lease).
+				commits = append(commits, taskman.PreparedTaskCommit{
+					Commit: func(lease taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+						s.applyTaskDesireEffects(tc.AgentID, lease.ID, lease.EndAtMS(), tr.AtMS, args["afterwards"])
+						return nil, nil
+					},
+				})
+				// Extension 3: State/outfit `changes` when starting the task.
+				if chRaw, ok := args["changes"].(map[string]any); ok && len(chRaw) > 0 {
+					commits = append(commits, taskman.PreparedTaskCommit{
+						Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+							var stRec stats.FullRecord
+							_ = s.store.GetAgentJSON(tc.AgentID, "stats", &stRec)
+							for k, v := range chRaw {
+								if strings.TrimSpace(k) != "" {
+									stRec = stats.WithEntry(&stRec, stats.StatTarget{Name: k}, &stats.StatEntry{
+										Value: v, At: tr.AtMS, By: "character",
+									})
+								}
+							}
+							_ = s.store.SetAgentJSON(tc.AgentID, "stats", stRec)
+							return nil, nil
+						},
+					})
+				}
+				// Extension 4: Bedtime sleep consolidation (`memory/sleep.ts` taskExtension)
+				// opens a Night & returns touched pages + reviewed states in Aside.
+				if sleepAside, sleepCommit := s.ensureSleepService().PrepareSleepTask(tc.AgentID, tr.AtMS, tr.Task.EndAtMS(), string(tr.Task.Type), tr.Task.Duration); sleepCommit != nil {
+					commits = append(commits, taskman.PreparedTaskCommit{
+						Report: taskman.TaskCommitReport{Aside: sleepAside},
+						Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+							sleepCommit()
+							return nil, nil
+						},
+					})
+				}
+				return commits, nil
+			}))
+			if !res.Success {
+				return "", fmt.Errorf("%s", res.Message)
+			}
+			// Extension 4: Sleep room (`limiter.RoomForSleep`) when starting a sleeping task.
+			if cat == taskman.CatSleeping && s.limiter != nil {
+				s.limiter.RoomForSleep(tc.AgentID)
+			}
+			s.initTaskWakes()
+			endAt := res.Task.EndAtMS()
+			s.taskWakes.Set(tc.AgentID, &endAt)
+			var active taskman.ActiveTask
+			_ = s.store.GetAgentJSON(tc.AgentID, "task", &active)
+			payload := map[string]any{"id": tc.AgentID, "taskId": res.Task.ID, "task": active}
+			for k, v := range res.Payload {
+				payload[k] = v
+			}
+			payload["seq"] = journalSeq(res.SimTime, "task.started", []string{tc.AgentID}, payload)
+			s.world.Broadcast("task.started", []string{tc.AgentID}, payload)
+			s.world.Broadcast("status", []string{tc.AgentID}, map[string]any{"id": tc.AgentID, "task": active})
+			if res.Aside != "" {
+				return res.Message + "\n\n" + res.Aside, nil
+			}
+			return res.Message, nil
+		},
+		WikiLint: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
+			wm := s.buildWorldModelFromWiki()
+			findings := memory.LintWorld(wm)
+			b, _ := json.Marshal(map[string]any{"count": len(findings), "findings": findings})
+			return string(b), nil
+		},
+		WorldAudit: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
+			chars, _ := s.store.ListCharacters()
+			places, _ := s.store.ListPlaces()
+			wm := s.buildWorldModelFromWiki()
+			findings := memory.LintWorld(wm)
+			b, _ := json.Marshal(map[string]any{
+				"characters":   len(chars),
+				"places":       len(places),
+				"wikiPages":    len(wm.Pages),
+				"lintFindings": len(findings),
+				"simTime":      s.currentSimMS(),
+				"runtime":      rt.Snapshot(),
+			})
+			return string(b), nil
+		},
+		WorldUpdate: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
+			if s.wikiDir == "" {
+				return `{"pending":false}`, nil
+			}
+			report, err := worldupdate.ReadReport(filepath.Dir(filepath.Dir(s.wikiDir)))
+			if err != nil {
+				return "", err
+			}
+			b, _ := json.Marshal(map[string]any{"pending": report != nil, "report": report})
+			return string(b), nil
+		},
+	})
+
+	// Unify autonomous RunLoop turns with perception gating + 15-hook / 21-tool runtime pipeline.
+	if s.engine != nil {
+		s.engine.SetTurnRunner(func(ctx context.Context, c store.Character, nearby []store.Character, simMS int64) {
+			bURL, key, mdl := s.loadLLMConfig("")
+			if bURL == "" || mdl == "" {
+				return
+			}
+			cid := "huddle:" + c.Location
+			if c.Location == "" {
+				cid = "direct:" + c.ID
+			}
+			prompt := "Look around your current scene and take a natural action or speak briefly if appropriate."
+			grp := len(nearby) > 1
+			if s.perception != nil {
+				sk := s.canonicalSendSessionKey(c.ID, cid)
+				item := perception.PendingItem{
+					ID:         fmt.Sprintf("auto:%s:%d", c.ID, simMS),
+					SessionKey: sk,
+					Sender:     "clock",
+					Text:       prompt,
+					Timestamp:  simMS,
+					Idle:       true,
+				}
+				s.perception.Receive(c.ID, item)
+				if hold, _ := s.perception.HoldBack(c.ID, sk); hold {
+					s.perception.RecordIgnored(c.ID, "deferred", []perception.PendingItem{item}, cid)
+					return
+				}
+				verdict := s.decideIncoming(ctx, c.ID, cid, "clock", prompt, simMS, grp, false)
+				if verdict.Choice == "IGNORE" || verdict.Choice == "DEFER" {
+					out := "ignored"
+					if verdict.Choice == "DEFER" {
+						out = "deferred"
+						s.perception.Deadline(c.ID, "auto-defer", time.UnixMilli(simMS+int64(verdict.DeferMinutes)*60_000).UTC().Format(time.RFC3339), prompt)
+					}
+					s.perception.RecordIgnored(c.ID, out, []perception.PendingItem{item}, cid)
+					return
+				}
+				_ = s.perception.Drain(c.ID)
+			}
+			reqID := fmt.Sprintf("auto-%s-%d", c.ID, time.Now().UnixNano())
+			s.runCharacterTurn(cid, c.ID, reqID, prompt, bURL, key, mdl, simMS, grp, false)
+		})
+	}
+
+	// Owner-authenticated diagnostics route showing live hooks, services, RPC, and 21 plugin tools.
+	mux.HandleFunc("GET /api/runtime", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, rt.Snapshot())
+	})
+	// Pure-Go port of Kivotos shared/schale/duty.mjs.
+	mux.HandleFunc("GET /api/schale/duty", func(w http.ResponseWriter, _ *http.Request) {
+		if s.wikiDir == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "world wiki not configured"})
+			return
+		}
+		worldDir := filepath.Dir(filepath.Dir(s.wikiDir))
+		speed := 0.0
+		if s.clk != nil {
+			speed = s.clk.Now().Speed
+		} else {
+			running, sp, _ := s.world.State()
+			if running {
+				speed = sp
+			}
+		}
+		st, ok := schale.CurrentStatus(worldDir, s.currentSimMS(), speed)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "schale roster not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	})
+	mux.HandleFunc("GET /api/schale/schedule", func(w http.ResponseWriter, _ *http.Request) {
+		if s.wikiDir == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "world wiki not configured"})
+			return
+		}
+		worldDir := filepath.Dir(filepath.Dir(s.wikiDir))
+		speed := 0.0
+		if s.clk != nil {
+			speed = s.clk.Now().Speed
+		}
+		txt, ok := schale.FormatCommandOutput(worldDir, s.currentSimMS(), speed)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "schale roster not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"text": txt})
+	})
+	mux.HandleFunc("POST /api/schale/announce", func(w http.ResponseWriter, r *http.Request) {
+		if s.wikiDir == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "world wiki not configured"})
+			return
+		}
+		var body struct {
+			Today  string `json:"today"`
+			DryRun bool   `json:"dryRun"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Today == "" {
+			body.Today = time.UnixMilli(s.currentSimMS()).UTC().Format("2006-01-02")
+		}
+		worldDir := filepath.Dir(filepath.Dir(s.wikiDir))
+		res, err := schale.Announce(schale.AnnounceOptions{
+			WorldDir: worldDir,
+			Today:    body.Today,
+			DryRun:   body.DryRun,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	})
+	// Precomputed read-only vector store stats (`shared/memory-vectors.sqlite`).
+	mux.HandleFunc("GET /api/vectors/stats", func(w http.ResponseWriter, _ *http.Request) {
+		if s.vecStore == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"total": 0, "models": []any{}})
+			return
+		}
+		models, _ := s.vecStore.Models()
+		writeJSON(w, http.StatusOK, map[string]any{"total": s.vecStore.TotalCount(), "models": models})
+	})
+}
+
+func (s *Server) currentSimMS() int64 {
+	if s.clk != nil {
+		return s.clk.Time()
+	}
+	_, _, simSec := s.world.State()
+	return int64(simSec * 1000)
+}
+
+func normalizeTaskCategory(raw string) taskman.TaskCategory {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	k = strings.ReplaceAll(k, "_", " ")
+	k = strings.ReplaceAll(k, "-", " ")
+	switch k {
+	case "sleeping", "sleep", "rest", "resting", "nap", "napping", "bed", "bedtime":
+		return taskman.CatSleeping
+	case "traveling", "travelling", "travel", "walk", "walking", "commute", "commuting", "heading", "moving", "transit":
+		return taskman.CatTraveling
+	case "eating", "eat", "meal", "snack", "snacking", "dining", "lunch", "dinner", "breakfast", "drinking", "tea", "coffee":
+		return taskman.CatEating
+	case "studying", "study", "reading", "read", "homework", "class", "lecture", "research", "reviewing":
+		return taskman.CatStudying
+	case "working", "work", "tending", "duty", "patrol", "shift", "cleaning", "clean", "chores", "errand", "paperwork", "training", "practice":
+		return taskman.CatWorking
+	case "socializing", "socialising", "social", "chat", "chatting", "talking", "talk", "hanging out", "visiting", "meeting", "conversing":
+		return taskman.CatSocializing
+	case "having fun", "fun", "relax", "relaxing", "chill", "chilling", "baking", "bake", "cooking", "playing", "play", "gaming", "game", "hobby", "leisure", "drawing", "shopping":
+		return taskman.CatHavingFun
+	case "miscellaneous", "misc", "other":
+		return taskman.CatMisc
+	default:
+		return taskman.CatMisc
+	}
+}
+
+func (s *Server) applyTaskDesireEffects(agentID, taskID string, endAtMS, simMS int64, raw any) {
+	if s.store == nil || agentID == "" {
+		return
+	}
+	cfg := desires.DefaultConfig()
+	var existing desires.DesireRecord
+	var ptr *desires.DesireRecord
+	if s.store.GetAgentJSON(agentID, "desires", &existing) && existing.AnchorAt > 0 {
+		ptr = &existing
+	}
+	anchored := desires.AnchorAt(cfg, ptr, simMS)
+	targets := map[string]string{}
+	if effRaw, ok := raw.(map[string]any); ok {
+		for k, v := range effRaw {
+			sv, ok := v.(string)
+			if !ok {
+				continue
+			}
+			sv = strings.TrimSpace(strings.ReplaceAll(sv, "->", "→"))
+			if sv == "" || desires.IsUnchanged(sv) {
+				continue
+			}
+			targets[strings.TrimSpace(k)] = strings.TrimSpace(desires.TargetOf(sv))
+		}
+	}
+	updated := desires.StartEffects(cfg, anchored, desires.TaskRef{
+		ID: taskID, Until: endAtMS,
+	}, targets)
+	_ = s.store.SetAgentJSON(agentID, "desires", updated)
+}
+
+func (s *Server) taskExecContext(agentID string, simMS int64, prepare func(taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error)) taskman.ToolExecContext {
+	return taskman.ToolExecContext{
+		AgentID: agentID,
+		Lookup: func(id string) *taskman.TaskLease {
+			var t taskman.ActiveTask
+			if !s.store.GetAgentJSON(id, "task", &t) || t.ID == "" {
+				return nil
+			}
+			return &taskman.TaskLease{
+				ID:          t.ID,
+				Type:        t.Type,
+				Description: t.Description,
+				StartedAt:   time.UnixMilli(t.StartedAtMS).UTC().Format(time.RFC3339Nano),
+				EndAt:       time.UnixMilli(t.EndAtMS).UTC().Format(time.RFC3339Nano),
+				Duration:    float64(t.DurationMin),
+			}
+		},
+		Save: func(id string, lease taskman.TaskLease) error {
+			dur := int(lease.Duration + 0.5)
+			if dur < 1 {
+				dur = 1
+			}
+			return s.store.SetAgentJSON(id, "task", taskman.ActiveTask{
+				ID:          lease.ID,
+				Type:        lease.Type,
+				Description: lease.Description,
+				StartedAtMS: lease.StartedAtMS(),
+				EndAtMS:     lease.EndAtMS(),
+				DurationMin: dur,
+			})
+		},
+		SimTime: func() int64 {
+			if simMS > 0 {
+				return simMS
+			}
+			return s.currentSimMS()
+		},
+		MinDuration: 10,
+		Prepare:     prepare,
+		Company: func(fromMS, toMS int64) string {
+			if s.msgSvc == nil {
+				return ""
+			}
+			return messaging.FormatCompany(s.msgSvc.Company(agentID, fromMS, toMS))
+		},
+		Notes: func(taskID string) []taskman.TurnNote {
+			return taskman.NotesOf(s.store, agentID, taskID)
+		},
+		AppendEntry: func(message string, timestampMS int64, kind string, payload map[string]any) error {
+			s.appendTaskLedger(agentID, message, timestampMS, kind, payload)
+			return nil
+		},
+	}
+}
+
+// runSleepConsolidation synthesizes real reflections & a diary entry using the configured LLM.
+func (s *Server) runSleepConsolidation(ctx context.Context, agentID string, simMS int64) (memory.SleepRun, error) {
+	mems, _ := s.store.SearchMemories(agentID, "", 20)
+	// Backup before consolidating so memory_restore can undo.
+	if len(mems) > 0 {
+		_ = s.store.SetAgentJSON(agentID, "memory_backup", mems)
+	}
+	var refs []memory.Reflection
+	diary := ""
+	baseURL, apiKey, model := s.loadLLMConfig("")
+	if s.llm != nil && baseURL != "" && model != "" && len(mems) > 0 {
+		var sb strings.Builder
+		for _, m := range mems {
+			fmt.Fprintf(&sb, "- [%s] %s\n", m.Topic, m.Content)
+		}
+		if msgs, err := s.store.RecentMessages("direct:"+agentID, 10); err == nil {
+			for _, m := range msgs {
+				fmt.Fprintf(&sb, "- chat(%s): %s\n", s.actorName(m.ActorID), m.Content)
+			}
+		}
+		prompt := "Summarize these memories and recent chats for " + s.actorName(agentID) +
+			" into compact JSON: {\"diary\":\"1-2 sentence diary entry\",\"reflections\":[{\"topic\":\"...\",\"content\":\"...\"}]}\n\n" + sb.String()
+		if raw, err := s.llm.ChatCompletion(ctx, baseURL, apiKey, model, []providers.ChatMessage{
+			{Role: "system", Content: "Return ONLY valid JSON."},
+			{Role: "user", Content: prompt},
+		}, 400); err == nil {
+			cleaned := strings.TrimSpace(raw)
+			cleaned = strings.TrimPrefix(cleaned, "```json")
+			cleaned = strings.TrimPrefix(cleaned, "```")
+			cleaned = strings.TrimSuffix(cleaned, "```")
+			var parsed struct {
+				Diary       string              `json:"diary"`
+				Reflections []memory.Reflection `json:"reflections"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(cleaned)), &parsed) == nil {
+				diary = parsed.Diary
+				refs = parsed.Reflections
+			}
+		}
+	}
+	run, err := memory.ConsolidateSleep(s.store, agentID, simMS, refs, diary)
+	if err != nil {
+		return run, err
+	}
+	// Persist diary to personal MEMORY.md and reindex the FULL MEMORY.md file in FTS5
+	// (never overwrite full memory index with 1 diary sentence, and never leak diary into DM chat).
+	if diary != "" {
+		if ws := s.safeWorkspaceDir(agentID); ws != "" {
+			p := filepath.Join(ws, "MEMORY.md")
+			entry := fmt.Sprintf("\n- [%s] %s\n", contextengine.FormatSimTime(simMS), diary)
+			fullText := entry
+			if existing, err := os.ReadFile(p); err == nil {
+				full := append(existing, []byte(entry)...)
+				_ = os.WriteFile(p, full, 0o644)
+				fullText = string(full)
+			}
+			if s.memIndex != nil {
+				pg := markdown.ParsePage(fullText, "MEMORY.md")
+				pg.ID = "memory"
+				pg.Name = s.actorName(agentID) + " Memory"
+				_ = s.memIndex.UpsertPage("agent:"+agentID, pg)
+			}
+		}
+	}
+	return run, nil
+}

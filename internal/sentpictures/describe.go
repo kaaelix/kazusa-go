@@ -1,0 +1,140 @@
+package sentpictures
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+// DefaultDescribePrompt mirrors the default picture-description prompt used by Kazusa.
+const DefaultDescribePrompt = "Describe what is shown in this image concisely and plainly in one or two short sentences. Do not use markdown, headings, or bullet points."
+
+// VisionEndpoint describes an OpenAI-compatible chat/completions endpoint for image description.
+type VisionEndpoint struct {
+	BaseURL string
+	APIKey  string
+	Model   string
+}
+
+// Describer generates and caches plain-text image descriptions using a configured vision model.
+type Describer struct {
+	Dir     string
+	Cache   *DescriptionCache
+	Resolve func() (VisionEndpoint, bool)
+	Client  *http.Client
+	Prompt  string
+}
+
+func NewDescriber(dir string, resolve func() (VisionEndpoint, bool)) *Describer {
+	return &Describer{
+		Dir:     dir,
+		Cache:   NewDescriptionCache(),
+		Resolve: resolve,
+		Client:  &http.Client{Timeout: 30 * time.Second},
+		Prompt:  DefaultDescribePrompt,
+	}
+}
+
+// Describe returns a cached or newly generated plain description for a stored sent picture.
+func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (string, error) {
+	if d == nil {
+		return "", errors.New("describer not configured")
+	}
+	if d.Cache == nil {
+		d.Cache = NewDescriptionCache()
+	}
+	if cached, ok := d.Cache.Get(ref, caption); ok {
+		return cached, nil
+	}
+	if d.Resolve == nil {
+		return "", errors.New("no vision model configured")
+	}
+	ep, ok := d.Resolve()
+	if !ok || strings.TrimSpace(ep.BaseURL) == "" || strings.TrimSpace(ep.Model) == "" {
+		return "", errors.New("no vision model available")
+	}
+	data, err := os.ReadFile(SentPictureFile(ref, d.Dir))
+	if err != nil {
+		return "", err
+	}
+	mime := SentPictureType(ref)
+	if mime == "" {
+		return "", errors.New("unsupported sent picture type")
+	}
+	prompt := d.Prompt
+	if strings.TrimSpace(prompt) == "" {
+		prompt = DefaultDescribePrompt
+	}
+	textPrompt := FormatDescribePrompt(prompt, "", caption)
+	dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+
+	payload := map[string]any{
+		"model":      ep.Model,
+		"max_tokens": 256,
+		"messages": []map[string]any{
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": textPrompt},
+					{"type": "image_url", "image_url": map[string]string{"url": dataURL}},
+				},
+			},
+		},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	endpoint := strings.TrimRight(ep.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if ep.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+ep.APIKey)
+	}
+	client := d.Client
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("vision API HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Choices) == 0 {
+		return "", errors.New("vision API returned no choices")
+	}
+	desc := PlainDescription(parsed.Choices[0].Message.Content)
+	if desc == "" {
+		return "", errors.New("vision API returned empty description")
+	}
+	d.Cache.Set(ref, caption, desc)
+	return desc, nil
+}

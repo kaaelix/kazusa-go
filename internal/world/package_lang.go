@@ -1,0 +1,385 @@
+package world
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// WorldPackageFile is the manifest filename beside `shared/` and `workspaces/`.
+const WorldPackageFile = "package.json"
+
+// WorldKazusaManifest holds the `kazusa` section of a world's `package.json`.
+type WorldKazusaManifest struct {
+	MadeWith             string   `json:"madeWith,omitempty"`
+	Title                string   `json:"title,omitempty"`
+	Cover                string   `json:"cover,omitempty"`
+	Avatar               string   `json:"avatar,omitempty"`
+	SystemAgent          string   `json:"systemAgent,omitempty"`
+	Language             string   `json:"language,omitempty"`
+	DefaultGroup         string   `json:"defaultGroup,omitempty"`
+	DefaultGroups        []string `json:"defaultGroups,omitempty"`
+	DefaultCharacters    []string `json:"defaultCharacters,omitempty"`
+	DefaultUserCharacter string   `json:"defaultUserCharacter,omitempty"`
+}
+
+// WorldPackageManifest mirrors `WorldPackage` in kazusa-ref `world/package.ts`.
+type WorldPackageManifest struct {
+	Name        string              `json:"name"`
+	DisplayName string              `json:"displayName,omitempty"`
+	Description string              `json:"description,omitempty"`
+	Version     string              `json:"version,omitempty"`
+	Author      any                 `json:"author,omitempty"`
+	Homepage    string              `json:"homepage,omitempty"`
+	Kazusa      WorldKazusaManifest `json:"kazusa"`
+}
+
+// WorldCredit mirrors `WorldMeta["package"]` in `world/package.ts`.
+type WorldCredit struct {
+	Name     string `json:"name"`
+	Version  string `json:"version,omitempty"`
+	Author   string `json:"author,omitempty"`
+	Homepage string `json:"homepage,omitempty"`
+}
+
+// ReadWorldPackage mirrors `readWorldPackage` in kazusa-ref `world/package.ts`.
+func ReadWorldPackage(dir string) (WorldPackageManifest, bool) {
+	raw, err := os.ReadFile(filepath.Join(dir, WorldPackageFile))
+	if err != nil {
+		return WorldPackageManifest{}, false
+	}
+	var wp WorldPackageManifest
+	if err := json.Unmarshal(raw, &wp); err != nil || wp.Name == "" {
+		return WorldPackageManifest{}, false
+	}
+	return wp, true
+}
+
+func extractAuthorName(author any) string {
+	switch v := author.(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case map[string]any:
+		if n, ok := v["name"].(string); ok {
+			return strings.TrimSpace(n)
+		}
+	}
+	return ""
+}
+
+// CreditOf mirrors `worldCredit` in kazusa-ref `world/package.ts`.
+func CreditOf(dir string) (WorldCredit, bool) {
+	wp, ok := ReadWorldPackage(dir)
+	if !ok {
+		return WorldCredit{}, false
+	}
+	name := wp.DisplayName
+	if name == "" {
+		name = wp.Name
+	}
+	return WorldCredit{
+		Name:     name,
+		Version:  wp.Version,
+		Author:   extractAuthorName(wp.Author),
+		Homepage: wp.Homepage,
+	}, true
+}
+
+// --- world/language.ts ---
+
+var commonLanguages = map[string]string{
+	"en":      "English",
+	"ja":      "Japanese",
+	"id":      "Indonesian",
+	"ko":      "Korean",
+	"zh":      "Chinese",
+	"zh-hans": "Simplified Chinese",
+	"zh-hant": "Traditional Chinese",
+	"zh-cn":   "Simplified Chinese",
+	"zh-tw":   "Traditional Chinese",
+	"fr":      "French",
+	"de":      "German",
+	"es":      "Spanish",
+	"pt":      "Portuguese",
+	"ru":      "Russian",
+}
+
+// SpokenByCharacters mirrors `spokenByCharacters` in kazusa-ref `world/language.ts`.
+func SpokenByCharacters(dir string) string {
+	wp, ok := ReadWorldPackage(dir)
+	if !ok || wp.Kazusa.Language == "" {
+		return ""
+	}
+	code := wp.Kazusa.Language
+	if name, ok := commonLanguages[strings.ToLower(code)]; ok {
+		return name
+	}
+	return code
+}
+
+// --- world/general.ts ---
+
+var worldPictureTypes = map[string]string{
+	".avif": "image/avif",
+	".jpeg": "image/jpeg",
+	".jpg":  "image/jpeg",
+	".png":  "image/png",
+	".webp": "image/webp",
+}
+
+// WorldPicture mirrors `worldPicture` in kazusa-ref `world/general.ts`.
+func WorldPicture(dir string, wp WorldPackageManifest, kind string) (file, contentType string, ok bool) {
+	named := ""
+	switch kind {
+	case "cover":
+		named = wp.Kazusa.Cover
+	case "avatar":
+		named = wp.Kazusa.Avatar
+	default:
+		return "", "", false
+	}
+	if named == "" {
+		return "", "", false
+	}
+	ct, ok := worldPictureTypes[strings.ToLower(filepath.Ext(named))]
+	if !ok {
+		return "", "", false
+	}
+	rootReal, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", "", false
+	}
+	fileReal, err := filepath.EvalSymlinks(filepath.Join(dir, named))
+	if err != nil {
+		return "", "", false
+	}
+	rel, err := filepath.Rel(rootReal, fileReal)
+	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", "", false
+	}
+	info, err := os.Stat(fileReal)
+	if err != nil || info.IsDir() {
+		return "", "", false
+	}
+	return fileReal, ct, true
+}
+
+// GeneralSettings mirrors `GeneralSettings` in kazusa-ref `world/general.ts`.
+type GeneralSettings struct {
+	DisplayName          string            `json:"displayName"`
+	Description          string            `json:"description"`
+	Version              string            `json:"version,omitempty"`
+	SystemAgent          *string           `json:"systemAgent"`
+	Language             *string           `json:"language"`
+	DefaultUserCharacter *string           `json:"defaultUserCharacter"`
+	DefaultGroups        []string          `json:"defaultGroups"`
+	DefaultCharacters    []string          `json:"defaultCharacters"`
+	Pictures             map[string]string `json:"pictures"`
+}
+
+// GeneralOf mirrors `generalOf` in kazusa-ref `world/general.ts`.
+func GeneralOf(wp WorldPackageManifest, cast []string, dir string) GeneralSettings {
+	inCast := func(id string) *string {
+		if id == "" {
+			return nil
+		}
+		for _, c := range cast {
+			if c == id {
+				cp := id
+				return &cp
+			}
+		}
+		return nil
+	}
+	var lang *string
+	if wp.Kazusa.Language != "" {
+		cp := wp.Kazusa.Language
+		lang = &cp
+	}
+	seenGrp := map[string]bool{}
+	groups := []string{}
+	addGrp := func(g string) {
+		if g != "" && !seenGrp[g] {
+			seenGrp[g] = true
+			groups = append(groups, g)
+		}
+	}
+	addGrp(wp.Kazusa.DefaultGroup)
+	for _, g := range wp.Kazusa.DefaultGroups {
+		addGrp(g)
+	}
+	chars := []string{}
+	for _, id := range wp.Kazusa.DefaultCharacters {
+		if inCast(id) != nil {
+			chars = append(chars, id)
+		}
+	}
+	pics := map[string]string{}
+	if dir != "" {
+		for _, kind := range []string{"cover", "avatar"} {
+			if f, _, ok := WorldPicture(dir, wp, kind); ok {
+				if info, err := os.Stat(f); err == nil {
+					pics[kind] = fmt.Sprintf("%d", info.ModTime().UnixMilli())
+				}
+			}
+		}
+	}
+	name := wp.DisplayName
+	if name == "" {
+		name = wp.Name
+	}
+	return GeneralSettings{
+		DisplayName:          name,
+		Description:          wp.Description,
+		Version:              wp.Version,
+		SystemAgent:          inCast(wp.Kazusa.SystemAgent),
+		Language:             lang,
+		DefaultUserCharacter: inCast(wp.Kazusa.DefaultUserCharacter),
+		DefaultGroups:        groups,
+		DefaultCharacters:    chars,
+		Pictures:             pics,
+	}
+}
+
+// GeneralChange mirrors `GeneralSettingsSavePayload`.
+type GeneralChange struct {
+	DisplayName          *string
+	Description          *string
+	SystemAgent          *string // empty string clears
+	HasSystemAgent       bool
+	Language             *string
+	HasLanguage          bool
+	DefaultUserCharacter *string
+	HasDefaultUserChar   bool
+	DefaultGroups        []string
+	HasDefaultGroups     bool
+	DefaultCharacters    []string
+	HasDefaultCharacters bool
+}
+
+// ApplyGeneral mirrors `applyGeneral` in kazusa-ref `world/general.ts`.
+func ApplyGeneral(raw map[string]any, change GeneralChange, cast []string, playing string, played []string) (map[string]any, error) {
+	inCast := func(id string) error {
+		for _, c := range cast {
+			if c == id {
+				return nil
+			}
+		}
+		return fmt.Errorf("Character not found: %s", id)
+	}
+	next := make(map[string]any, len(raw)+1)
+	for k, v := range raw {
+		next[k] = v
+	}
+	kazusa := map[string]any{}
+	if km, ok := raw["kazusa"].(map[string]any); ok {
+		for k, v := range km {
+			kazusa[k] = v
+		}
+	}
+	next["kazusa"] = kazusa
+
+	if change.DisplayName != nil {
+		next["displayName"] = strings.TrimSpace(*change.DisplayName)
+	}
+	if change.Description != nil {
+		if d := strings.TrimSpace(*change.Description); d == "" {
+			delete(next, "description")
+		} else {
+			next["description"] = d
+		}
+	}
+	if change.HasSystemAgent {
+		if change.SystemAgent == nil || *change.SystemAgent == "" {
+			delete(kazusa, "systemAgent")
+		} else {
+			if err := inCast(*change.SystemAgent); err != nil {
+				return nil, err
+			}
+			kazusa["systemAgent"] = *change.SystemAgent
+		}
+	}
+	if change.HasLanguage {
+		if change.Language == nil || *change.Language == "" {
+			delete(kazusa, "language")
+		} else {
+			kazusa["language"] = *change.Language
+		}
+	}
+	if change.HasDefaultUserChar {
+		if change.DefaultUserCharacter == nil || *change.DefaultUserCharacter == "" {
+			delete(kazusa, "defaultUserCharacter")
+		} else {
+			if err := inCast(*change.DefaultUserCharacter); err != nil {
+				return nil, err
+			}
+			kazusa["defaultUserCharacter"] = *change.DefaultUserCharacter
+		}
+	}
+	if change.HasDefaultGroups {
+		delete(kazusa, "defaultGroup")
+		if len(change.DefaultGroups) == 0 {
+			delete(kazusa, "defaultGroups")
+		} else {
+			kazusa["defaultGroups"] = change.DefaultGroups
+		}
+	}
+	if change.HasDefaultCharacters {
+		for _, id := range change.DefaultCharacters {
+			if err := inCast(id); err != nil {
+				return nil, err
+			}
+		}
+		kazusa["defaultCharacters"] = change.DefaultCharacters
+	}
+	if face, ok := kazusa["systemAgent"].(string); ok && face != "" {
+		if playing != "" && face == playing {
+			return nil, errors.New("You're already playing as them. Play someone else, or nobody, to make them the console operator.")
+		}
+		for _, p := range played {
+			if p == face {
+				return nil, errors.New("Someone is playing them. End their play first to make them the console operator.")
+			}
+		}
+		if def, _ := kazusa["defaultUserCharacter"].(string); def == face {
+			return nil, errors.New("A new game plays them, so they can't be the console operator too.")
+		}
+	}
+	return next, nil
+}
+
+// AvailableUpdateCache caches repo signature checks up to 5 minutes (`world/package.ts`).
+type AvailableUpdateCache struct {
+	mu      sync.Mutex
+	entries map[string]struct {
+		sig string
+		at  time.Time
+		val any
+	}
+}
+
+func RepoSignature(live string) string {
+	files := []string{
+		WorldPackageFile,
+		".git/config",
+		".git/HEAD",
+		".git/packed-refs",
+		".git/refs/tags",
+		".git/refs/heads",
+		".git/refs/heads/play",
+	}
+	parts := make([]string, len(files))
+	for i, f := range files {
+		if info, err := os.Stat(filepath.Join(live, f)); err == nil {
+			parts[i] = fmt.Sprintf("%d:%d", info.ModTime().UnixMilli(), info.Size())
+		} else {
+			parts[i] = "-"
+		}
+	}
+	return strings.Join(parts, "|")
+}

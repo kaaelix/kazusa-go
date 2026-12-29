@@ -1,0 +1,509 @@
+package bridges
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/f1yingbanana/kazusa-go/internal/world"
+)
+
+const (
+	WatchingMsg       = "You're only watching in Kazusa, so nobody said that. Play as someone there to speak here."
+	PictureUnseenMsg  = "A picture in that couldn't be looked at, so nobody saw any of it. Try it again, or another picture."
+	PartlySaidMsg     = "Only part of that was said in Kazusa; the rest couldn't be. Say the rest again."
+	NoManageMessages  = "The bot can't take your own messages down after saying them as your character. In Discord, allow it Manage Messages in the channel's permissions."
+	MissingChatMsg    = "This chat isn't in this world, so nothing written in the channel goes anywhere. Link the channel from another chat, or unlink it."
+	MaxBridgePictures = 4
+	MaxBridgeText     = 2_000
+	MaxPostedDedup    = 5_000
+)
+
+var (
+	ErrMissingPermission = errors.New("Missing permission")
+	reDiscordClyde       = regexp.MustCompile(`(?i)(discord|clyde)`)
+	reKeptAsIs           = regexp.MustCompile("(?i)(```[\\s\\S]*?```|`[^`]*`|\\b[a-z][\\w+.-]*://\\S+|<[^>]*>)")
+	reGuestStrip         = regexp.MustCompile("[`\\[\\]<>]")
+	reWhitespace         = regexp.MustCompile(`\s+`)
+)
+
+type NotDeliveredError struct{ Reason string }
+
+func (e NotDeliveredError) Error() string { return e.Reason }
+
+type BridgeLink struct {
+	Platform  string `json:"platform"` // "discord"
+	ChannelID string `json:"channelId"`
+}
+
+type IncomingPicture struct {
+	URL         string `json:"url"`
+	ContentType string `json:"contentType,omitempty"`
+}
+
+type IncomingLine struct {
+	ChannelID string
+	MessageID string
+	AuthorID  string
+	Author    string
+	Text      string
+	Pictures  []IncomingPicture
+}
+
+type OutgoingFile struct {
+	Name string
+	Data []byte
+}
+
+type OutgoingLine struct {
+	Name      string
+	AvatarURL string
+	Text      string
+	File      *OutgoingFile
+}
+
+type PlatformAccount struct {
+	ID   string
+	Name string
+}
+
+type ChannelCheck struct {
+	Name    string `json:"name,omitempty"`
+	Server  string `json:"server,omitempty"`
+	Problem string `json:"problem,omitempty"`
+}
+
+type LinkedPerson struct {
+	Person    string
+	ActorID   string
+	ActorName string
+}
+
+// GuestID mirrors `guestId` in kazusa-ref `bridges/bridge.ts`.
+func GuestID(platform, id string) string {
+	sum := sha256.Sum256([]byte(platform + ":" + id))
+	hex48 := hex.EncodeToString(sum[:])[:12]
+	n := new(big.Int)
+	n.SetString(hex48, 16)
+	b36 := n.Text(36)
+	for len(b36) < 10 {
+		b36 = "0" + b36
+	}
+	return "guest:" + platform + "-" + b36
+}
+
+// GuestName mirrors `guestName` in kazusa-ref `bridges/bridge.ts`.
+func GuestName(name string) string {
+	s := reGuestStrip.ReplaceAllString(name, "")
+	s = strings.TrimSpace(reWhitespace.ReplaceAllString(s, " "))
+	runes := []rune(s)
+	if len(runes) > 32 {
+		s = strings.TrimSpace(string(runes[:32]))
+	}
+	if s == "" {
+		return "Someone"
+	}
+	return s
+}
+
+// WebhookName mirrors `webhookName` in kazusa-ref `bridges/discord.ts`.
+func WebhookName(name string) string {
+	safe := reDiscordClyde.ReplaceAllStringFunc(name, func(w string) string {
+		if len(w) <= 1 {
+			return w
+		}
+		return w[:1] + "\u200d" + w[1:]
+	})
+	safe = strings.TrimSpace(safe)
+	runes := []rune(safe)
+	if len(runes) > 80 {
+		safe = string(runes[:80])
+	}
+	if safe == "" {
+		return "Someone"
+	}
+	return safe
+}
+
+func isASCIIWordOrDot(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.'
+}
+
+func isASCIIWord(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
+}
+
+// WithMentions mirrors `withMentions` in kazusa-ref `bridges/discord.ts` without RE2 lookarounds.
+func WithMentions(text string, names map[string]string) (string, []string) {
+	if len(names) == 0 {
+		return truncateDiscord(text), nil
+	}
+	keys := make([]string, 0, len(names))
+	lowerMap := make(map[string]string, len(names))
+	for k, id := range names {
+		if k == "" {
+			continue
+		}
+		lk := strings.ToLower(k)
+		keys = append(keys, k)
+		lowerMap[lk] = id
+	}
+	sort.Slice(keys, func(i, j int) bool { return len([]rune(keys[i])) > len([]rune(keys[j])) })
+
+	users := make(map[string]bool)
+	replaceSeg := func(seg string) string {
+		runes := []rune(seg)
+		var out strings.Builder
+		i := 0
+		for i < len(runes) {
+			if runes[i] == '@' && (i == 0 || !isASCIIWordOrDot(runes[i-1])) {
+				matched := false
+				for _, name := range keys {
+					nr := []rune(name)
+					if i+1+len(nr) > len(runes) {
+						continue
+					}
+					if i+1+len(nr) < len(runes) && isASCIIWord(runes[i+1+len(nr)]) {
+						continue
+					}
+					if strings.EqualFold(string(runes[i+1:i+1+len(nr)]), name) {
+						id := lowerMap[strings.ToLower(name)]
+						if id != "" {
+							users[id] = true
+							out.WriteString("<@" + id + ">")
+						} else {
+							out.WriteString(string(runes[i : i+1+len(nr)]))
+						}
+						i += 1 + len(nr)
+						matched = true
+						break
+					}
+				}
+				if matched {
+					continue
+				}
+			}
+			out.WriteRune(runes[i])
+			i++
+		}
+		return out.String()
+	}
+
+	locs := reKeptAsIs.FindAllStringIndex(text, -1)
+	var b strings.Builder
+	pos := 0
+	for _, loc := range locs {
+		if loc[0] > pos {
+			b.WriteString(replaceSeg(text[pos:loc[0]]))
+		}
+		b.WriteString(text[loc[0]:loc[1]])
+		pos = loc[1]
+	}
+	if pos < len(text) {
+		b.WriteString(replaceSeg(text[pos:]))
+	}
+	out := truncateDiscord(b.String())
+	var ids []string
+	for id := range users {
+		if strings.Contains(out, "<@"+id+">") {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return out, ids
+}
+
+func truncateDiscord(s string) string {
+	runes := []rune(s)
+	if len(runes) <= MaxBridgeText {
+		return s
+	}
+	cut := MaxBridgeText - 1
+	sub := string(runes[:cut])
+	if open := strings.LastIndex(sub, "<@"); open >= 0 && !strings.Contains(sub[open:], ">") {
+		sub = sub[:open]
+	}
+	return strings.TrimRightFunc(sub, unicode.IsSpace) + "…"
+}
+
+var acceptedPictureTypes = map[string]bool{
+	"image/webp": true, "image/png": true, "image/jpeg": true, "image/gif": true, "image/avif": true,
+}
+
+func PicturesOf(attachments []IncomingPicture) []IncomingPicture {
+	var out []IncomingPicture
+	for _, a := range attachments {
+		ct := strings.TrimSpace(strings.Split(a.ContentType, ";")[0])
+		if acceptedPictureTypes[ct] {
+			out = append(out, IncomingPicture{URL: a.URL, ContentType: ct})
+		}
+	}
+	return out
+}
+
+// Readable replaces `<@id>` mentions with `@Name` and prefixes reply target (`bridges/discord.ts`).
+func Readable(content string, mentions map[string]string, refAuthorName string, refIsWebhook bool) string {
+	text := content
+	for id, name := range mentions {
+		if name == "" {
+			name = "someone"
+		}
+		text = strings.ReplaceAll(text, "<@"+id+">", "@"+name)
+		text = strings.ReplaceAll(text, "<@!"+id+">", "@"+name)
+	}
+	if refAuthorName == "" || strings.TrimSpace(text) == "" {
+		return text
+	}
+	if refIsWebhook {
+		refAuthorName = strings.ReplaceAll(refAuthorName, "\u200d", "")
+	}
+	tag := "@" + refAuthorName
+	if strings.HasPrefix(strings.ToLower(text), strings.ToLower(tag)) {
+		rest := text[len(tag):]
+		if rest == "" || !isASCIIWord(rune(rest[0])) {
+			return text
+		}
+	}
+	return tag + " " + text
+}
+
+// WorldOnGitHub mirrors `worldOnGitHub` & `rawUrl` in `bridges/pictures.ts`.
+type WorldOnGitHub struct {
+	Repo   string
+	Commit string
+	Root   string
+}
+
+func RawGitHubURL(w WorldOnGitHub, file string) string {
+	rel, err := filepath.Rel(w.Root, file)
+	if err != nil || rel == "" || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return ""
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	return fmt.Sprintf("https://raw.githubusercontent.com/%s/%s/%s", w.Repo, w.Commit, strings.Join(parts, "/"))
+}
+
+func LookupWorldOnGitHub(worldDir string) (WorldOnGitHub, bool) {
+	gb, ok := world.FindGit(worldDir)
+	if !ok {
+		return WorldOnGitHub{}, false
+	}
+	origin := world.OriginOf(gb, worldDir)
+	repo := world.GithubRepo(origin)
+	if repo == "" {
+		return WorldOnGitHub{}, false
+	}
+	commit := world.CommitOf(gb, worldDir, "play")
+	if commit == "" {
+		commit = world.CommitOf(gb, worldDir, "HEAD")
+	}
+	if commit == "" {
+		return WorldOnGitHub{}, false
+	}
+	return WorldOnGitHub{Repo: repo, Commit: commit, Root: worldDir}, true
+}
+
+// BridgeTransport abstracts Discord or a test fake.
+type BridgeTransport interface {
+	Post(channelID string, line OutgoingLine) error
+	Remove(channelID, messageID string) error
+	MarkUndelivered(line IncomingLine, reason string)
+	Check(channelID string) ChannelCheck
+}
+
+type BridgeDeps struct {
+	ChatExists      func(chatID string) bool
+	PersonOf        func(accountID string) *LinkedPerson
+	PostAsCharacter func(chatID string, linked LinkedPerson, text, requestID string, pic *IncomingPicture) (msgID string, err error)
+	PostAsGuest     func(chatID, guestID, guestName, text, requestID string, pic *IncomingPicture) error
+	LinkAccount     func(person string, acc PlatformAccount) bool
+	Warn            func(msg string)
+}
+
+type linkCode struct {
+	person string
+	until  time.Time
+}
+
+// CoreBridge mirrors the platform-agnostic state machine in `bridges/bridge.ts`.
+type CoreBridge struct {
+	mu        sync.Mutex
+	deps      BridgeDeps
+	transport BridgeTransport
+	links     map[string]BridgeLink // chatID -> link
+	codes     map[string]linkCode
+	posted    map[string]bool
+	postedOrd []string
+	notes     map[string]string
+}
+
+func NewCoreBridge(deps BridgeDeps) *CoreBridge {
+	return &CoreBridge{
+		deps:   deps,
+		links:  make(map[string]BridgeLink),
+		codes:  make(map[string]linkCode),
+		posted: make(map[string]bool),
+		notes:  make(map[string]string),
+	}
+}
+
+func (b *CoreBridge) SetTransport(t BridgeTransport) {
+	b.mu.Lock()
+	b.transport = t
+	b.mu.Unlock()
+}
+
+func (b *CoreBridge) SetLinks(links map[string]BridgeLink) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for cid := range b.notes {
+		if links[cid].ChannelID != b.links[cid].ChannelID {
+			delete(b.notes, cid)
+		}
+	}
+	b.links = make(map[string]BridgeLink, len(links))
+	for k, v := range links {
+		b.links[k] = v
+	}
+}
+
+func (b *CoreBridge) NoteOf(chatID string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.notes[chatID]
+}
+
+// MakeCode creates a 6-char unambiguous link code valid for 10 minutes.
+func (b *CoreBridge) MakeCode(person string, now time.Time) (string, time.Time) {
+	const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for c, e := range b.codes {
+		if e.person == person || e.until.Before(now) {
+			delete(b.codes, c)
+		}
+	}
+	var code string
+	for {
+		buf := make([]byte, 6)
+		_, _ = rand.Read(buf)
+		out := make([]byte, 6)
+		for i, by := range buf {
+			out[i] = letters[int(by)%len(letters)]
+		}
+		code = string(out)
+		if _, exists := b.codes[code]; !exists {
+			break
+		}
+	}
+	until := now.Add(10 * time.Minute)
+	b.codes[code] = linkCode{person: person, until: until}
+	return code, until
+}
+
+func (b *CoreBridge) Redeem(code string, acc PlatformAccount, now time.Time) string {
+	key := strings.ToUpper(strings.TrimSpace(code))
+	b.mu.Lock()
+	entry, ok := b.codes[key]
+	if !ok || entry.until.Before(now) {
+		delete(b.codes, key)
+		b.mu.Unlock()
+		return "That code isn't one Kazusa made, or it's over ten minutes old. Make a new one under Settings, Chat apps."
+	}
+	delete(b.codes, key)
+	b.mu.Unlock()
+	if b.deps.LinkAccount == nil || !b.deps.LinkAccount(entry.person, acc) {
+		return "You can't play in this world any more, so your account wasn't linked."
+	}
+	return "Linked. What you write in a linked channel is now said by whoever you play in Kazusa."
+}
+
+// Incoming routes a platform line to a linked group or direct chat (`incoming` in `bridge.ts`).
+func (b *CoreBridge) Incoming(line IncomingLine) {
+	b.mu.Lock()
+	chatID := ""
+	for cid, lk := range b.links {
+		if lk.ChannelID == line.ChannelID {
+			chatID = cid
+			break
+		}
+	}
+	tr := b.transport
+	b.mu.Unlock()
+	text := strings.TrimSpace(line.Text)
+	if chatID == "" || (text == "" && len(line.Pictures) == 0) {
+		return
+	}
+	if b.deps.ChatExists != nil && !b.deps.ChatExists(chatID) {
+		return
+	}
+	var linked *LinkedPerson
+	if b.deps.PersonOf != nil {
+		linked = b.deps.PersonOf(line.AuthorID)
+	}
+	if linked != nil {
+		if linked.ActorID == "" {
+			if tr != nil {
+				tr.MarkUndelivered(line, WatchingMsg)
+			}
+			return
+		}
+		if b.deps.PostAsCharacter != nil {
+			if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
+				if tr != nil {
+					tr.MarkUndelivered(line, err.Error())
+				}
+				return
+			}
+		}
+		if tr != nil {
+			if err := tr.Remove(line.ChannelID, line.MessageID); errors.Is(err, ErrMissingPermission) {
+				b.mu.Lock()
+				b.notes[chatID] = NoManageMessages
+				b.mu.Unlock()
+			}
+		}
+		return
+	}
+	if !strings.HasPrefix(chatID, "group:") {
+		if tr != nil {
+			tr.MarkUndelivered(line, "")
+		}
+		return
+	}
+	if b.deps.PostAsGuest != nil {
+		oneLine := strings.ReplaceAll(strings.TrimSpace(reWhitespace.ReplaceAllString(text, " ")), "\n", " ")
+		_ = b.deps.PostAsGuest(chatID, GuestID("discord", line.AuthorID), GuestName(line.Author), oneLine, "discord:"+line.MessageID, nil)
+	}
+}
+
+// MarkOutgoingDedup records a delivery id to prevent double-posting across restarts/listeners.
+func (b *CoreBridge) MarkOutgoingDedup(deliveryID string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.posted[deliveryID] {
+		return false
+	}
+	b.posted[deliveryID] = true
+	b.postedOrd = append(b.postedOrd, deliveryID)
+	if len(b.postedOrd) > MaxPostedDedup {
+		oldest := b.postedOrd[0]
+		b.postedOrd = b.postedOrd[1:]
+		delete(b.posted, oldest)
+	}
+	return true
+}
