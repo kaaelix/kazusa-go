@@ -311,3 +311,49 @@ func TestFriendsParityHTTPAndPrivacy(t *testing.T) {
 		t.Fatalf("expected delete notice private to kazusa only, got %+v", allRows[0])
 	}
 }
+
+func TestWikiLintRespectsPersonalHeldPages(t *testing.T) {
+	dir := t.TempDir()
+	wikiDir := filepath.Join(dir, "shared", "wiki")
+	wsDir := filepath.Join(dir, "workspaces")
+	_ = os.MkdirAll(filepath.Join(wikiDir, "concepts"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wikiDir, "characters"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "rin", "wiki", "concepts"), 0o755)
+	_ = os.MkdirAll(filepath.Join(wsDir, "arona", "wiki", "concepts"), 0o755)
+
+	// Upgraded world (a page uses `known:`): secret_held has personal page under rin (non-system),
+	// secret_arona_only is held only by system agent arona (must still warn).
+	_ = os.WriteFile(filepath.Join(wikiDir, "characters", "rin.md"), []byte("---\nname: Rin\nsummary: GSC acting president.\n---\nRin.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wikiDir, "concepts", "public_rule.md"), []byte("---\nname: Public Rule\nsummary: Known by Rin.\nknown:\n  rin: full\n---\nKnown.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wikiDir, "concepts", "secret_held.md"), []byte("---\nname: Secret Held\nsummary: Held personally by Rin.\nknown: {}\n---\nSecret.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wikiDir, "concepts", "secret_arona_only.md"), []byte("---\nname: Secret Arona Only\nsummary: Only in ARONA notes.\nknown: {}\n---\nSecret.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "rin", "wiki", "concepts", "secret_held.md"), []byte("---\nname: Secret Held\nsummary: My private notes.\n---\nNotes.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsDir, "arona", "wiki", "concepts", "secret_arona_only.md"), []byte("---\nname: Secret Arona Only\nsummary: System notes.\n---\nNotes.\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"kazusa":{"systemAgent":"arona"}}`), 0o644)
+
+	cfg := config.Config{DataDir: dir}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.MigrateSimTables()
+	_ = st.UpsertCharacter(store.Character{ID: "rin", Name: "Rin"})
+	_ = st.UpsertCharacter(store.Character{ID: "arona", Name: "ARONA"})
+
+	srv := NewServer(cfg, st, sim.NewWorld(st), location.NewWorldMap(), nil, stage.NewManager(st), perception.NewTraceRing(), providers.NewClient(1), voices.NewClient("", ""), nil, wikiDir, wsDir)
+	h := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/kazusa/wiki/lint", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /kazusa/wiki/lint failed: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "secret_held") {
+		t.Fatalf("expected no warning for secret_held (held personally by rin), got %s", body)
+	}
+	if !strings.Contains(body, "secret_arona_only") || !strings.Contains(body, "nobody knows it") {
+		t.Fatalf("expected nobody knows it warning for secret_arona_only, got %s", body)
+	}
+}

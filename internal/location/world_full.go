@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/wikilayout"
 	"gopkg.in/yaml.v3"
 )
@@ -53,8 +54,16 @@ func markdownFilesInDir(dir string) []string {
 
 // LoadWorld mirrors `loadWorld` in kazusa-ref `location/world.ts`.
 func LoadWorld(wikiDir string, backdrops map[string]bool) (*WorldFull, error) {
+	var backdropsKey string
+	var backdropsDir string
 	if backdrops == nil {
-		backdrops = map[string]bool{}
+		backdropsDir = scene.BackdropsBeside(wikiDir)
+		lib := scene.ReadBackdrops(backdropsDir)
+		backdropsKey = lib.Key
+		backdrops = make(map[string]bool, len(lib.Sets))
+		for name := range lib.Sets {
+			backdrops[name] = true
+		}
 	}
 	var problems []MapProblem
 	files := map[string]string{}
@@ -111,6 +120,9 @@ func LoadWorld(wikiDir string, backdrops map[string]bool) (*WorldFull, error) {
 		return nil, nil
 	}
 
+	if backdropsDir != "" {
+		hasher.Write([]byte(backdropsDir + "\x00" + backdropsKey + "\x00"))
+	}
 	built := BuildMap(places, backdrops)
 	problems = append(problems, built.Problems...)
 	homes := map[string]string{}

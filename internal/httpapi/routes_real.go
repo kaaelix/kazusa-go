@@ -17,6 +17,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
+	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
@@ -1315,7 +1316,15 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		} else {
 			wm = s.buildWorldModelFromWiki()
 		}
-		appendFindings(memory.LintWorld(wm), "")
+		// Match kazusa-ref `memory/register.ts:1036-1044`: collect page IDs held
+		// personally by non-system characters before calling LintWorld so pages
+		// known privately via character wikis don't trigger false "nobody knows it" warnings.
+		held := make(map[string]bool)
+		type personalItem struct {
+			agent    string
+			findings []memory.LintFinding
+		}
+		var personalItems []personalItem
 		if mi != nil {
 			meta := s.loadWorldMeta()
 			chars, _ := s.store.ListCharacters()
@@ -1328,11 +1337,18 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					continue
 				}
 				plist := make([]markdown.Page, 0, len(pmap))
-				for _, p := range pmap {
+				for pid, p := range pmap {
+					held[pid] = true
 					plist = append(plist, p)
 				}
-				appendFindings(memory.LintPersonal(c.ID, plist, wm), c.ID)
+				if pf := memory.LintPersonal(c.ID, plist, wm); len(pf) > 0 {
+					personalItems = append(personalItems, personalItem{agent: c.ID, findings: pf})
+				}
 			}
+		}
+		appendFindings(s.lintWorldWithHeld(wm, held), "")
+		for _, item := range personalItems {
+			appendFindings(item.findings, item.agent)
 		}
 		sort.Slice(findings, func(i, j int) bool {
 			return findings[i]["page"].(string) < findings[j]["page"].(string)
@@ -1405,4 +1421,54 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 	})
 
 	// GET /kazusa/character/past is registered via characters.RegisterCharactersHTTP in routes_wired.go.
+}
+
+func (s *Server) lintWorldWithHeld(wm *memory.WorldModel, held map[string]bool) []memory.LintFinding {
+	out := memory.LintWorld(wm, held)
+	if s.wikiDir != "" {
+		for _, mf := range location.LintMap(s.wikiDir) {
+			out = append(out, memory.LintFinding{
+				Level:   mf.Level,
+				Page:    mf.Page,
+				Message: mf.Message,
+			})
+		}
+	}
+	return out
+}
+
+// lintWiki mirrors kazusa-ref `memory/register.ts:1032-1045`.
+func (s *Server) lintWiki(agentID string) []memory.LintFinding {
+	mi := s.ensureFullMemoryIndex()
+	var wm *memory.WorldModel
+	if mi != nil {
+		wm = mi.World()
+	} else {
+		wm = s.buildWorldModelFromWiki()
+	}
+	if agentID != "" {
+		if mi == nil {
+			return nil
+		}
+		pmap := mi.Personal(agentID)
+		plist := make([]markdown.Page, 0, len(pmap))
+		for _, p := range pmap {
+			plist = append(plist, p)
+		}
+		return memory.LintPersonal(agentID, plist, wm)
+	}
+	held := make(map[string]bool)
+	if mi != nil {
+		meta := s.loadWorldMeta()
+		chars, _ := s.store.ListCharacters()
+		for _, c := range chars {
+			if meta.SystemAgent != "" && c.ID == meta.SystemAgent {
+				continue
+			}
+			for pid := range mi.Personal(c.ID) {
+				held[pid] = true
+			}
+		}
+	}
+	return s.lintWorldWithHeld(wm, held)
 }

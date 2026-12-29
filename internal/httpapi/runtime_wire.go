@@ -1290,9 +1290,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			return res.Message, nil
 		},
-		WikiLint: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
-			wm := s.buildWorldModelFromWiki()
-			findings := memory.LintWorld(wm)
+		WikiLint: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
+			agent, _ := args["agent"].(string)
+			findings := s.lintWiki(strings.TrimSpace(agent))
 			b, _ := json.Marshal(map[string]any{"count": len(findings), "findings": findings})
 			return string(b), nil
 		},
@@ -1300,7 +1300,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			chars, _ := s.store.ListCharacters()
 			places, _ := s.store.ListPlaces()
 			wm := s.buildWorldModelFromWiki()
-			findings := memory.LintWorld(wm)
+			findings := s.lintWiki("")
 			b, _ := json.Marshal(map[string]any{
 				"characters":   len(chars),
 				"places":       len(places),
