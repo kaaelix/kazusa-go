@@ -57,6 +57,7 @@ var kazusaRoutes = map[string]routePolicy{
 	"send":                    {"POST", "play"},
 	"sent-picture/upload":     {"POST", "play"},
 	"sent-picture/send":       {"POST", "play"},
+	"sent-picture/describe":   {"POST", "play"},
 	"sent-picture":            {"GET", "observe"},
 	"chats/manage":            {"POST", "play"},
 	"chats/settings":          {"POST", "manage"},
@@ -97,6 +98,8 @@ var kazusaRoutes = map[string]routePolicy{
 	"general/picture/remove":  {"POST", "manage"},
 	"context/settings":        {"GET", "manage"},
 	"context/settings/save":   {"POST", "manage"},
+	"simulation/settings":     {"GET", "manage"},
+	"simulation/settings/save": {"POST", "manage"},
 	"models":                  {"GET", "manage"},
 	"model":                   {"POST", "manage"},
 	"thinking":                {"POST", "manage"},
@@ -212,10 +215,15 @@ func (s *Server) withKazusaAccess(next http.Handler) http.Handler {
 		subpath := strings.TrimPrefix(r.URL.Path, "/kazusa/")
 		pol, hasPolicy := kazusaRoutes[subpath]
 		if !hasPolicy {
-			// Fail closed for extra internal /kazusa/voice/{id}* and /kazusa/decisions routes (manage-only).
+			// Fail closed for any unregistered /kazusa/* subpath; dynamic /kazusa/voice/{id}* and /kazusa/decisions are manage-only.
 			if strings.HasPrefix(subpath, "voice/") || subpath == "decisions" {
 				pol = routePolicy{Method: r.Method, Permission: "manage"}
 				hasPolicy = true
+			} else {
+				httphelper.SendJSON(w, http.StatusForbidden, map[string]string{
+					"error": "Your access does not allow this action.",
+				})
+				return
 			}
 		}
 		if hasPolicy && r.Method != pol.Method && r.Method != http.MethodOptions {

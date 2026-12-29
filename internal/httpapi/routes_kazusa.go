@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -51,8 +52,6 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/saves", s.handleSavesGet)
 	mux.HandleFunc("POST /api/saves", s.handleSavesPost)
 	mux.HandleFunc("GET /api/setup", s.handleSetupGet)
-	mux.HandleFunc("POST /api/publish", s.handleStubAction("publish"))
-	mux.HandleFunc("POST /api/reveal", s.handleStubAction("reveal"))
 	mux.HandleFunc("POST /api/update", s.handleWorldUpdateCheck)
 }
 
@@ -278,6 +277,8 @@ func (s *Server) handleWikiSave(w http.ResponseWriter, r *http.Request) {
 		_ = s.memIndex.UpsertPage("world", page)
 	}
 	_, _, _ = world.LoadWikiDir(s.wikiDir, s.store, s.worldMap)
+	s.invalidateFullMap()
+	s.invalidateFullMemoryIndex()
 	writeJSON(w, http.StatusOK, page)
 }
 
@@ -382,7 +383,7 @@ func (s *Server) handleOwnerAuth(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if s.cfg.OwnerToken != "" && body.Token != s.cfg.OwnerToken {
+	if s.cfg.OwnerToken != "" && subtle.ConstantTimeCompare([]byte(body.Token), []byte(s.cfg.OwnerToken)) != 1 {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid token"})
 		return
 	}
@@ -396,7 +397,7 @@ func (s *Server) handleSavesGet(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"saves": []string{}})
 		return
 	}
-	var names []string
+	names := []string{}
 	for _, e := range entries {
 		if strings.HasSuffix(e.Name(), ".sqlite") {
 			names = append(names, e.Name())
@@ -414,14 +415,8 @@ func (s *Server) handleSavesPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	savesDir := filepath.Join(s.cfg.DataDir, "saves")
-	_ = os.MkdirAll(savesDir, 0o755)
 	dst := filepath.Join(savesDir, body.Name+".sqlite")
-	raw, err := os.ReadFile(s.cfg.DBPath())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	if err := os.WriteFile(dst, raw, 0o644); err != nil {
+	if err := s.store.BackupTo(dst); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -454,14 +449,4 @@ func (s *Server) handleWorldUpdateCheck(w http.ResponseWriter, _ *http.Request) 
 		"pending": report != nil,
 		"report":  report,
 	})
-}
-
-func (s *Server) handleStubAction(name string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"action": name,
-			"ok":     true,
-			"note":   "Managed natively by kazusa-go single binary.",
-		})
-	}
 }

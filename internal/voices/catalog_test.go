@@ -45,3 +45,25 @@ func TestCatalogCacheTTL(t *testing.T) {
 		t.Fatalf("expected 1 cached fetch, got calls=%d len=%d/%d", calls, len(first), len(second))
 	}
 }
+
+func TestClipCacheEviction(t *testing.T) {
+	cc := NewClipCache(t.TempDir())
+	cc.maxFiles = 2
+	cc.maxBytes = 1024
+
+	cc.Put("clip-a", "audio/mpeg", []byte("aaaa"))
+	time.Sleep(15 * time.Millisecond)
+	cc.Put("clip-b", "audio/mpeg", []byte("bbbb"))
+	time.Sleep(15 * time.Millisecond)
+	cc.Put("clip-c", "audio/mpeg", []byte("cccc"))
+
+	if _, _, ok := cc.Get("clip-a"); ok {
+		t.Fatalf("expected oldest clip-a evicted when maxFiles=2")
+	}
+	if _, _, ok := cc.Get("clip-b"); !ok {
+		t.Fatalf("expected clip-b retained")
+	}
+	if _, _, ok := cc.Get("clip-c"); !ok {
+		t.Fatalf("expected clip-c retained")
+	}
+}

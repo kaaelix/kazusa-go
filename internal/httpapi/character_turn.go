@@ -11,11 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/f1yingbanana/kazusa-go/internal/characters"
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
-	"github.com/f1yingbanana/kazusa-go/internal/desires"
-	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
@@ -24,11 +21,9 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
-	"github.com/f1yingbanana/kazusa-go/internal/schale"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
-	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
 )
 
@@ -186,283 +181,22 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 	}
 
-	st := s.skillTextLoader(charID)
-	var sys strings.Builder
-	// Match kazusa-ref context-engine.ts:207-223: load full `roleplay-conventions/SKILL.md`
-	// (picking world override like Kivotos's 87-line rules) + optional language header.
-	if !isOp {
-		if rp, ok := st.LoadBody("roleplay-conventions"); ok && rp != "" {
-			sys.WriteString(rp)
-			sys.WriteString("\n\n")
-		}
-		var gs map[string]any
-		if s.store.GetWorldJSON("general_settings", &gs) {
-			if lang, ok := gs["language"].(string); ok && strings.TrimSpace(lang) != "" {
-				if lh, ok, err := st.Maybe("kazusa-deliveries#language-header", map[string]any{"language": strings.TrimSpace(lang)}); err == nil && ok && lh != "" {
-					sys.WriteString(lh)
-					sys.WriteString("\n\n")
-				}
-			}
-		}
-	}
-	fmt.Fprintf(&sys, "You are %s.", s.actorName(charID))
-	if isGroup {
-		sys.WriteString(" Other speakers in this conversation are prefixed with [Name]. Respond naturally without repeating your own name prefix.")
-	}
-
-	charLoc := ""
-	if c, ok := s.store.GetCharacter(charID); ok {
-		charLoc = c.Location
-		if c.Prompt != "" {
-			sys.WriteString("\n\n## Persona\n")
-			sys.WriteString(c.Prompt)
-		}
-	}
 	// Use `selfID` (`core.SpeaksAs`) for wiki card & workspace when console wears a character's face (`context-engine/register.ts:306`).
 	cardID := selfID
 	if cardID == "" {
 		cardID = charID
 	}
 	outsideWorld := isOp && selfID == charID
-	var innerVoiceWho string
-	if s.wikiDir != "" {
-		if card, ok := characters.ReadCharacterCard(s.wikiDir, cardID); ok {
-			files := contextengine.ReadCharacterFiles(s.safeWorkspaceDir(cardID), card.Text)
-			if files.Identity != "" {
-				sys.WriteString("\n\n## Character Identity\n")
-				sys.WriteString(files.Identity)
-			}
-			if files.Soul != "" {
-				sys.WriteString("\n\n## Character Details\n")
-				sys.WriteString(files.Soul)
-			}
-			if voice, ok := characters.Voice(card.Page); ok {
-				innerVoiceWho = voice.Who
-				sys.WriteString("\n\n## Inner Voice\n")
-				sys.WriteString(voice.Who)
-			}
-		}
-	}
-
-	// Match OpenClaw ContextEngine.assemble() + kazusa-ref `context-engine.ts:207-223, 597-607`:
-	// 1. `staticSystem` contains ONLY invariant identity/roleplay/guidance (NEVER Sim Time/task/desires)
-	//    so provider prompt prefix caches hold across turns.
-	// 2. Dynamic context blocks are emitted as separate `user` messages in slower-to-faster order:
-	//    memory -> activities (day-stamped) -> inbox -> tail -> situation -> mind -> voice-anchor -> turn.
-	var staticRules strings.Builder
-	if isOp {
-		if selfID != charID {
-			if wornGuide, ok, err := st.Maybe("kazusa-deliveries#console-wearing", map[string]any{"operator": meta.UserName, "name": s.actorName(selfID)}); err == nil && ok && wornGuide != "" {
-				staticRules.WriteString("\n\n" + wornGuide)
-			}
-		} else {
-			if nobGuide, ok, err := st.Maybe("kazusa-deliveries#console-nobody", map[string]any{"operator": meta.UserName}); err == nil && ok && nobGuide != "" {
-				staticRules.WriteString("\n\n" + nobGuide)
-			}
-		}
-		if guide, ok, err := st.Maybe("kazusa-deliveries#console", map[string]any{"operator": meta.UserName}); err == nil && ok && guide != "" {
-			staticRules.WriteString("\n\n" + guide)
-		}
-	} else if charID == cIDs.Member && cIDs.Member != cIDs.Agent {
-		if faceTxt, ok, err := st.Maybe("kazusa-deliveries#console-face", map[string]any{"operator": meta.UserName}); err == nil && ok && faceTxt != "" {
-			staticRules.WriteString("\n\n" + faceTxt)
-		}
-	}
+	st := s.skillTextLoader(charID)
 	if !isOp {
-		var gs map[string]any
-		if s.store.GetWorldJSON("general_settings", &gs) {
-			if lang, ok := gs["language"].(string); ok && strings.TrimSpace(lang) != "" {
-				if lf, ok, err := st.Maybe("kazusa-deliveries#language-footer", map[string]any{"language": strings.TrimSpace(lang)}); err == nil && ok && lf != "" {
-					staticRules.WriteString("\n\n" + lf)
-				}
-			}
-		}
-	}
-	if staticRules.Len() > 0 {
-		sys.WriteString(staticRules.String())
-	}
-	staticSysPrompt := strings.TrimSpace(sys.String())
-
-	// Build dynamic context blocks in exact `context-engine.ts:597-607` slower-to-faster order.
-	var contextBlocks []promptSection
-
-	// 1. memory (`MEMORY.md` + Recent Memories)
-	var memParts []string
-	if ws := s.safeWorkspaceDir(selfID); ws != "" {
-		if rawMem, err := os.ReadFile(filepath.Join(ws, "MEMORY.md")); err == nil && strings.TrimSpace(string(rawMem)) != "" {
-			memParts = append(memParts, "Your lasting memories and plans\n\n"+strings.TrimSpace(string(rawMem)))
-		}
-	}
-	if mems, err := s.store.SearchMemories(selfID, "", 6); err == nil && len(mems) > 0 {
-		var memSB strings.Builder
-		memSB.WriteString("## Recent Memories")
-		for _, m := range mems {
-			fmt.Fprintf(&memSB, "\n- [%s] %s", m.Topic, m.Content)
-		}
-		memParts = append(memParts, memSB.String())
-	}
-	if len(memParts) > 0 {
-		contextBlocks = append(contextBlocks, promptSection{text: strings.Join(memParts, "\n\n"), optional: true, maxTok: 2000})
-	}
-
-	activityBlock, tailBlock, inboxBlock, episodeBlock, _ := s.buildDialogueContext(selfID, cid, userText, curSimMS)
-
-	// 2. activities (day-floored stamp matches `context-engine.ts:570-582` so prefix stays cached all day)
-	if !outsideWorld && activityBlock != "" {
-		const dayMS int64 = 24 * 60 * 60 * 1000
-		dayStamp := (curSimMS / dayMS) * dayMS
-		actHdr := "Recent Activities (16h)"
-		if h, ok, err := st.Maybe("kazusa-deliveries#activities", nil); err == nil && ok && h != "" {
-			actHdr = h
-		}
-		contextBlocks = append(contextBlocks, promptSection{
-			text:     fmt.Sprintf("[%s] %s\n\n%s", contextengine.FormatSimTime(dayStamp), actHdr, activityBlock),
-			optional: true,
-			maxTok:   1600,
-		})
-	}
-
-	// 3. inbox (`Other Chats`)
-	if !outsideWorld && inboxBlock != "" {
-		inboxHdr := "## Other Chats"
-		if h, ok, err := st.Maybe("kazusa-deliveries#inbox", nil); err == nil && ok && h != "" {
-			inboxHdr = h
-		}
-		contextBlocks = append(contextBlocks, promptSection{
-			text:     inboxHdr + "\n\n" + inboxBlock,
-			optional: true,
-			maxTok:   800,
-		})
-	}
-
-	// 4. tail (`Conversation Context` + `Earlier Episodes`)
-	if tailBlock != "" {
-		tailHdr := "## Conversation Context"
-		if h, ok, err := st.Maybe("kazusa-deliveries#chat-tail", nil); err == nil && ok && h != "" {
-			tailHdr = h
-		}
-		contextBlocks = append(contextBlocks, promptSection{
-			text:     tailHdr + "\n\n" + tailBlock,
-			optional: true,
-			maxTok:   contextengine.Dialogue.TailTokens,
-		})
-	}
-	if !outsideWorld && episodeBlock != "" {
-		contextBlocks = append(contextBlocks, promptSection{
-			text:     "## Earlier Episodes\n" + episodeBlock,
-			optional: true,
-			maxTok:   contextengine.Dialogue.EpisodeTokens,
-		})
-	}
-
-	// 5. situation (`Sim Time`, SCHALE duty, whereabouts, task, desires, states, people, operator status)
-	var sitSB strings.Builder
-	fmt.Fprintf(&sitSB, "## Situation\nSim Time: %s", contextengine.FormatSimTime(curSimMS))
-	var curTask taskman.ActiveTask
-	hereIDs := make([]string, 0, 8)
-	hereSet := map[string]bool{}
-	if !outsideWorld {
-		if s.wikiDir != "" {
-			_, spd, _ := s.world.State()
-			if ds, ok := schale.CurrentStatus(filepath.Dir(filepath.Dir(s.wikiDir)), curSimMS, spd); ok {
-				fmt.Fprintf(&sitSB, "\nSCHALE Office Duty: %s (%s)", ds.Name, ds.Shift)
-			}
-		}
-		if wb := s.whereaboutsFor(charID, charLoc, curSimMS); wb != "" {
-			fmt.Fprintf(&sitSB, "\nWhere you are: %s", wb)
-		}
-		if s.store.GetAgentJSON(charID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(curSimMS) {
-			fmt.Fprintf(&sitSB, "\nCurrent Task: %s", taskman.SummaryLine(curTask))
-			if saved := taskman.NotesOf(s.store, charID, curTask.ID); len(saved) > 0 {
-				for i := len(saved) - 1; i >= 0 && i >= len(saved)-3; i-- {
-					fmt.Fprintf(&sitSB, "\n- Task note: %s", saved[i].Text)
-				}
-			}
-		}
-		var desRec desires.DesireRecord
-		var desPtr *desires.DesireRecord
-		if s.store.GetAgentJSON(charID, "desires", &desRec) {
-			desPtr = &desRec
-		}
-		dCfg := desires.DefaultConfig()
-		dLevels := desires.LevelsAt(dCfg, desPtr, curSimMS)
-		if fl := desires.FeelingsLine(dCfg, dLevels); fl != "" {
-			sitSB.WriteString("\nHow you feel: " + fl)
-		}
-		if charLoc != "" {
-			for _, cidHere := range s.store.ListCharacterIDsAt(charLoc) {
-				if cidHere != selfID && (s.stage == nil || s.stage.IsOnstage(cidHere)) {
-					var locOther location.LocationRecord
-					if s.store.GetAgentJSON(cidHere, "location", &locOther) && locOther.Trip != nil {
-						continue
-					}
-					hereIDs = append(hereIDs, cidHere)
-					hereSet[cidHere] = true
-				}
-			}
-			if stText := s.statsSituationFor(selfID, hereIDs); stText != "" {
-				sitSB.WriteString("\n\n## Current States\n" + stText)
-			}
-			if rosterStr := s.knownPeopleRoster(selfID, curSimMS, hereSet); rosterStr != "" {
-				sitSB.WriteString("\n\n## People You Know\n" + rosterStr)
-			}
-		}
-		if skSum := strings.TrimSpace(s.characterSkillSummary(selfID)); skSum != "" {
-			sitSB.WriteString("\n\n" + skSum)
-		}
-	} else if isOp {
-		if playing := s.playingActorFor(meta.UserID); playing != nil {
-			if opTxt, ok, err := st.Maybe("kazusa-deliveries#operator-playing", map[string]any{
-				"operator":  meta.UserName,
-				"character": core.PersonLabel(playing.Name, playing.ID),
-			}); err == nil && ok && opTxt != "" {
-				sitSB.WriteString("\n\n" + opTxt)
-			}
-		} else if opTxt, ok, err := st.Maybe("kazusa-deliveries#operator-watching", map[string]any{"operator": meta.UserName}); err == nil && ok && opTxt != "" {
-			sitSB.WriteString("\n\n" + opTxt)
-		}
-	}
-	contextBlocks = append(contextBlocks, promptSection{text: sitSB.String(), optional: false, maxTok: 2600})
-
-	// 6. mind (`On Your Mind` associative recall)
-	onYourMindMaxTok := 1500
-	if s.store != nil {
-		ss := contextengine.NewSettingsStore(s.store)
-		_, eff, _ := ss.Resolve(contextengine.ContextSettings{OnYourMindTokens: 1500}, selfID)
-		if eff.OnYourMindTokens > 0 {
-			onYourMindMaxTok = eff.OnYourMindTokens
-		}
-	}
-	if oym := s.recollectOnYourMind(selfID, userText, curTask.Description, charLoc, hereIDs, curSimMS, onYourMindMaxTok); oym != "" {
-		contextBlocks = append(contextBlocks, promptSection{text: "## On Your Mind\n" + oym, optional: true, maxTok: onYourMindMaxTok})
-	}
-
-	// 7. voice-anchor + auto VoiceMoments offer (matching `context-engine.ts:456-470, 529-534, 605`)
-	if !isOp {
-		s.prepareVoiceMoment(ctx, selfID, cid, userText, curSimMS)
+		s.noteTurnStarted(charID, curSimMS)
 		defer s.ensureVoiceMoments().Over(selfID)
-		var voiceParts []string
-		if innerVoiceWho != "" {
-			if va, ok, err := st.Maybe("kazusa-deliveries#voice-anchor", map[string]any{
-				"name": s.actorName(selfID),
-				"who":  innerVoiceWho,
-			}); err == nil && ok && va != "" {
-				voiceParts = append(voiceParts, va)
-			}
-		}
-		if offer := s.ensureVoiceMoments().Offered(selfID); offer != nil && offer.To != "" {
-			if vm, ok, err := st.Maybe("kazusa-deliveries#voice-message", map[string]any{"who": offer.To}); err == nil && ok && vm != "" {
-				voiceParts = append(voiceParts, vm)
-			} else {
-				voiceParts = append(voiceParts, fmt.Sprintf("You may optionally send one voice message this turn to %s by prefixing one line with `[voice] <spoken words>`.", offer.To))
-			}
-		}
-		if len(voiceParts) > 0 {
-			contextBlocks = append(contextBlocks, promptSection{text: strings.Join(voiceParts, "\n\n"), optional: true, maxTok: 1400})
-		}
 	}
-
-	sysPrompt, msgs, maxContextToks := s.assembleOpenClawMessages(charID, staticSysPrompt, contextBlocks, userText)
+	sysPrompt, msgs, maxContextToks, curTask, charLoc := s.assembleKazusaContext(
+		ctx, charID, selfID, cardID, cid, userText, curSimMS, isOp, outsideWorld, meta, cIDs,
+	)
+	_ = curTask
+	_ = charLoc
 	if s.rt != nil {
 		ev := &runtime.HookEvent{
 			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, System: sysPrompt, Prompt: userText, Model: mdl, Provider: s.cfg.DefaultProv,
@@ -781,8 +515,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 	}
 	// Enrich tool wording from `kazusa-tools/SKILL.md` (`skill-text.ts` describeTool)
-	// including real character `{faces}` and `{stickers}` lists.
-	charMoods, charStickers := s.characterExpressionLists(charID)
+	// including worn-outfit filtered `{faces}` and `{stickers}` lists (`messaging/register.ts:681-792`).
+	charMoods, charStickers := s.characterExpressionLists(cardID)
 	facesStr := "none"
 	if len(charMoods) > 0 {
 		facesStr = strings.Join(charMoods, ", ")
@@ -791,13 +525,35 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	if len(charStickers) > 0 {
 		stickersStr = strings.Join(charStickers, ", ")
 	}
+	minDur := int(s.simulationSettings().Effective().MinActivityMinutes + 0.5)
+	if minDur < 1 {
+		minDur = 10
+	}
 	toolVals := map[string]any{
-		"minDuration": 10,
+		"minDuration": minDur,
+		"maxBubbles":  messaging.MaxBubbles,
 		"faces":       facesStr,
 		"stickers":    stickersStr,
 	}
+	var voiceOfferTo string
+	if !isOp {
+		if offer := s.ensureVoiceMoments().Offered(selfID); offer != nil {
+			voiceOfferTo = offer.To
+		}
+	}
 	for i := range tools {
 		tools[i].Description, tools[i].Parameters = st.DescribeTool(tools[i].Name, tools[i].Description, tools[i].Parameters, toolVals)
+		if tools[i].Name == "send_message" && voiceOfferTo != "" {
+			if vt, ok, err := st.Maybe("kazusa-tools#voice", map[string]any{"who": voiceOfferTo}); err == nil && ok && vt != "" {
+				if props, ok := tools[i].Parameters["properties"].(map[string]any); ok {
+					if tf, ok := props["text"].(map[string]any); ok {
+						if cur, ok := tf["description"].(string); ok && cur != "" {
+							tf["description"] = cur + "\n\n" + vt
+						}
+					}
+				}
+			}
+		}
 	}
 
 	spokeOrMessaged := false
@@ -1356,13 +1112,26 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			act, _ := args["action"].(string)
 			who := stripShown(fmt.Sprint(args["who"]))
 			noteMsg, _ := args["message"].(string)
-			noteMsg = strings.TrimSpace(noteMsg)
 			if who == "" || who == charID {
-				toolErr = fmt.Errorf("valid character ID required for who")
-			} else if !s.allRosterMap()[who] {
-				toolErr = fmt.Errorf("%q is not a valid character ID", who)
+				toolErr = fmt.Errorf("That's you.")
+			} else if s.msgSvc != nil {
+				ch, ferr := s.msgSvc.ManageFriend(charID, messaging.ManageFriendInput{
+					Action:  act,
+					Who:     who,
+					Message: noteMsg,
+				}, s.castRosterMap())
+				if ferr != nil {
+					toolErr = ferr
+				} else {
+					whoName := s.actorName(who)
+					if txt, ok, _ := s.skillTextLoader(charID).Maybe("kazusa-results#friend-"+string(ch), map[string]any{"who": whoName, "id": who}); ok && txt != "" {
+						outStr = txt
+					} else {
+						outStr = friendResultFallback(ch, whoName, who)
+					}
+				}
 			} else if s.friends == nil {
-				outStr = "ok"
+				toolErr = fmt.Errorf("This world has no friend lists.")
 			} else {
 				var ch messaging.FriendChange
 				var ferr error
@@ -1375,59 +1144,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					toolErr = ferr
 				} else {
 					s.world.Broadcast("friends", []string{charID, who}, map[string]any{"pair": []string{charID, who}})
-					// Deliver friend-request / accept / delete notice to the direct chat and wake AI recipient (`messaging/messaging.ts:994-1060`).
-					noticeText := ""
-					switch ch {
-					case messaging.FriendAskedChange:
-						noticeText = fmt.Sprintf("%s sends a friend request.", s.actorName(charID))
-						if noteMsg != "" {
-							noticeText += " " + noteMsg
-						}
-					case messaging.FriendAccepted:
-						noticeText = fmt.Sprintf("%s accepts the friend request.", s.actorName(charID))
-					case messaging.FriendDeleted:
-						noticeText = fmt.Sprintf("%s removes %s from friends.", s.actorName(charID), s.actorName(who))
-					}
-					if noticeText != "" {
-						pair := []string{charID, who}
-						if pair[0] > pair[1] {
-							pair[0], pair[1] = pair[1], pair[0]
-						}
-						dmChat := "direct:" + messaging.MessagingID(pair)
-						_, _ = s.store.AppendMessage(ts, dmChat, charID, noticeText)
-						s.world.Broadcast("message.sent", []string{charID, who}, map[string]any{
-							"chatId": dmChat,
-							"message": map[string]any{
-								"id":         fmt.Sprintf("fr-%d", time.Now().UnixNano()),
-								"senderId":   charID,
-								"senderName": s.actorName(charID),
-								"text":       noticeText,
-								"type":       "action",
-								"timestamp":  tsMS,
-							},
-						})
-						if who != meta.UserID && !strings.HasPrefix(who, "user:") && (s.stage == nil || s.stage.IsAIControlled(who)) {
-							peerSK := "agent:" + who + ":chat:direct:" + charID
-							item := perception.PendingItem{
-								ID: fmt.Sprintf("fr-%d", time.Now().UnixNano()), SessionKey: peerSK,
-								Sender: charID, SenderName: s.actorName(charID), Text: noticeText,
-								Timestamp: tsMS, OneToOne: true,
-							}
-							if s.perception != nil {
-								s.perception.Receive(who, item)
-							}
-							if s.turnQ != nil {
-								s.turnQ.enqueue(queuedStimulus{
-									chatID: dmChat, sessionKey: peerSK, charID: who,
-									planID: fmt.Sprintf("fr-%s-%d", charID, time.Now().UnixNano()),
-									senderID: charID, senderName: s.actorName(charID), text: noticeText,
-									simMS: tsMS, isGroup: false, byPlayer: false,
-									baseURL: bURL, apiKey: key, model: mdl,
-								}, s.coalesceDelayFor(who, item))
-							}
-						}
-					}
-					outStr = fmt.Sprintf("%s (%s)", ch, s.actorName(who))
+					outStr = friendResultFallback(ch, s.actorName(who), who)
 				}
 			}
 		case "manage_chat":
@@ -1987,6 +1704,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		s.perception.Thought(charID)
 	}
 	if err != nil {
+		if !isOp {
+			s.clearTurnAt(charID)
+		}
 		if s.store != nil {
 			_ = s.store.RecordUsageBucket(store.UsageBucket{
 				Date:     time.Now().UTC().Format("2006-01-02"),
@@ -2071,16 +1791,50 @@ func (s *Server) characterExpressionLists(charID string) (moods []string, sticke
 	if ws == "" {
 		return nil, nil
 	}
-	pset := scene.ReadPortraits(ws)
-	seen := make(map[string]bool)
-	for _, p := range pset.Portraits {
-		if p.Mood != "" && !seen[p.Mood] {
-			seen[p.Mood] = true
-			moods = append(moods, p.Mood)
+	worn := ""
+	if s.store != nil {
+		var stRec stats.FullRecord
+		if s.store.GetAgentJSON(charID, "stats", &stRec) {
+			if entry, ok := stRec.Own["outfit"]; ok {
+				if sv, ok := entry.Value.(string); ok {
+					worn = strings.TrimSpace(sv)
+				}
+			}
 		}
 	}
+	// Match messaging/register.ts:757-763: offer only moods of currently worn outfit (falling back to default "").
+	pset := scene.ReadPortraits(ws)
+	collectMoods := func(outfit string) []string {
+		seen := make(map[string]bool)
+		var out []string
+		for _, p := range pset.Portraits {
+			if p.Outfit == outfit && p.Mood != "" && !seen[p.Mood] {
+				seen[p.Mood] = true
+				out = append(out, p.Mood)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	moods = collectMoods(worn)
+	if len(moods) == 0 && worn != "" {
+		moods = collectMoods("")
+	}
+	if len(moods) == 0 {
+		seen := make(map[string]bool)
+		for _, p := range pset.Portraits {
+			if p.Mood != "" && !seen[p.Mood] {
+				seen[p.Mood] = true
+				moods = append(moods, p.Mood)
+			}
+		}
+		sort.Strings(moods)
+	}
+	// Match messaging/register.ts:614-616: offer only stickers of currently worn outfit via WornStickers.
 	sset := stickers.ReadStickers(ws)
-	stickerNames = append(stickerNames, sset.Order...)
+	for _, st := range stickers.WornStickers(sset, worn) {
+		stickerNames = append(stickerNames, st.Name)
+	}
 	return moods, stickerNames
 }
 
@@ -2187,4 +1941,28 @@ func clientMessageMap(lm messaging.ClientMessageView) map[string]any {
 		m["voice"] = map[string]string{"sound": lm.Voice.Sound}
 	}
 	return m
+}
+
+// friendResultFallback matches `kazusa-results#friend-*` in kazusa-ref `shared/skills/kazusa-results/SKILL.md:197-227`.
+func friendResultFallback(ch messaging.FriendChange, who, id string) string {
+	switch ch {
+	case messaging.FriendAskedChange:
+		return fmt.Sprintf("Your friend request to %s is sent.", who)
+	case messaging.FriendAccepted:
+		return fmt.Sprintf("You and %s are now friends. Message them at `chat:direct:%s`.", who, id)
+	case messaging.FriendAlreadyFriends:
+		return fmt.Sprintf("You and %s are already friends.", who)
+	case messaging.FriendAlreadyAsked:
+		return fmt.Sprintf("%s still hasn't answered your last request.", who)
+	case messaging.FriendDeleted:
+		return fmt.Sprintf("You deleted %s from your friends list.", who)
+	case messaging.FriendDeclined:
+		return fmt.Sprintf("You declined %s's friend request.", who)
+	case messaging.FriendWithdrawn:
+		return fmt.Sprintf("You cancelled your friend request to %s.", who)
+	case messaging.FriendNotFriends:
+		return fmt.Sprintf("%s isn't on your friends list.", who)
+	default:
+		return string(ch)
+	}
 }

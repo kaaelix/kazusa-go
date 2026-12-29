@@ -1180,6 +1180,19 @@ func (s *MessageStore) SentSince(sender, chatID string, since int64) int {
 	return n
 }
 
+// LinesUpTo counts messages in chatID up to and including sequence (`message-database.ts:144`, #280).
+func (s *MessageStore) LinesUpTo(chatID string, sequence int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chat, ok := s.chatNumber(s.db, chatID)
+	if !ok {
+		return 0
+	}
+	var n int
+	_ = s.db.QueryRow(`SELECT count(*) FROM messages WHERE chat = ? AND sequence <= ?`, chat, sequence).Scan(&n)
+	return n
+}
+
 func (s *MessageStore) SharedSince(participant string, since int64, prefix string) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

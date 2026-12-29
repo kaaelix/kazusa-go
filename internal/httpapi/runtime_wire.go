@@ -1544,7 +1544,7 @@ func (s *Server) taskExecContext(agentID string, simMS int64, prepare func(taskm
 			}
 			return s.currentSimMS()
 		},
-		MinDuration: 10,
+		MinDuration: s.simulationSettings().Effective().MinActivityMinutes,
 		Prepare:     prepare,
 		Company: func(fromMS, toMS int64) string {
 			if s.msgSvc == nil {

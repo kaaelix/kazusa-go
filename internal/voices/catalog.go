@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -233,10 +234,17 @@ func (c *CatalogCache) GetOrFetch(key string, fetch func() ([]VoiceModelOption, 
 	return append([]VoiceModelOption(nil), opts...)
 }
 
+const (
+	defaultClipCacheMaxBytes int64 = 256 << 20 // 256 MiB
+	defaultClipCacheMaxFiles       = 2000
+)
+
 // ClipCache stores synthesized voice clips on disk under `<stateDir>/kazusa/voice-clips`
 // (`voices/register.ts:140-141`) and supports background pre-synthesis (`voices.follow()`).
 type ClipCache struct {
 	dir      string
+	maxBytes int64
+	maxFiles int
 	mu       sync.Mutex
 	inFlight map[string]struct{}
 }
@@ -244,6 +252,8 @@ type ClipCache struct {
 func NewClipCache(dataDir string) *ClipCache {
 	return &ClipCache{
 		dir:      filepath.Join(dataDir, ".state", "kazusa", "voice-clips"),
+		maxBytes: defaultClipCacheMaxBytes,
+		maxFiles: defaultClipCacheMaxFiles,
 		inFlight: make(map[string]struct{}),
 	}
 }
@@ -287,6 +297,57 @@ func (cc *ClipCache) Put(key, contentType string, data []byte) {
 	}
 	_ = os.MkdirAll(cc.dir, 0o755)
 	_ = os.WriteFile(filepath.Join(cc.dir, key+ext), data, 0o600)
+	cc.prune()
+}
+
+func (cc *ClipCache) prune() {
+	maxBytes := cc.maxBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultClipCacheMaxBytes
+	}
+	maxFiles := cc.maxFiles
+	if maxFiles <= 0 {
+		maxFiles = defaultClipCacheMaxFiles
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	entries, err := os.ReadDir(cc.dir)
+	if err != nil {
+		return
+	}
+	type clipFile struct {
+		path  string
+		size  int64
+		mtime time.Time
+	}
+	files := make([]clipFile, 0, len(entries))
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, clipFile{
+			path:  filepath.Join(cc.dir, e.Name()),
+			size:  info.Size(),
+			mtime: info.ModTime(),
+		})
+		total += info.Size()
+	}
+	if len(files) <= maxFiles && total <= maxBytes {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].mtime.Before(files[j].mtime)
+	})
+	for i := 0; i < len(files) && (len(files)-i > maxFiles || total > maxBytes); i++ {
+		if err := os.Remove(files[i].path); err == nil {
+			total -= files[i].size
+		}
+	}
 }
 
 // PreSynthesizeAsync mirrors `voices.follow()` background clip pre-synthesis in `voices/register.ts`.

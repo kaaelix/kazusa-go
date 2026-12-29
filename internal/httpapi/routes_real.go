@@ -50,6 +50,22 @@ func (s *Server) allRosterMap() map[string]bool {
 	return roster
 }
 
+// castRosterMap returns the playable cast (excluding the system console agent),
+// matching `castOf(getConfig())` in kazusa-ref `messaging/http.ts:595,615`.
+func (s *Server) castRosterMap() map[string]bool {
+	consoleAgent := s.consoleIDs().Agent
+	roster := map[string]bool{}
+	if chars, err := s.store.ListCharacters(); err == nil {
+		for _, c := range chars {
+			if consoleAgent != "" && c.ID == consoleAgent {
+				continue
+			}
+			roster[c.ID] = true
+		}
+	}
+	return roster
+}
+
 // canonicalSendSessionKey builds a messaging.Service-valid sessionKey for sender -> chatID.
 func (s *Server) canonicalSendSessionKey(sender, chatID string) string {
 	meta := s.loadWorldMeta()
@@ -936,23 +952,33 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
-	// ---- real friends ----
+	// ---- real friends (`messaging/http.ts:588-618`) ----
 	mux.HandleFunc("GET /kazusa/friends", func(w http.ResponseWriter, r *http.Request) {
 		charID := strings.TrimSpace(r.URL.Query().Get("character"))
 		if charID == "" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing required character query parameter."})
 			return
 		}
+		castMap := s.castRosterMap()
+		var others []string
+		if castMap[charID] {
+			others = make([]string, 0, len(castMap))
+			for id := range castMap {
+				others = append(others, id)
+			}
+			sort.Strings(others)
+		}
 		if s.friends == nil {
+			friends := make([]string, 0, len(others))
+			for _, id := range others {
+				if id != charID {
+					friends = append(friends, id)
+				}
+			}
 			httphelper.SendJSON(w, http.StatusOK, messaging.FriendList{
-				Friends: []string{}, Incoming: []string{}, Outgoing: []string{},
+				Friends: friends, Incoming: []string{}, Outgoing: []string{},
 			})
 			return
-		}
-		chars, _ := s.store.ListCharacters()
-		others := make([]string, 0, len(chars))
-		for _, c := range chars {
-			others = append(others, c.ID)
 		}
 		fl := s.friends.ListOf(charID, others)
 		if fl.Friends == nil {
@@ -968,10 +994,8 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /kazusa/friends/manage", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Actor   string `json:"actor"`
-			Other   string `json:"other"`
 			Who     string `json:"who"`
-			Action  string `json:"action"` // add | delete | remove
+			Action  string `json:"action"` // add | delete
 			Message string `json:"message"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil {
@@ -980,77 +1004,44 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		}
 		target := strings.TrimSpace(body.Who)
 		if target == "" {
-			target = strings.TrimSpace(body.Other)
-		}
-		if target == "" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "who required"})
 			return
 		}
-		viewerID, isOwner := s.viewerPersonID(r)
-		actor := ""
-		if isOwner && strings.TrimSpace(body.Actor) != "" && strings.TrimSpace(body.Actor) != "owner" {
-			actor = strings.TrimSpace(body.Actor)
-		} else if pc := s.playingActorFor(viewerID); pc != nil {
-			actor = pc.ID
-		} else if isOwner {
-			actor = viewerID
-		} else {
-			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
-			return
-		}
-		if actor == target {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Cannot friend yourself."})
-			return
-		}
-		if body.Action != "" && body.Action != "add" && body.Action != "remove" && body.Action != "delete" {
+		if body.Action != "add" && body.Action != "delete" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid friend action."})
+			return
+		}
+		viewerID, _ := s.viewerPersonID(r)
+		pc := s.playingActorFor(viewerID)
+		if pc == nil {
+			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
 			return
 		}
 		var change messaging.FriendChange
 		var err error
-		if s.friends != nil {
-			if body.Action == "remove" || body.Action == "delete" {
-				change, err = s.friends.Remove(actor, target)
+		if s.msgSvc != nil {
+			change, err = s.msgSvc.ManageFriend(pc.ID, messaging.ManageFriendInput{
+				Action:  body.Action,
+				Who:     target,
+				Message: body.Message,
+			}, s.castRosterMap())
+		} else if s.friends != nil {
+			if body.Action == "delete" {
+				change, err = s.friends.Remove(pc.ID, target)
 			} else {
-				change, err = s.friends.Add(actor, target)
+				change, err = s.friends.Add(pc.ID, target)
 			}
+			if err == nil {
+				s.world.Broadcast("friends", []string{pc.ID, target}, map[string]any{"pair": []string{pc.ID, target}})
+			}
+		} else {
+			err = fmt.Errorf("This world has no friend lists.")
 		}
 		if err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		s.world.Broadcast("friends", []string{actor, target}, map[string]any{"pair": []string{actor, target}})
-		// Match messaging/messaging.ts:1038-1058: emit action notice / optional friend request message into direct chat.
-		if s.msgSvc != nil && change != "" {
-			noticeText := strings.TrimSpace(body.Message)
-			if noticeText == "" {
-				switch change {
-				case messaging.FriendAskedChange:
-					noticeText = "sent a friend request"
-				case messaging.FriendAccepted:
-					noticeText = "accepted the friend request"
-				case messaging.FriendDeleted:
-					noticeText = "removed from friends"
-				case messaging.FriendDeclined:
-					noticeText = "declined the friend request"
-				case messaging.FriendWithdrawn:
-					noticeText = "withdrew the friend request"
-				}
-			}
-			if noticeText != "" {
-				msgType := "action"
-				if strings.TrimSpace(body.Message) != "" {
-					msgType = "speech"
-				}
-				_, _ = s.msgSvc.Send(actor, s.actorName(actor), messaging.SendRequest{
-					RequestID:  fmt.Sprintf("friend-%s-%s-%d", actor, target, time.Now().UnixNano()),
-					SessionKey: fmt.Sprintf("agent:%s:chat:direct:%s", actor, target),
-					Type:       msgType,
-					Text:       noticeText,
-				}, s.allRosterMap(), true)
-			}
-		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "change": string(change)})
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"change": string(change)})
 	})
 
 	// ---- real timeline via timeline.RegisterHTTP (`timeline/http.ts`) ----
@@ -1085,6 +1076,49 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		},
 		Messages: func(win timeline.QueryWindow) []timeline.JournalEvent {
 			var out []timeline.JournalEvent
+			if s.msgStore != nil {
+				deliveries := s.msgStore.Log(messaging.LogWindow{
+					Before:  win.Before,
+					After:   win.After,
+					Limit:   win.Limit,
+					Actors:  win.Actors,
+					Without: win.Without,
+				})
+				out = make([]timeline.JournalEvent, 0, len(deliveries))
+				for _, d := range deliveries {
+					actors := make([]string, 0, len(d.Audience)+1)
+					seenAct := make(map[string]bool, len(d.Audience)+1)
+					if d.Sender != "" {
+						actors = append(actors, d.Sender)
+						seenAct[d.Sender] = true
+					}
+					for _, mem := range d.Audience {
+						if mem != "" && !seenAct[mem] {
+							seenAct[mem] = true
+							actors = append(actors, mem)
+						}
+					}
+					msgType := d.Params.Type
+					if msgType == "" {
+						msgType = "speech"
+					}
+					out = append(out, timeline.JournalEvent{
+						SimTime: float64(d.Timestamp),
+						Kind:    "message.sent",
+						Actors:  actors,
+						Payload: map[string]any{
+							"chatId":     d.ChatID,
+							"messageId":  d.ID,
+							"sequence":   d.Sequence,
+							"senderId":   d.Sender,
+							"senderName": d.SenderName,
+							"type":       msgType,
+							"preview":    d.Params.Text,
+						},
+					})
+				}
+				return out
+			}
 			if s.msgSvc != nil {
 				obs := s.msgSvc.ObserveChats(nil, messaging.ObserveSelection{})
 				for _, oc := range obs {
@@ -1094,7 +1128,18 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 						if ts == 0 && m.CreatedAt != nil {
 							ts = *m.CreatedAt
 						}
-						actors := append([]string{m.SenderID}, oc.Members...)
+						actors := make([]string, 0, len(oc.Members)+1)
+						seenAct := make(map[string]bool, len(oc.Members)+1)
+						if m.SenderID != "" {
+							actors = append(actors, m.SenderID)
+							seenAct[m.SenderID] = true
+						}
+						for _, mem := range oc.Members {
+							if mem != "" && !seenAct[mem] {
+								seenAct[mem] = true
+								actors = append(actors, mem)
+							}
+						}
 						out = append(out, timeline.JournalEvent{
 							SimTime: float64(ts),
 							Kind:    "message.sent",
@@ -1154,6 +1199,26 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			}
 			return out
 		},
+	})
+
+	// ---- simulation settings (`simulation/settings.ts`, #280) ----
+	mux.HandleFunc("GET /kazusa/simulation/settings", func(w http.ResponseWriter, _ *http.Request) {
+		httphelper.SendJSON(w, http.StatusOK, s.simulationSettings().Read())
+	})
+	mux.HandleFunc("POST /kazusa/simulation/settings/save", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Overrides perception.SimulationOverrides `json:"overrides"`
+		}
+		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+			return
+		}
+		resp, err := s.simulationSettings().Save(body.Overrides)
+		if err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		httphelper.SendJSON(w, http.StatusOK, resp)
 	})
 
 	// ---- real brain/trace reading TraceRing ----

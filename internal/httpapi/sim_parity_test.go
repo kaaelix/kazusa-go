@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/config"
-	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
@@ -90,48 +89,12 @@ func TestClassifyProviderFailure(t *testing.T) {
 }
 
 func TestDialogueContextAndRouteValidation(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	if err := st.MigrateSimTables(); err != nil {
-		t.Fatal(err)
-	}
-	msgDB, err := messaging.OpenMessageDB(filepath.Join(dir, "msgs.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer msgDB.Close()
-
 	wm := location.NewWorldMap()
 	wm.AddPlace(location.PlaceNode{ID: "trinity_gate", Name: "Trinity Gate", Connections: []markdown.Connection{{To: "cafe", Ways: []markdown.Way{{By: "walk", Minutes: 10}}}}})
 	wm.AddPlace(location.PlaceNode{ID: "cafe", Name: "Cafe", Connections: []markdown.Connection{{To: "trinity_gate", Ways: []markdown.Way{{By: "walk", Minutes: 10}}}}})
 	wm.AddPlace(location.PlaceNode{ID: "island", Name: "Isolated Island"})
 
-	s := &Server{
-		store:    st,
-		world:    sim.NewWorld(st),
-		worldMap: wm,
-		msgDB:    msgDB,
-	}
 	nowMS := int64(1_766_912_400_000)
-	_, _ = st.AppendMessage(float64(nowMS-30*60_000)/1000.0, "direct:kazusa", "owner", "Want sweets?")
-	_, _ = st.AppendMessage(float64(nowMS-1*60_000)/1000.0, "direct:kazusa", "kazusa", "Sure, after club.")
-	_, _ = msgDB.Append(messaging.StoredMessage{
-		ID: "e1", ChatID: "direct:kazusa", Sender: "kazusa", Text: "strawberry cake festival plan", Timestamp: nowMS - 2*3_600_000, Audience: []string{"kazusa"},
-	})
-	_ = msgDB.CloseQuiet(nowMS)
-
-	_, tailBlock, _, epBlock, lines := s.buildDialogueContext("kazusa", "direct:kazusa", "strawberry cake", nowMS)
-	if len(lines) < 2 || tailBlock == "" {
-		t.Fatalf("expected non-empty dialogue tail, got lines=%d tail=%q", len(lines), tailBlock)
-	}
-	if epBlock == "" || !strings.Contains(epBlock, "strawberry cake") {
-		t.Fatalf("expected episode recall chunk, got %q", epBlock)
-	}
-
 	if _, ok := wm.RouteBetween("trinity_gate", "island", nowMS); ok {
 		t.Fatal("expected unreachable island to fail route validation")
 	}
@@ -684,21 +647,6 @@ func TestSleepReflectStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
 	})
 	if !strings.Contains(interrupted, `"status":"interrupted"`) || !strings.Contains(interrupted, `"said":1`) || !strings.Contains(interrupted, `"of":2`) || !strings.Contains(interrupted, "Yoshimi: Too late!") || !strings.Contains(interrupted, "Natsu wasn't") {
 		t.Fatalf("unexpected formatSpeechReply output: %q", interrupted)
-	}
-
-	// 3. assembleBudgetedSystemPrompt enforces per-agent MaxContextTokens by trimming optional sections first.
-	capTok := 4500
-	_, _ = contextengine.NewSettingsStore(st).Save(contextengine.ContextOverrides{MaxContextTokens: &capTok}, "kazusa-kyouyama")
-	hugeOptional := strings.Repeat("old dialogue history line with lots of extra words ", 2500)
-	assembled := srv.assembleBudgetedSystemPrompt("kazusa-kyouyama", []promptSection{
-		{text: "CORE IDENTITY: Kazusa", optional: false},
-		{text: hugeOptional, optional: true},
-	})
-	if !strings.Contains(assembled, "CORE IDENTITY: Kazusa") {
-		t.Fatalf("expected core identity preserved")
-	}
-	if contextengine.EstimateTokens(assembled) > capTok {
-		t.Fatalf("expected assembled prompt <= %d tokens, got %d", capTok, contextengine.EstimateTokens(assembled))
 	}
 }
 

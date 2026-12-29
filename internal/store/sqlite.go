@@ -297,3 +297,13 @@ func (s *Store) GetWorldJSON(key string, dst any) bool {
 	}
 	return json.Unmarshal([]byte(raw), dst) == nil
 }
+
+// BackupTo writes a consistent, WAL-safe snapshot of the SQLite database using VACUUM INTO.
+func (s *Store) BackupTo(dstPath string) error {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return err
+	}
+	_ = os.Remove(dstPath)
+	_, err := s.db.Exec(`VACUUM INTO ?`, dstPath)
+	return err
+}

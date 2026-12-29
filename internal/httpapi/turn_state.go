@@ -318,6 +318,14 @@ func (s *Server) onTaskWakeFired(agentID string) {
 		go s.drainDeferredStimuliFor(agentID, t.ID)
 		s.world.Broadcast("status", []string{agentID}, map[string]any{"id": agentID, "task": t})
 		// Trigger real check-in brain turn when a task deadline fires (matching perception.deadline handoff).
+		// Respect #280 pacing: a slowed character waits until notBefore instead of running an immediate turn.
+		if notBefore, slowed := s.slowedUntil(agentID, nowMS); slowed && notBefore > nowMS {
+			if s.taskWakes != nil {
+				nb := notBefore
+				s.taskWakes.Set(agentID, &nb)
+			}
+			return
+		}
 		busy := (s.turnQ != nil && s.turnQ.isTurnActive(agentID)) || (s.slots != nil && s.slots.HasSlotOrWaiting(agentID))
 		if (s.stage == nil || s.stage.IsAIControlled(agentID)) && !busy {
 			bURL, key, mdl := s.loadLLMConfig("")
@@ -389,8 +397,15 @@ func (s *Server) runIdleSupervisorTick() []string {
 			}
 		},
 		IsThinking: func(agentID string) bool {
-			return (s.turnQ != nil && s.turnQ.isTurnActive(agentID)) ||
-				(s.slots != nil && s.slots.HasSlotOrWaiting(agentID))
+			if (s.turnQ != nil && s.turnQ.isTurnActive(agentID)) ||
+				(s.slots != nil && s.slots.HasSlotOrWaiting(agentID)) {
+				return true
+			}
+			// Match taskman/supervisor.ts:84 (#280): leave a slowed character waiting for their next turn alone.
+			if nb, slowed := s.slowedUntil(agentID, s.currentSimMS()); slowed && nb > s.currentSimMS() {
+				return true
+			}
+			return false
 		},
 		IdleWake: func(agentID string) {
 			prompt, ok := s.skillTextLoader(agentID).LoadBody("task-lifecycle")
@@ -449,23 +464,39 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 	}
 	toward := placeName(towardID)
 	chars, _ := s.store.ListCharacters()
+	// Snapshot onstage character locations once to avoid repeated SQLite reads per move.
+	onstageLocs := make(map[string]location.LocationRecord, len(chars))
+	onstageOrder := make([]string, 0, len(chars))
+	for _, c := range chars {
+		if s.stage != nil && !s.stage.IsOnstage(c.ID) {
+			continue
+		}
+		var r location.LocationRecord
+		if s.store.GetAgentJSON(c.ID, "location", &r) {
+			onstageLocs[c.ID] = r
+			onstageOrder = append(onstageOrder, c.ID)
+		} else if c.Location != "" {
+			onstageLocs[c.ID] = location.LocationRecord{PlaceID: c.Location, Since: 0}
+			onstageOrder = append(onstageOrder, c.ID)
+		}
+	}
 	occupantsAt := func(pid string) []string {
 		var out []string
-		for _, c := range chars {
-			if s.stage != nil && !s.stage.IsOnstage(c.ID) {
-				continue
-			}
-			var r location.LocationRecord
-			if s.store.GetAgentJSON(c.ID, "location", &r) {
-				p := location.PositionAt(r, at)
-				if p.Kind == "at" && p.PlaceID == pid {
-					out = append(out, c.ID)
-				}
-			} else if c.Location == pid {
-				out = append(out, c.ID)
+		for _, id := range onstageOrder {
+			p := location.PositionAt(onstageLocs[id], at)
+			if p.Kind == "at" && p.PlaceID == pid {
+				out = append(out, id)
 			}
 		}
 		return out
+	}
+	drainSet := make(map[string]bool)
+	drainOrder := make([]string, 0, 8)
+	markDrain := func(id string) {
+		if id != "" && !drainSet[id] {
+			drainSet[id] = true
+			drainOrder = append(drainOrder, id)
+		}
 	}
 	sight := func(observer, kind, subject, placeID string, when int64, between string) {
 		if s.perception == nil || observer == "" || subject == "" || observer == subject {
@@ -487,6 +518,7 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 			Timestamp:  when,
 			Foreseen:   true,
 		})
+		markDrain(observer)
 	}
 
 	count := 0
@@ -513,8 +545,8 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 			if other == who {
 				continue
 			}
-			var oRec location.LocationRecord
-			if !s.store.GetAgentJSON(other, "location", &oRec) {
+			oRec, ok := onstageLocs[other]
+			if !ok {
 				continue
 			}
 			noticed := false
@@ -530,6 +562,7 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 				continue
 			}
 			oRec.Noticed = nextNoticed
+			onstageLocs[other] = oRec
 			_ = s.store.SetAgentJSON(other, "location", oRec)
 			if huddled[other] || s.perception == nil || (s.stage != nil && !s.stage.IsAIControlled(other)) {
 				continue
@@ -546,6 +579,7 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 				Text:       txt,
 				Timestamp:  at,
 			})
+			markDrain(other)
 			count++
 		}
 		if s.msgSvc != nil {
@@ -601,23 +635,17 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 		from = cur
 	}
 	const windowMS int64 = 5 * 60_000
-	for _, c := range chars {
-		if c.ID == who || (s.stage != nil && !s.stage.IsOnstage(c.ID)) {
+	for _, id := range onstageOrder {
+		if id == who {
 			continue
 		}
-		var otherRec location.LocationRecord
-		if !s.store.GetAgentJSON(c.ID, "location", &otherRec) {
-			if c.Location == "" {
-				continue
-			}
-			otherRec = location.LocationRecord{PlaceID: c.Location, Since: 0}
-		}
+		otherRec := onstageLocs[id]
 		if current.Trip == nil && otherRec.Trip == nil {
 			continue
 		}
 		for _, cr := range location.Crossings(
 			location.ActorLocation{ID: who, Record: current},
-			location.ActorLocation{ID: c.ID, Record: otherRec},
+			location.ActorLocation{ID: id, Record: otherRec},
 			from,
 			windowMS,
 		) {
@@ -632,23 +660,13 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 			count++
 		}
 	}
-	// Trigger non-blocking drain for immediate arrival/comes/departure stimuli when clock is running.
-	if s.perception != nil && count > 0 {
-		if after != "" && after != before {
-			go func(id string) { _ = s.perception.Drain(id) }(who)
-			for _, other := range occupantsAt(after) {
-				if other != who {
-					go func(id string) { _ = s.perception.Drain(id) }(other)
-				}
+	// Drain only actors that received a stimulus, in one background goroutine.
+	if s.perception != nil && len(drainOrder) > 0 {
+		go func(ids []string) {
+			for _, id := range ids {
+				_ = s.perception.Drain(id)
 			}
-		}
-		if before != "" && before != after {
-			for _, other := range occupantsAt(before) {
-				if other != who {
-					go func(id string) { _ = s.perception.Drain(id) }(other)
-				}
-			}
-		}
+		}(drainOrder)
 	}
 	return count
 }

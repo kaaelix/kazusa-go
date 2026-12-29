@@ -1,7 +1,10 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -25,6 +28,7 @@ var defaultCapabilities = map[string]string{
 	"desires":       "live",
 	"stage":         "live",
 	"models":        "live",
+	"simulation":    "live",
 	"general":       "live",
 	"wiki":          "live",
 	"brain":         "live",
@@ -82,6 +86,29 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 	worldObj := map[string]any{
 		"title":   meta.Title,
 		"summary": meta.Summary,
+	}
+	// Match clock/http.ts:96-106: expose `world.package` ({name, version}) from world/package.json.
+	if wr := s.worldRootDir(); wr != "" {
+		if raw, err := os.ReadFile(filepath.Join(wr, "package.json")); err == nil {
+			var pkg struct {
+				Name        string `json:"name"`
+				DisplayName string `json:"displayName"`
+				Version     string `json:"version"`
+			}
+			if json.Unmarshal(raw, &pkg) == nil {
+				pkgName := strings.TrimSpace(pkg.DisplayName)
+				if pkgName == "" {
+					pkgName = strings.TrimSpace(pkg.Name)
+				}
+				if pkgName != "" {
+					pkgMap := map[string]any{"name": pkgName}
+					if pkg.Version != "" {
+						pkgMap["version"] = pkg.Version
+					}
+					worldObj["package"] = pkgMap
+				}
+			}
+		}
 	}
 	// Match clock/http.ts:105-120: only owner receives `world.console`; non-owners never see console internals.
 	if isOwner && meta.SystemAgent != "" {

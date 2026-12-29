@@ -65,6 +65,8 @@ type Server struct {
 	turns         *core.TurnTracker
 	ledger        *core.LedgerStore
 	userSettings  *core.UserSettingsStore
+	simSettings   *perception.SimulationSettingsStore
+	simSettingsMu sync.Mutex
 	taskWakes     *taskman.WakeSchedule
 	arrivalWakes  *taskman.WakeSchedule
 	fullMap       *location.FullWorldMap
@@ -160,6 +162,10 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 			case "read":
 				if ev.Read != nil {
 					s.world.Broadcast("read", ev.Audience, map[string]any{"read": ev.Read})
+				}
+			case "friends":
+				if len(ev.Members) > 0 {
+					s.world.Broadcast("friends", ev.Members, map[string]any{"pair": ev.Members})
 				}
 			}
 		})
@@ -466,7 +472,7 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		if strings.HasPrefix(r.URL.Path, "/api/") && s.cfg.OwnerToken != "" {
-			if tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); tok != s.cfg.OwnerToken {
+			if !checkBearerToken(r, s.cfg.OwnerToken) {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
 			}

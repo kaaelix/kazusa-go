@@ -308,6 +308,35 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 			return
 		}
 	}
+	fromPlayer := m.byPlayer || strings.HasPrefix(m.senderID, "user:") || strings.HasPrefix(m.senderID, "guest:")
+	if fromPlayer && !isSysAgent {
+		s.notePlayerContact(m.charID, m.simMS)
+	}
+	// Match perception/perception.ts:1973-2045 (#280): slowed characters hold non-prompt stimuli
+	// unjudged until their next paced turn, saving both decision & LLM calls.
+	if !isSysAgent && !fromPlayer {
+		if notBefore, slowed := s.slowedUntil(m.charID, m.simMS); slowed && notBefore > m.simMS {
+			_, senderSlowed := s.slowedUntil(m.senderID, m.simMS)
+			prompt := s.isHuddleOpening(m.chatID) || !senderSlowed
+			if !prompt {
+				s.saveDeferredStimulus(m.charID, persistedDeferredStimulus{
+					ChatID:      m.chatID,
+					SessionKey:  sk,
+					DeliveryIDs: m.deliveryIDs,
+					SenderID:    m.senderID,
+					SenderName:  m.senderName,
+					Text:        m.text,
+					SimMS:       m.simMS,
+					DueSimMS:    notBefore,
+					IsGroup:     m.isGroup,
+					ByPlayer:    m.byPlayer,
+				})
+				m.sessionKey = sk
+				s.scheduleDeferredWake(m, notBefore-m.simMS)
+				return
+			}
+		}
+	}
 	// Match perception/perception.ts:1543-1545 & 1703-1706:
 	// systemAgent (e.g. ARONA) bypasses attention decision rubric & HoldBack completely.
 	if s.perception != nil && !isSysAgent {
@@ -623,223 +652,4 @@ func (s *Server) drainAllDeferredStimuli() {
 	for _, id := range s.store.ListAgentIDs("deferred_stimuli") {
 		s.drainDeferredStimuliFor(id, "")
 	}
-}
-
-// buildDialogueContext formats activity ledger, gap-stamped chat tail, inbox rows,
-// and earlier episode chunks using kazusa-ref `context-engine/config.ts` DIALOGUE constants.
-func (s *Server) buildDialogueContext(charID, activeChatID, userText string, curSimMS int64) (activityBlock, tailBlock, inboxBlock, episodeBlock string, tailLines []contextengine.RecordLine) {
-	d := contextengine.Dialogue
-	actCutoff := contextengine.LedgerCutoff(curSimMS, d.ActivityHours, d.ActivityGridHours)
-	wordsFrom := contextengine.LedgerCutoff(curSimMS, d.ActivityWordsHours, d.ActivityGridHours)
-
-	// 1. Activity ledger (16h floored to 4h grid via core.LedgerStore) + active task notes via taskman.NotesOf & NotesWithin.
-	var actRecs []contextengine.RecordLine
-	if s.ledger != nil {
-		for _, lr := range s.ledger.ReadRows(charID, "tasks", actCutoff, 60) {
-			actRecs = append(actRecs, contextengine.RecordLine{
-				SessionKey: lr.SessionKey,
-				Timestamp:  lr.Timestamp,
-				Text:       lr.Text,
-			})
-		}
-	}
-	var curTask taskman.ActiveTask
-	if s.store.GetAgentJSON(charID, "task", &curTask) && curTask.ID != "" && curTask.StartedAtMS >= actCutoff {
-		txt := taskman.SummaryLine(curTask)
-		saved := taskman.NotesOf(s.store, charID, curTask.ID)
-		picked := taskman.NotesWithin(saved, d.NotesTokens, func(n taskman.TurnNote) int {
-			return contextengine.EstimateTokens(n.Text)
-		})
-		if len(picked) > 0 {
-			var noteLines []string
-			for _, n := range picked {
-				noteLines = append(noteLines, "- "+strings.TrimSpace(n.Text))
-			}
-			txt += "\n" + strings.Join(noteLines, "\n")
-		}
-		actRecs = append(actRecs, contextengine.RecordLine{
-			SessionKey: "agent:" + charID + ":tasks",
-			Timestamp:  curTask.StartedAtMS,
-			Text:       txt,
-		})
-	}
-	if len(actRecs) > 0 {
-		activityBlock, _ = contextengine.RenderLedgerRecords(actRecs, curSimMS, actCutoff, d.TailChatTokens, d.ActivityTrimTo, nil, wordsFrom, nil)
-	}
-	// Include in-person company & huddles via messaging.Service (`context-engine/register.ts:363-393`).
-	if s.msgSvc != nil && curTask.ID != "" {
-		if comp := s.msgSvc.Company(charID, curTask.StartedAtMS, curSimMS); len(comp) > 0 {
-			var names []string
-			for _, cp := range comp {
-				names = append(names, s.actorName(cp.ID))
-			}
-			activityBlock += "\nWith you during this activity: " + strings.Join(names, ", ")
-		}
-	}
-
-	// 2. Chat tail within TailMinutes=60 & TailChatTokens=2000 (including active huddles & talkedInPerson).
-	tailCutoff := curSimMS - int64(d.TailMinutes)*60_000
-	shownText := make(map[string]bool)
-	if s.msgSvc != nil {
-		sk := s.canonicalSendSessionKey(charID, activeChatID)
-		tailKeys := []string{sk}
-		for _, hk := range s.msgSvc.Huddles(charID, true) {
-			tailKeys = append(tailKeys, hk)
-		}
-		for _, tk := range s.msgSvc.TalkedInPerson(charID, curSimMS-int64(d.TailOtherChatsMinutes)*60_000) {
-			tailKeys = append(tailKeys, tk)
-		}
-		lines := s.msgSvc.RecentLines(charID, tailKeys, curSimMS, nil, messaging.TailShape{
-			ClosedChunks: d.TailClosedChunks,
-			Minutes:      int64(d.TailMinutes),
-			MaxTokens:    d.TailChatTokens,
-		})
-		for _, cl := range lines {
-			shownText[strings.TrimSpace(cl.Text)] = true
-			tailLines = append(tailLines, contextengine.RecordLine{
-				SessionKey: cl.SessionKey,
-				Timestamp:  cl.Timestamp,
-				Sender:     cl.Sender,
-				SenderName: cl.SenderName,
-				Text:       cl.Text,
-			})
-		}
-	}
-	if len(tailLines) == 0 {
-		rawHist, _ := s.store.RecentMessages(activeChatID, 30)
-		for i := len(rawHist) - 1; i >= 0; i-- {
-			h := rawHist[i]
-			tsMS := int64(h.SimTime * 1000)
-			if tsMS > 0 && tsMS < tailCutoff && len(tailLines) >= 6 {
-				continue
-			}
-			shownText[strings.TrimSpace(h.Content)] = true
-			tailLines = append(tailLines, contextengine.RecordLine{
-				SessionKey: "agent:" + charID + ":chat:" + activeChatID,
-				Timestamp:  tsMS,
-				Sender:     h.ActorID,
-				SenderName: s.actorName(h.ActorID),
-				Text:       h.Content,
-			})
-		}
-	}
-	if len(tailLines) > 0 {
-		tailBlock, _ = contextengine.RenderLedgerRecords(tailLines, curSimMS, 0, d.TailTokens, d.ActivityTrimTo, nil, 0, nil)
-	}
-
-	// 3. Other chats / Inbox via messaging.Service.Inbox (`InboxRows=8`, `InboxHours=16`, `InboxOwnHours=1`).
-	inboxCutoff := curSimMS - int64(d.InboxHours)*3_600_000
-	ownCutoff := curSimMS - int64(d.InboxOwnHours)*3_600_000
-	var inboxLines []string
-	if s.msgSvc != nil {
-		for _, row := range s.msgSvc.Inbox(charID, inboxCutoff, ownCutoff) {
-			if len(inboxLines) >= d.InboxRows {
-				break
-			}
-			addr := row.SessionKey
-			if _, after, ok := strings.Cut(addr, ":chat:"); ok && after != "" {
-				addr = "chat:" + after
-			}
-			names := make([]string, 0, len(row.Others))
-			for _, oid := range row.Others {
-				names = append(names, s.actorName(oid))
-			}
-			label := strings.TrimSpace(row.Title)
-			switch {
-			case label != "" && len(names) > 0:
-				label = fmt.Sprintf("%s (%s, %s)", label, strings.Join(names, ", "), addr)
-			case label != "":
-				label = fmt.Sprintf("%s (%s)", label, addr)
-			case len(names) > 0:
-				label = fmt.Sprintf("%s (%s)", strings.Join(names, ", "), addr)
-			default:
-				label = addr
-			}
-			badge := ""
-			if row.Unread > 0 {
-				badge = fmt.Sprintf(" [%d unread, unreplied]", row.Unread)
-			} else if row.Last.Sender != charID {
-				badge = " (unreplied)"
-			}
-			clip := contextengine.ClipLine(row.Last.Text, d.InboxLineTokens)
-			inboxLines = append(inboxLines, fmt.Sprintf("- %s%s [%s] %s: %s", label, badge, contextengine.FormatClock(row.Last.Timestamp, curSimMS), row.Last.SenderName, clip))
-		}
-	}
-	if len(inboxLines) == 0 {
-		chatsMu.Lock()
-		allChats := s.loadChats()
-		chatsMu.Unlock()
-		for _, ch := range allChats {
-			if ch.ID == activeChatID || len(inboxLines) >= d.InboxRows {
-				continue
-			}
-			last, _ := s.store.RecentMessages(ch.ID, 1)
-			if len(last) == 0 {
-				continue
-			}
-			m := last[0]
-			tsMS := int64(m.SimTime * 1000)
-			cutoff := inboxCutoff
-			if m.ActorID == charID {
-				cutoff = ownCutoff
-			}
-			if tsMS > 0 && tsMS < cutoff {
-				continue
-			}
-			clip := contextengine.ClipLine(m.Content, d.InboxLineTokens)
-			inboxLines = append(inboxLines, fmt.Sprintf("- %s (%s): %s: %s", ch.Name, contextengine.FormatClock(tsMS, curSimMS), s.actorName(m.ActorID), clip))
-		}
-	}
-	inboxBlock = strings.Join(inboxLines, "\n")
-
-	// 4. Earlier episodes via messaging.Service.Episodes + MessageDB FTS5 chunks (`EpisodeHours=72`, `EpisodeCount=4`, `EpisodeTokens=1200`).
-	if s.msgSvc != nil && strings.TrimSpace(userText) != "" {
-		maxEp := d.EpisodeCount
-		eps := s.msgSvc.Episodes(charID, messaging.EpisodeSearchQuery{
-			Texts:   []string{userText},
-			Recency: &messaging.EpisodeRecency{Now: curSimMS, Since: curSimMS - int64(d.EpisodeHours)*3_600_000},
-			Limits:  &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
-		}, d.EpisodeTokens)
-		var epParts []string
-		for _, ep := range eps {
-			var ls []string
-			for _, ln := range ep.Lines {
-				if t := strings.TrimSpace(ln.Text); t != "" && !shownText[t] {
-					ls = append(ls, fmt.Sprintf("%s: %s", ln.SenderName, t))
-				}
-			}
-			if len(ls) > 0 {
-				epParts = append(epParts, fmt.Sprintf("[%s]\n%s", ep.ChatID, strings.Join(ls, "\n")))
-			}
-		}
-		episodeBlock = strings.Join(epParts, "\n\n")
-	}
-	if episodeBlock == "" && s.msgDB != nil && strings.TrimSpace(userText) != "" {
-		_ = s.msgDB.CloseQuiet(curSimMS)
-		epCutoff := curSimMS - int64(d.EpisodeHours)*3_600_000
-		if found, err := s.msgDB.SearchChunks(userText, charID, d.EpisodeCount*2); err == nil && len(found) > 0 {
-			var epParts []string
-			spent := 0
-			for _, fc := range found {
-				if fc.Chunk.LastAt > 0 && fc.Chunk.LastAt < epCutoff {
-					continue
-				}
-				txt := strings.TrimSpace(fc.Chunk.Text)
-				if txt == "" || shownText[txt] {
-					continue
-				}
-				tok := contextengine.EstimateTokens(txt)
-				if spent+tok > d.EpisodeTokens {
-					break
-				}
-				spent += tok
-				epParts = append(epParts, fmt.Sprintf("[%s %s]\n%s", fc.Chunk.ChatID, contextengine.FormatClock(fc.Chunk.FirstAt, curSimMS), txt))
-				if len(epParts) >= d.EpisodeCount {
-					break
-				}
-			}
-			episodeBlock = strings.Join(epParts, "\n\n")
-		}
-	}
-	return activityBlock, tailBlock, inboxBlock, episodeBlock, tailLines
 }

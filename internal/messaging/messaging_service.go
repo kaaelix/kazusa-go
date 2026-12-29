@@ -560,6 +560,130 @@ func (m *Service) requireFriends(sender string, others []string) error {
 	return nil
 }
 
+// ManageFriendInput mirrors MANAGE_FRIEND in kazusa-ref `messaging/messaging.ts:994-1060`.
+type ManageFriendInput struct {
+	Action  string // "add" | "delete"
+	Who     string
+	Message string
+}
+
+// ManageFriend adds or removes a friend and writes the corresponding shared or private notice
+// into messaging_v4.sqlite, matching kazusa-ref `messaging/messaging.ts:994-1060` 1:1.
+func (m *Service) ManageFriend(agentID string, in ManageFriendInput, roster map[string]bool) (FriendChange, error) {
+	if m.deps.Friends == nil {
+		return "", errors.New("This world has no friend lists.")
+	}
+	who := strings.TrimSpace(in.Who)
+	if who == "" {
+		return "", errors.New("who required")
+	}
+	if who == agentID {
+		return "", errors.New("That's you.")
+	}
+	act := strings.TrimSpace(in.Action)
+	if act == "remove" {
+		act = "delete"
+	}
+	if act != "add" && act != "delete" {
+		return "", errors.New("Invalid friend action.")
+	}
+
+	members := []string{agentID, who}
+	sort.Strings(members)
+
+	words := strings.Join(strings.Fields(in.Message), " ")
+	words = strings.ReplaceAll(words, `"`, `'`)
+	if r := []rune(words); len(r) > 200 {
+		words = string(r[:200])
+	}
+	saying := ""
+	if words != "" {
+		saying = `: "` + words + `"`
+	}
+	name := m.nameOf(who)
+	told := map[FriendChange]string{
+		FriendAskedChange: "sends a friend request" + saying,
+		FriendAccepted:    "accepts the friend request" + saying,
+		FriendDeleted:     "deletes " + name + " as a friend",
+		FriendDeclined:    "turns down " + name + "'s friend request",
+		FriendWithdrawn:   "takes back the friend request to " + name,
+	}
+
+	m.mu.Lock()
+	if err := m.validateMembersLocked(members, roster); err != nil {
+		m.mu.Unlock()
+		return "", err
+	}
+	var events []MessagingEvent
+	var noticeDel MessageDelivery
+	tell := func(ch FriendChange) error {
+		text, ok := told[ch]
+		if !ok || text == "" {
+			return nil
+		}
+		shared := ch == FriendAskedChange || ch == FriendAccepted
+		id := "direct:" + MessagingID(members)
+		chat, exists := m.chats[id]
+		if !exists {
+			// A new empty chat in the other's list would give away a decline/delete/withdraw.
+			if !shared {
+				return nil
+			}
+			chat = ChatConversation{
+				ID:      id,
+				Kind:    "direct",
+				Members: members,
+			}
+			if ce := m.saveChatLocked(chat); ce != nil {
+				events = append(events, *ce)
+			}
+		}
+		var only []string
+		if !shared {
+			only = []string{agentID}
+		}
+		del, evs, err := m.tellLocked(chat, agentID, []string{"friend", uuid.NewString()}, text, only)
+		if err != nil {
+			return err
+		}
+		noticeDel = del
+		events = append(events, evs...)
+		return nil
+	}
+
+	var ch FriendChange
+	var err error
+	if act == "add" {
+		ch, err = m.deps.Friends.AddWithTell(agentID, who, tell)
+	} else {
+		ch, err = m.deps.Friends.RemoveWithTell(agentID, who, tell)
+	}
+	m.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+
+	for _, ev := range events {
+		m.emit(ev)
+	}
+	if m.deps.OnReceive != nil && noticeDel.ID != "" {
+		for _, c := range noticeDel.Copies {
+			if c.Role == "user" {
+				m.deps.OnReceive(c.AgentID, perception.Stimulus{
+					MessageID:  noticeDel.ID,
+					SessionKey: c.SessionKey,
+					Sender:     noticeDel.Sender,
+					Text:       HeardAsParams(noticeDel.Params),
+					Timestamp:  noticeDel.Timestamp,
+					OneToOne:   true,
+				})
+			}
+		}
+	}
+	m.emit(MessagingEvent{Type: "friends", Members: []string{agentID, who}})
+	return ch, nil
+}
+
 func (m *Service) CreateOpenGroup(title string) (string, error) {
 	named := strings.TrimSpace(title)
 	if named == "" {

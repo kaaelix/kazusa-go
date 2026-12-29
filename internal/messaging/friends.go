@@ -105,36 +105,53 @@ func (f *FriendsManager) save(a, b string, p Friendship) error {
 }
 
 func (f *FriendsManager) Add(actor, other string) (FriendChange, error) {
+	return f.AddWithTell(actor, other, nil)
+}
+
+func (f *FriendsManager) AddWithTell(actor, other string, tell func(FriendChange) error) (FriendChange, error) {
 	p := f.Between(actor, other)
 	if p.Friends {
 		return FriendAlreadyFriends, nil
 	}
 	if p.Asked != nil && p.Asked.By == other {
-		return FriendAccepted, f.save(actor, other, Friendship{Friends: true})
+		return f.change(actor, other, FriendAccepted, Friendship{Friends: true}, tell)
 	}
 	if p.Asked != nil {
 		return FriendAlreadyAsked, nil
 	}
-	return FriendAskedChange, f.save(actor, other, Friendship{Friends: false, Asked: &FriendAsked{By: actor}})
+	return f.change(actor, other, FriendAskedChange, Friendship{Friends: false, Asked: &FriendAsked{By: actor}}, tell)
 }
 
 func (f *FriendsManager) Remove(actor, other string) (FriendChange, error) {
+	return f.RemoveWithTell(actor, other, nil)
+}
+
+func (f *FriendsManager) RemoveWithTell(actor, other string, tell func(FriendChange) error) (FriendChange, error) {
 	p := f.Between(actor, other)
 	if p.Friends {
-		return FriendDeleted, f.save(actor, other, Friendship{Friends: false, EndedBy: actor})
+		return f.change(actor, other, FriendDeleted, Friendship{Friends: false, EndedBy: actor}, tell)
 	}
 	if p.Asked == nil {
 		return FriendNotFriends, nil
 	}
 	if p.Asked.By != other {
-		return FriendWithdrawn, f.save(actor, other, Friendship{Friends: false})
+		return f.change(actor, other, FriendWithdrawn, Friendship{Friends: false}, tell)
 	}
 	if p.Asked.Declined {
 		return FriendNotFriends, nil
 	}
 	asked := *p.Asked
 	asked.Declined = true
-	return FriendDeclined, f.save(actor, other, Friendship{Friends: false, Asked: &asked})
+	return f.change(actor, other, FriendDeclined, Friendship{Friends: false, Asked: &asked}, tell)
+}
+
+func (f *FriendsManager) change(a, b string, ch FriendChange, pair Friendship, tell func(FriendChange) error) (FriendChange, error) {
+	if tell != nil {
+		if err := tell(ch); err != nil {
+			return "", err
+		}
+	}
+	return ch, f.save(a, b, pair)
 }
 
 func (f *FriendsManager) ListOf(id string, others []string) FriendList {

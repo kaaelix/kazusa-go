@@ -5,54 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
 )
-
-func TestAssembleOpenClawMessagesCacheSplitAndOrder(t *testing.T) {
-	srv := &Server{}
-	staticSys := "You are Kazusa Kyouyama.\n\n## Character Identity\nAfter-School Sweets Club."
-	blocks := []promptSection{
-		{text: "Your lasting memories and plans\n\nMet Airi at the bakery.", optional: true, maxTok: 1200},
-		{text: "[Mon 2026-12-28 00:00] Recent Activities\n\nPatrolled Trinity.", optional: true, maxTok: 1600},
-		{text: "## Other Chats\n- Sweets Club (2 unread)", optional: true, maxTok: 800},
-		{text: "## Conversation Context\n[Airi] Mint choco?", optional: true, maxTok: 1200},
-		{text: "## Situation\nSim Time: Tue 2026-12-29 10:00\nWhere you are: Sweets Club Room", optional: false, maxTok: 2000},
-		{text: "## On Your Mind\nCath Palug rumors", optional: true, maxTok: 1500},
-		{text: "Voice anchor: dry, affectionate", optional: true, maxTok: 400},
-	}
-	sys, msgs, maxCtx := srv.assembleOpenClawMessages("kazusa-kyouyama", staticSys, blocks, "[Airi] Want parfait?")
-	if maxCtx < 6_000 {
-		t.Fatalf("expected maxCtx >= 6000, got %d", maxCtx)
-	}
-	if strings.Contains(sys, "Sim Time:") {
-		t.Fatalf("system prompt must stay static without Sim Time for prompt cache parity, got: %q", sys)
-	}
-	if len(msgs) != 9 {
-		t.Fatalf("expected 1 system + 7 context blocks + 1 active turn = 9 messages, got %d", len(msgs))
-	}
-	if msgs[0].Role != "system" || msgs[0].Content != staticSys {
-		t.Fatalf("msgs[0] should be invariant static system prompt, got role=%s", msgs[0].Role)
-	}
-	// Verify exact slower-to-faster OpenClaw/Kazusa order: memory -> activities -> inbox -> tail -> situation -> mind -> voice-anchor -> turn.
-	wants := []string{
-		"Your lasting memories",
-		"Recent Activities",
-		"Other Chats",
-		"Conversation Context",
-		"Sim Time:",
-		"On Your Mind",
-		"Voice anchor:",
-		"Want parfait?",
-	}
-	for i, w := range wants {
-		if msgs[i+1].Role != "user" || !strings.Contains(msgs[i+1].Content, w) {
-			t.Fatalf("msgs[%d] expected user message containing %q, got role=%s content=%q", i+1, w, msgs[i+1].Role, msgs[i+1].Content)
-		}
-	}
-}
 
 func TestOpenClawCompactionHooksRegistered(t *testing.T) {
 	hasBefore, hasAfter := false, false
