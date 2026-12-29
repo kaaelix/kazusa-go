@@ -806,7 +806,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					if s.perception != nil {
 						s.perception.Receive(charID, item)
 					}
-					isSys := meta.SystemAgent != "" && charID == meta.SystemAgent
+					isSys := s.isConsoleTurn(charID, cid, sk)
 					if s.stage != nil && !s.stage.IsAIControlled(charID) && !isSys {
 						continue
 					}

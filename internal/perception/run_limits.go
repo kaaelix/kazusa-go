@@ -2,6 +2,7 @@ package perception
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +62,7 @@ type BrainRun struct {
 	Slept      bool
 	Aborted    bool
 	AbortWhy   string
-	cancel     context.CancelFunc
+	cancel     context.CancelCauseFunc
 	timer      *time.Timer
 }
 
@@ -113,11 +114,30 @@ func runCallingID(runID string) string {
 }
 
 func (rl *RunLimiter) Begin(parent context.Context, agentID, runID string) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(parent)
+	return rl.BeginWithMode(parent, agentID, runID, rl.isSysFn(agentID))
+}
+
+// BeginWithMode starts tracking a brain run with explicit console vs character limits
+// so a cast character wearing the console face (e.g. ARONA) gets normal character limits
+// during in-world turns and console limits only in operator chats.
+func (rl *RunLimiter) BeginWithMode(parent context.Context, agentID, runID string, isConsole bool) (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(parent)
+	limits := RunLimits{
+		MaxModelCalls:      rl.cfg.MaxModelCalls,
+		MaxToolCalls:       rl.cfg.MaxToolCalls,
+		MaxThinkingSeconds: rl.cfg.MaxThinkingSeconds,
+	}
+	if isConsole {
+		limits = RunLimits{
+			MaxModelCalls:      rl.cfg.SystemAgent.MaxModelCalls,
+			MaxToolCalls:       rl.cfg.SystemAgent.MaxToolCalls,
+			MaxThinkingSeconds: rl.cfg.SystemAgent.MaxThinkingSeconds,
+		}
+	}
 	state := &BrainRun{
 		AgentID:  agentID,
 		RunID:    runID,
-		Limits:   rl.LimitsFor(agentID),
+		Limits:   limits,
 		Thinking: make(map[string]time.Time),
 		Models:   make(map[string]bool),
 		Tools:    make(map[string]bool),
@@ -127,7 +147,7 @@ func (rl *RunLimiter) Begin(parent context.Context, agentID, runID string) (cont
 	rl.runs[runID] = state
 	rl.order = append(rl.order, runID)
 	rl.owners["agent:"+agentID+":brain"] = runID
-	if rl.played(agentID) {
+	if !isConsole && rl.played(agentID) {
 		rl.expireLocked(state, "a person plays them")
 	}
 	rl.mu.Unlock()
@@ -148,6 +168,17 @@ func (rl *RunLimiter) Begin(parent context.Context, agentID, runID string) (cont
 	return ctx, dispose
 }
 
+// AbortReason reports whether RunLimiter stopped runID and why.
+func (rl *RunLimiter) AbortReason(runID string) (string, bool) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	run := rl.runs[runCallingID(runID)]
+	if run == nil || !run.Aborted {
+		return "", false
+	}
+	return run.AbortWhy, true
+}
+
 func (rl *RunLimiter) thinkingMSLocked(run *BrainRun) int64 {
 	ms := run.ThoughtMS
 	for _, start := range run.Thinking {
@@ -165,7 +196,7 @@ func (rl *RunLimiter) expireLocked(run *BrainRun, reason string) {
 	if run.timer != nil {
 		run.timer.Stop()
 	}
-	run.cancel()
+	run.cancel(fmt.Errorf("Brain run limit: %s", reason))
 }
 
 func (rl *RunLimiter) armExpiryLocked(run *BrainRun) {
@@ -239,6 +270,10 @@ func (rl *RunLimiter) OnModelStart(runID, callID string) {
 		return
 	}
 	run.Models[callID] = true
+	if run.ThoughtMS >= int64(run.Limits.MaxThinkingSeconds)*1000 {
+		rl.expireLocked(run, itoa64(int64(run.Limits.MaxThinkingSeconds))+"s of thinking")
+		return
+	}
 	run.Thinking[callID] = time.Now()
 	rl.armExpiryLocked(run)
 	if len(run.Models) > run.Limits.MaxModelCalls {
@@ -259,9 +294,6 @@ func (rl *RunLimiter) OnModelEnd(runID, callID string, durationMS int64) {
 	delete(run.Thinking, callID)
 	run.ThoughtMS += durationMS
 	rl.armExpiryLocked(run)
-	if run.ThoughtMS >= int64(run.Limits.MaxThinkingSeconds)*1000 {
-		rl.expireLocked(run, itoa64(int64(run.Limits.MaxThinkingSeconds))+"s of thinking")
-	}
 }
 
 // CheckToolCall mirrors `before_tool_call` in kazusa-ref `perception/run-limits.ts`.

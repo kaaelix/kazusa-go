@@ -87,9 +87,11 @@ func sanitizeNoteSlug(topic string) string {
 func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl string, curSimMS int64, isGroup bool, isPlayer bool) {
 	meta := s.loadWorldMeta()
 	cIDs := s.consoleIDs()
-	isOp := charID == cIDs.Agent || core.SpeaksAs(cIDs, charID) != charID
-	selfID := core.SpeaksAs(cIDs, charID)
-	_ = selfID
+	isOp := s.isConsoleTurn(charID, cid, "")
+	selfID := charID
+	if isOp {
+		selfID = core.SpeaksAs(cIDs, charID)
+	}
 
 	// Read exact limits from perception.DefaultConfig() (matching kazusa-ref perception/types.ts).
 	pCfg := perception.DefaultConfig()
@@ -154,7 +156,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	defer cancel()
 	if s.limiter != nil {
 		var endLimit func()
-		ctx, endLimit = s.limiter.Begin(ctx, charID, reqID)
+		ctx, endLimit = s.limiter.BeginWithMode(ctx, charID, reqID, isOp)
 		defer endLimit()
 	}
 
@@ -796,6 +798,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						outStr = formatSpeechReply(speechRes)
 					} else {
 						outStr = `{"status":"delivered"}`
+					}
+					if isOp && speechRes.Status == "delivered" {
+						outStr = `{"status":"delivered","note":"Delivered to the operator. Only call another tool if you still have work to do; otherwise finish your turn with plain text (no tool call)."}`
 					}
 					// Wake recipient(s) using canonical chat members & recipient-perspective sessionKey
 					// (1:1 with kazusa-ref `messaging/messaging.ts:3475-3490` notifyCopy).
@@ -1658,6 +1663,10 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 	}
 	llmStart := time.Now()
+	consecutiveConsoleSends := 0
+	isIntentionalAbort := func(why string) bool {
+		return why == "a person plays them" || why == "a person took them over" || why == "aborted by owner" || why == "deleted"
+	}
 	compactCfg := providers.CompactionConfig{
 		ContextWindowTokens: maxContextToks,
 		ReserveTokens:       2048,
@@ -1689,19 +1698,72 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			if s.limiter != nil && promptToks > 0 && maxContextToks > 0 {
 				s.limiter.NoteContextUse(reqID, promptToks, maxContextToks)
 			}
+			reportedErr := callErr
+			if callErr != nil && s.limiter != nil {
+				if why, aborted := s.limiter.AbortReason(reqID); aborted {
+					if isIntentionalAbort(why) || spokeOrMessaged {
+						reportedErr = nil
+					} else {
+						reportedErr = fmt.Errorf("Brain run limit: %s", why)
+					}
+				}
+			}
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookModelCallEnded, &runtime.HookEvent{
 					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv,
-					PromptTok: promptToks, CompTok: compToks, Err: callErr,
+					PromptTok: promptToks, CompTok: compToks, Err: reportedErr,
 					Meta: map[string]any{"callId": fmt.Sprintf("%s:%d", reqID, turn), "durationMs": durMS},
 				})
 			}
+		},
+		StopAfterTurn: func(_ int, toolNames []string) bool {
+			if !isOp || len(toolNames) == 0 {
+				return false
+			}
+			allSend := true
+			for _, tn := range toolNames {
+				if tn != "send_message" {
+					allSend = false
+					break
+				}
+			}
+			if allSend {
+				consecutiveConsoleSends++
+				// Hard circuit-breaker: if console already delivered and calls send_message again
+				// in consecutive rounds with no other tool work, stop instead of looping 500x.
+				if spokeOrMessaged && consecutiveConsoleSends >= 2 {
+					return true
+				}
+			} else {
+				consecutiveConsoleSends = 0
+			}
+			return false
 		},
 	}
 	tres, err := s.llm.ChatWithToolsCompacting(ctx, bURL, key, mdl, msgs, tools, execTool, 512, maxModelCalls, thinkingLevel, compactCfg)
 	llmDurMS := time.Since(llmStart).Milliseconds()
 	if s.perception != nil {
 		s.perception.Thought(charID)
+	}
+	if err != nil && s.limiter != nil {
+		if why, aborted := s.limiter.AbortReason(reqID); aborted {
+			if isIntentionalAbort(why) {
+				if s.rt != nil {
+					s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, &runtime.HookEvent{
+						AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv, Prompt: userText, Cancel: true,
+						Meta: map[string]any{"durationMs": llmDurMS, "abortReason": why},
+					})
+				}
+				return
+			}
+			// If the character already performed tool actions (e.g. start_task / speak) before hitting
+			// the thinking limit during wrap-up, finish cleanly instead of failing the turn.
+			if len(tres.ToolCalls) > 0 || spokeOrMessaged {
+				err = nil
+			} else {
+				err = fmt.Errorf("Brain run limit: %s", why)
+			}
+		}
 	}
 	if err != nil {
 		if !isOp {

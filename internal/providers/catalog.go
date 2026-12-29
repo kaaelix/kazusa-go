@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -58,12 +59,91 @@ func NewClient(_ int) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConns = 256
 	tr.MaxIdleConnsPerHost = 256
+	// Keep idle sockets shorter than typical reverse-proxy keep-alive timeouts so POSTs don't hit stale EOF.
+	tr.IdleConnTimeout = 15 * time.Second
 	return &Client{
 		http: &http.Client{
-			Timeout:   180 * time.Second,
+			// Per-request deadlines are governed by ctx (RunLimiter / caller timeout).
+			Timeout:   0,
 			Transport: tr,
 		},
 	}
+}
+
+func isRetryableTransportErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "eof") ||
+		strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "use of closed network connection")
+}
+
+func isRetryableHTTPStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+}
+
+func (c *Client) doPostJSONWithRetry(ctx context.Context, endpoint, apiKey string, body []byte) (int, []byte, error) {
+	backoffs := []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+	var lastStatus int
+	var lastRaw []byte
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		resp, err := c.http.Do(req)
+		if err != nil {
+			lastErr = err
+			if attempt < len(backoffs) && isRetryableTransportErr(ctx, err) {
+				select {
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				case <-time.After(backoffs[attempt]):
+					continue
+				}
+			}
+			return 0, nil, err
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			if attempt < len(backoffs) && isRetryableTransportErr(ctx, rerr) {
+				select {
+				case <-ctx.Done():
+					return 0, nil, ctx.Err()
+				case <-time.After(backoffs[attempt]):
+					continue
+				}
+			}
+			return 0, nil, rerr
+		}
+		lastStatus, lastRaw, lastErr = resp.StatusCode, raw, nil
+		if attempt < len(backoffs) && isRetryableHTTPStatus(resp.StatusCode) {
+			select {
+			case <-ctx.Done():
+				return 0, nil, ctx.Err()
+			case <-time.After(backoffs[attempt]):
+				continue
+			}
+		}
+		return resp.StatusCode, raw, nil
+	}
+	return lastStatus, lastRaw, lastErr
 }
 
 func (c *Client) ChatCompletion(ctx context.Context, baseURL, apiKey, model string, messages []ChatMessage, maxTokens int) (string, error) {
@@ -89,27 +169,12 @@ func (c *Client) ChatCompletion(ctx context.Context, baseURL, apiKey, model stri
 	if !strings.HasSuffix(trimmed, "/chat/completions") {
 		endpoint = trimmed + "/chat/completions"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	statusCode, raw, err := c.doPostJSONWithRetry(ctx, endpoint, apiKey, body)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, string(raw))
+	if statusCode >= 400 {
+		return "", fmt.Errorf("provider HTTP %d: %s", statusCode, string(raw))
 	}
 
 	var parsed struct {

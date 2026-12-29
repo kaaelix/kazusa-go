@@ -293,8 +293,7 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 	if sk == "" {
 		sk = s.canonicalSendSessionKey(m.charID, m.chatID)
 	}
-	meta := s.loadWorldMeta()
-	isSysAgent := meta.SystemAgent != "" && m.charID == meta.SystemAgent
+	isSysAgent := s.isConsoleTurn(m.charID, m.chatID, sk)
 	// Match perception/perception.ts:1482-1485: while the world clock is paused, normal characters
 	// hold incoming stimuli in their perception inbox until the clock resumes; only systemAgent answers.
 	if !isSysAgent {

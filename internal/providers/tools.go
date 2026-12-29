@@ -1,12 +1,9 @@
 package providers
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"strings"
 	"time"
 )
@@ -53,6 +50,8 @@ type CompactionConfig struct {
 	OnAfterCompact      func(tokensBefore, tokensAfter int, summary string)
 	OnModelCallStart    func(turn int)
 	OnModelCallEnd      func(turn int, promptToks, compToks int, durMS int64, err error)
+	// StopAfterTurn optionally ends the multi-turn tool loop early after a tool round completes.
+	StopAfterTurn       func(turn int, toolNames []string) bool
 }
 
 // ToolResult holds the final assistant reply plus all executed tool calls and token totals.
@@ -194,35 +193,19 @@ func (c *Client) ChatWithToolsCompacting(
 		if err != nil {
 			return out, err
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return out, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if apiKey != "" {
-			req.Header.Set("Authorization", "Bearer "+apiKey)
-		}
 		if compact.OnModelCallStart != nil {
 			compact.OnModelCallStart(turn)
 		}
 		callStart := time.Now()
-		resp, err := c.http.Do(req)
+		statusCode, raw, err := c.doPostJSONWithRetry(ctx, endpoint, apiKey, body)
 		if err != nil {
 			if compact.OnModelCallEnd != nil {
 				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), err)
 			}
 			return out, err
 		}
-		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-		_ = resp.Body.Close()
-		if rerr != nil {
-			if compact.OnModelCallEnd != nil {
-				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), rerr)
-			}
-			return out, rerr
-		}
-		if resp.StatusCode >= 400 {
-			herr := fmt.Errorf("provider HTTP %d: %s", resp.StatusCode, string(raw))
+		if statusCode >= 400 {
+			herr := fmt.Errorf("provider HTTP %d: %s", statusCode, string(raw))
 			if compact.OnModelCallEnd != nil {
 				compact.OnModelCallEnd(turn, 0, 0, time.Since(callStart).Milliseconds(), herr)
 			}
@@ -305,7 +288,9 @@ func (c *Client) ChatWithToolsCompacting(
 			"content":    contentVal,
 			"tool_calls": msg.ToolCalls,
 		})
+		turnToolNames := make([]string, 0, len(msg.ToolCalls))
 		for _, tc := range msg.ToolCalls {
+			turnToolNames = append(turnToolNames, tc.Function.Name)
 			res, terr := execTool(ctx, tc.Function.Name, tc.Function.Arguments)
 			if terr != nil {
 				res = "error: " + terr.Error()
@@ -320,6 +305,9 @@ func (c *Client) ChatWithToolsCompacting(
 				"tool_call_id": tc.ID,
 				"content":      res,
 			})
+		}
+		if compact.StopAfterTurn != nil && compact.StopAfterTurn(turn, turnToolNames) {
+			return out, nil
 		}
 	}
 	return out, nil

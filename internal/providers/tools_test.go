@@ -62,3 +62,58 @@ func TestChatWithToolsMultiTurn(t *testing.T) {
 		t.Fatalf("expected accumulated tokens (25,12), got (%d,%d)", res.PromptToks, res.CompToks)
 	}
 }
+
+func TestChatWithToolsRetriesTransient502AndRespectsStopAfterTurn(t *testing.T) {
+	var attempts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("bad gateway"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   "c1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "send_message",
+							"arguments": `{"text":"hi"}`,
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	cl := NewClient(2)
+	sends := 0
+	res, err := cl.ChatWithToolsCompacting(
+		context.Background(), srv.URL, "", "test-model",
+		[]ChatMessage{{Role: "user", Content: "ping"}},
+		[]ToolDef{{Name: "send_message", Parameters: map[string]any{"type": "object"}}},
+		func(_ context.Context, name, _ string) (string, error) {
+			if name == "send_message" {
+				sends++
+			}
+			return `{"status":"delivered"}`, nil
+		},
+		128, 10, "",
+		CompactionConfig{
+			StopAfterTurn: func(_ int, names []string) bool {
+				return sends >= 2
+			},
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected transient 502 retry + StopAfterTurn success, got err=%v", err)
+	}
+	if sends != 2 || len(res.ToolCalls) != 2 {
+		t.Fatalf("expected loop stopped cleanly after 2 sends, got sends=%d calls=%d", sends, len(res.ToolCalls))
+	}
+}

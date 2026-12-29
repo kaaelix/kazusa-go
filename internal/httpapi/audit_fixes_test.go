@@ -357,3 +357,51 @@ func TestWikiLintRespectsPersonalHeldPages(t *testing.T) {
 		t.Fatalf("expected nobody knows it warning for secret_arona_only, got %s", body)
 	}
 }
+
+func TestIsConsoleTurnSeparatesOperatorAndInWorldArona(t *testing.T) {
+	dir := t.TempDir()
+	wikiDir := filepath.Join(dir, "shared", "wiki")
+	_ = os.MkdirAll(wikiDir, 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"kazusa":{"systemAgent":"arona","config":{"user":{"id":"user:sensei","name":"Sensei"}}}}`), 0o644)
+
+	cfg := config.Config{DataDir: dir}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.MigrateSimTables()
+
+	ms, err := messaging.OpenMessageStore(messaging.MessageStoreOptions{Path: filepath.Join(dir, "v4.sqlite")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ms.Close()
+	svc := messaging.NewService(messaging.MessagingDeps{Store: ms, NameOf: func(id string) string { return id }})
+	// Register a canonical hashed direct chat between arona and user:sensei.
+	canonID, _ := messaging.CanonicalConversationID("arona", "agent:arona:chat:direct:user:sensei")
+	_ = ms.Register("m-op", messaging.MessageDelivery{
+		ID: "m-op", Sequence: 1, Sender: "user:sensei", SenderName: "Sensei",
+		ChatID: canonID, Audience: []string{"arona", "user:sensei"}, Timestamp: 1_700_000_000_000,
+		Params: messaging.SendMessageParams{RequestID: "r-op", Text: "Hi ARONA", Type: "speech"},
+	}, canonID, nil)
+
+	srv := NewServer(cfg, st, sim.NewWorld(st), location.NewWorldMap(), nil, stage.NewManager(st), perception.NewTraceRing(), providers.NewClient(1), voices.NewClient("", ""), nil, wikiDir, filepath.Join(dir, "workspaces"))
+	srv.AttachMessagingService(ms, svc)
+
+	if !srv.isConsoleTurn("arona", "direct:user:sensei", "") {
+		t.Fatalf("expected arona + direct:user:sensei to be console turn")
+	}
+	if !srv.isConsoleTurn("arona", canonID, "") {
+		t.Fatalf("expected arona + canonical operator chat %q to be console turn", canonID)
+	}
+	if srv.isConsoleTurn("arona", "huddle:dvmmwivi8q", "agent:arona:chat:huddle:dvmmwivi8q") {
+		t.Fatalf("expected arona + in-person huddle with Plana to be in-world turn, not console")
+	}
+	if srv.isConsoleTurn("arona", "tasks:arona", "") {
+		t.Fatalf("expected arona + tasks to be in-world turn, not console")
+	}
+	if srv.isConsoleTurn("plana", "direct:user:sensei", "") {
+		t.Fatalf("expected non-console character plana to never be console turn")
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
+	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
@@ -55,6 +56,50 @@ func (s *Server) consoleIDs() core.ConsoleIDs {
 		}
 	}
 	return core.ConsoleIDs{Agent: agent, Member: member}
+}
+
+// isConsoleTurn mirrors kazusa-ref `console.ts:64-90` (`brainFor` + `isConsoleChat`):
+// when the console wears a cast character's face (e.g. ARONA in Kivotos), ONLY turns in
+// the operator's direct chat (`user:*`) run as the console (`isOp = true`); in-world
+// huddles, group chats, DMs with other characters, and tasks run as the character's own brain.
+func (s *Server) isConsoleTurn(charID, chatID, sessionKey string) bool {
+	cIDs := s.consoleIDs()
+	if cIDs.Agent == "" {
+		return false
+	}
+	// Dedicated console agent outside the cast always runs in console mode.
+	if charID == cIDs.Agent && cIDs.Agent != cIDs.Member {
+		return true
+	}
+	if charID != cIDs.Agent && charID != cIDs.Member {
+		return false
+	}
+	meta := s.loadWorldMeta()
+	if sessionKey != "" {
+		if _, after, ok := strings.Cut(sessionKey, ":chat:"); ok && after != "" {
+			if strings.HasPrefix(after, "direct:user:") || (meta.UserID != "" && after == "direct:"+meta.UserID) {
+				return true
+			}
+			if strings.HasPrefix(after, "huddle:") || strings.HasPrefix(after, "group:") || strings.HasPrefix(after, "tasks:") {
+				return false
+			}
+		}
+	}
+	if strings.HasPrefix(chatID, "huddle:") || strings.HasPrefix(chatID, "group:") || strings.HasPrefix(chatID, "tasks:") {
+		return false
+	}
+	if strings.HasPrefix(chatID, "direct:user:") || (meta.UserID != "" && chatID == "direct:"+meta.UserID) {
+		return true
+	}
+	if meta.UserID != "" && chatID != "" {
+		if opCanon, err := messaging.CanonicalConversationID(cIDs.Member, "agent:"+cIDs.Member+":chat:direct:"+meta.UserID); err == nil && chatID == opCanon {
+			return true
+		}
+	}
+	if chatID != "" && s.msgSvc != nil && s.msgSvc.HasChat(chatID) {
+		return core.IsConsoleChat(cIDs, s.msgSvc.MembersOf(chatID))
+	}
+	return false
 }
 
 func (s *Server) skillTextLoader(agentID string) core.SkillText {
