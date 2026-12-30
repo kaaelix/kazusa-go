@@ -204,3 +204,28 @@ func TestSpeakOutboxInterruptStillSilentAndSentPicture(t *testing.T) {
 		t.Fatalf("expected gone[bob]=Bob, got %+v", gone)
 	}
 }
+
+func TestClientMessageStickerURLUsesIDParam(t *testing.T) {
+	withV := ClientMessage(MessageDelivery{
+		ID: "m1", Sender: "arona", SenderName: "ARONA",
+		Params: SendMessageParams{
+			Type:    "sticker",
+			Text:    "ARONA, laughing",
+			Sticker: &MessageSticker{Name: "laughing", V: "v123"},
+		},
+	}, nil)
+	if withV.Sticker == nil || withV.Sticker.URL != "/kazusa/sticker?id=arona&name=laughing&v=v123" {
+		t.Fatalf("unexpected sticker url with v: %+v", withV.Sticker)
+	}
+	legacy := ClientMessage(MessageDelivery{
+		ID: "m2", Sender: "arona", SenderName: "ARONA",
+		Params: SendMessageParams{
+			Type:    "sticker",
+			Text:    "ARONA, laughing",
+			Sticker: &MessageSticker{Name: "laughing"},
+		},
+	}, nil)
+	if legacy.Sticker == nil || legacy.Sticker.URL != "/kazusa/sticker?id=arona&name=laughing" {
+		t.Fatalf("unexpected legacy sticker url: %+v", legacy.Sticker)
+	}
+}

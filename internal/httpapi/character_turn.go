@@ -1935,7 +1935,7 @@ func (s *Server) parseCharacterBubbles(charID, rawText string, aloud bool) []mes
 				out = append(out, messaging.SpeechBubble{
 					Type:    "sticker",
 					Text:    stickers.StickerText(s.actorName(charID), st),
-					Sticker: &messaging.MessageSticker{Name: st.Name},
+					Sticker: &messaging.MessageSticker{Name: st.Name, V: st.Version},
 				})
 			}
 			continue

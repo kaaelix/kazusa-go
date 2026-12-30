@@ -12,6 +12,7 @@ type MessageFace struct {
 
 type MessageSticker struct {
 	Name string `json:"name"`
+	V    string `json:"v,omitempty"`
 	Seen string `json:"seen,omitempty"`
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -175,9 +176,16 @@ func ClientMessage(d MessageDelivery, createdAt *int64) ClientMessageView {
 		v.Face = &FaceView{Name: d.Params.Face.Name}
 	}
 	if d.Params.Sticker != nil && d.Params.Sticker.Name != "" {
+		// Match kazusa-ref `stickers/stickers.ts:249-259` (`stickerUrl`): `/kazusa/sticker?id=...&name=...&v=...`.
+		q := url.Values{}
+		q.Set("id", d.Sender)
+		q.Set("name", d.Params.Sticker.Name)
+		if d.Params.Sticker.V != "" {
+			q.Set("v", d.Params.Sticker.V)
+		}
 		v.Sticker = &StickerView{
 			Name: d.Params.Sticker.Name,
-			URL:  "/kazusa/sticker?character=" + d.Sender + "&name=" + d.Params.Sticker.Name,
+			URL:  "/kazusa/sticker?" + q.Encode(),
 		}
 	}
 	if d.Params.Picture != "" {
