@@ -78,6 +78,13 @@ func criteriaMap(v any) map[string]any {
 	if m, ok := v.(map[string]any); ok {
 		return m
 	}
+	if ms, ok := v.(map[string]string); ok {
+		out := make(map[string]any, len(ms))
+		for k, val := range ms {
+			out[k] = val
+		}
+		return out
+	}
 	return nil
 }
 
@@ -307,16 +314,33 @@ func ToSystemOne(format DecisionFormat, model string, body map[string]any) (outM
 
 	rawAns, isMap := body["answers"].(map[string]any)
 	if !isMap {
+		if res, ok := body["result"].(map[string]any); ok {
+			rawAns, isMap = res["answers"].(map[string]any)
+		}
+	}
+	if !isMap {
 		return "", nil, nil, false
 	}
 	for id, item := range rawAns {
 		m, ok := item.(map[string]any)
 		if !ok {
+			if s, okStr := item.(string); okStr && s != "" {
+				answers[id] = Answer{Type: "choice", Choice: s}
+			}
 			continue
 		}
 		typ, _ := m["type"].(string)
 		if typ == "refusal" {
 			continue
+		}
+		if typ == "" {
+			if _, ok := m["choice"].(string); ok {
+				typ = "choice"
+			} else if _, ok := m["score"].(float64); ok {
+				typ = "score"
+			} else if _, ok := m["noul"].(float64); ok {
+				typ = "noul"
+			}
 		}
 		ans := Answer{Type: typ}
 		switch typ {

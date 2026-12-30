@@ -121,12 +121,12 @@ func (s *Server) resolveDecisionRoute() (decisions.JevRoute, string, bool, bool)
 						return jr, key, false, true
 					}
 				}
-				// Custom /systemone or Jev model (e.g. sera/jev-1.14.0).
+				// Custom /systemone or Jev model (e.g. sera/jev-1.14.0) configured on the user's own proxy/server.
 				if strings.HasSuffix(lowURL, "/systemone") {
-					return decisions.JevRoute{Provider: prov, Model: mdl, Name: mdl, URL: trimmed}, key, false, true
+					return decisions.JevRoute{Provider: prov, Model: mdl, Name: mdl, URL: trimmed, Own: trimmed}, key, false, true
 				}
 				if strings.Contains(lowMdl, "jev") && trimmed != "" {
-					return decisions.JevRoute{Provider: prov, Model: mdl, Name: mdl, URL: trimmed + "/systemone"}, key, false, true
+					return decisions.JevRoute{Provider: prov, Model: mdl, Name: mdl, URL: trimmed + "/systemone", Own: trimmed}, key, false, true
 				}
 				// Non-Jev catalog decision endpoint (`google`, `openai` gpt-6-luna, `openrouter` /decisions, `fireworks`, `venice`, etc.).
 				if !decisions.IsElsewhere(prov, bURL) {
@@ -152,6 +152,7 @@ func (s *Server) resolveDecisionRoute() (decisions.JevRoute, string, bool, bool)
 			Model:    jevMdl,
 			Name:     jevMdl,
 			URL:      jevURL,
+			Own:      jevURL,
 		}, jevKey, false, true
 	}
 	// When no decision model is explicitly picked, auto-pick a keyed built-in Jev route via `decisions.PickRoute` (`decisions/jev.ts:136-152`).
@@ -193,12 +194,16 @@ func (s *Server) callDecisionQuestions(ctx context.Context, agentID, stateText s
 		return nil, jevUsageMeta{}, true, fmt.Errorf("decision call failed: credentials-unavailable")
 	}
 	// Convert map[string]any questions to typed decisions.Batch and invoke decisions.Call.
+	// Custom/self-hosted proxies (route.Own != "", e.g. sera /v1/systemone) expect `state` as a string
+	// (`prefixText.slice`), whereas hosted TypeSafe endpoints accept structured JSON objects.
 	var stateVal any = stateText
-	trimmedState := strings.TrimSpace(stateText)
-	if len(trimmedState) > 0 && (trimmedState[0] == '{' || trimmedState[0] == '[') && json.Valid([]byte(trimmedState)) {
-		var obj any
-		if json.Unmarshal([]byte(trimmedState), &obj) == nil {
-			stateVal = obj
+	if route.Own == "" {
+		trimmedState := strings.TrimSpace(stateText)
+		if len(trimmedState) > 0 && (trimmedState[0] == '{' || trimmedState[0] == '[') && json.Valid([]byte(trimmedState)) {
+			var obj any
+			if json.Unmarshal([]byte(trimmedState), &obj) == nil {
+				stateVal = obj
+			}
 		}
 	}
 	batch := decisions.Batch{
