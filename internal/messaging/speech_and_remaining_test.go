@@ -229,3 +229,129 @@ func TestClientMessageStickerURLUsesIDParam(t *testing.T) {
 		t.Fatalf("unexpected legacy sticker url: %+v", legacy.Sticker)
 	}
 }
+
+func TestSpeakEndedTurnedAwayAndLeftPlace(t *testing.T) {
+	store, err := OpenMessageStore(MessageStoreOptions{Path: ":memory:"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := int64(1_700_000_000_000)
+	places := map[string]PlaceRef{
+		"alice": {PlaceID: "club", Title: "Club"},
+		"bob":   {PlaceID: "club", Title: "Club"},
+	}
+	var justLeft []JustLeftEntry
+	svc := NewService(MessagingDeps{
+		Store:    store,
+		NowSimMS: func() int64 { return now },
+		PlaceOf: func(id string) (PlaceRef, bool) {
+			p, ok := places[id]
+			return p, ok
+		},
+		NameOf: func(id string) string {
+			if id == "bob" {
+				return "Bob"
+			}
+			return "Alice"
+		},
+		JustLeft: func(agentID string) []JustLeftEntry {
+			return append([]JustLeftEntry(nil), justLeft...)
+		},
+	})
+
+	var sleepCh chan struct{}
+	var entered chan struct{}
+	svc.SetSpeechHooks(SpeechHooks{
+		Rates: DefaultComposingRates(),
+		SleepSim: func(ctx context.Context, ms int64, hurry <-chan struct{}) bool {
+			close(entered)
+			select {
+			case <-sleepCh:
+			case <-ctx.Done():
+			}
+			return true
+		},
+	})
+
+	runSpeak := func(reqID string, msgs []SpeechBubble, trigger func(huddleSK string)) SpeechResult {
+		sleepCh = make(chan struct{})
+		entered = make(chan struct{})
+		done := make(chan SpeechResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			r, serr := svc.Speak(context.Background(), "alice", "Alice", SpeechParams{
+				RequestID: reqID,
+				Aloud:     true,
+				Members:   []string{"bob"},
+				Messages:  msgs,
+			}, nil, false)
+			if serr != nil {
+				errCh <- serr
+				return
+			}
+			done <- r
+		}()
+		<-entered
+		cur, ok := svc.CurrentSpeech("alice")
+		if !ok || cur.SessionKey == "" {
+			t.Fatalf("%s: expected active speech with sessionKey", reqID)
+		}
+		trigger(cur.SessionKey)
+		close(sleepCh)
+		select {
+		case serr := <-errCh:
+			t.Fatalf("%s: expected interrupted result, got error: %v", reqID, serr)
+		case r := <-done:
+			return r
+		}
+		return SpeechResult{}
+	}
+
+	wave := SpeechBubble{Type: "action", Text: "waves"}
+
+	// 1. Bob turns away between two lines (action sent immediately, speech waits in SleepSim).
+	r1 := runSpeak("first", []SpeechBubble{wave, {Text: "Good morning!"}}, func(sk string) {
+		bobSK := strings.Replace(sk, "agent:alice:", "agent:bob:", 1)
+		if _, ok := svc.TuneOut("bob", bobSK); !ok {
+			t.Fatalf("case 1: TuneOut failed for %s", bobSK)
+		}
+	})
+	if r1.Status != "interrupted" || len(r1.Said) != 1 || r1.Said[0] != "*waves*" || !strings.Contains(r1.Ended, "Bob turned away before you finished") {
+		t.Fatalf("case 1 unexpected: %+v", r1)
+	}
+
+	// 2. Bob turns away during the only line.
+	r2 := runSpeak("second", []SpeechBubble{{Text: "Wait a second!"}}, func(sk string) {
+		bobSK := strings.Replace(sk, "agent:alice:", "agent:bob:", 1)
+		if _, ok := svc.TuneOut("bob", bobSK); !ok {
+			t.Fatalf("case 2: TuneOut failed for %s", bobSK)
+		}
+	})
+	if r2.Status != "interrupted" || len(r2.Said) != 0 || len(r2.Unsaid) != 1 || !strings.Contains(r2.Ended, "Bob turned away before you finished") {
+		t.Fatalf("case 2 unexpected: %+v", r2)
+	}
+
+	// 3. Bob leaves the place heading toward Main Gate.
+	r3 := runSpeak("third", []SpeechBubble{wave, {Text: "See you!"}}, func(sk string) {
+		justLeft = []JustLeftEntry{{ID: "bob", Toward: "Main Gate", At: now}}
+		delete(places, "bob")
+		svc.LeavePlace("bob", "club", "Main Gate", now)
+	})
+	if r3.Status != "interrupted" || len(r3.Said) != 1 || !strings.Contains(r3.Ended, "heading toward Main Gate") {
+		t.Fatalf("case 3 unexpected: %+v", r3)
+	}
+
+	// 4. Both alice and bob on their way (neither at a place): nobody turned away -> isn't here with you.
+	places["bob"] = PlaceRef{PlaceID: "club", Title: "Club"}
+	r4 := runSpeak("fourth", []SpeechBubble{wave, {Text: "Me too!"}}, func(sk string) {
+		justLeft = nil
+		delete(places, "bob")
+		delete(places, "alice")
+		svc.LeavePlace("bob", "club", "", now)
+	})
+	if r4.Status != "interrupted" || len(r4.Said) != 1 || !strings.Contains(r4.Ended, "isn't here with you") {
+		t.Fatalf("case 4 unexpected: %+v", r4)
+	}
+}

@@ -808,6 +808,9 @@ func formatSpeechReply(res messaging.SpeechResult) string {
 	if strings.TrimSpace(res.Unheard) != "" {
 		parts = append(parts, strings.TrimSpace(res.Unheard))
 	}
+	if strings.TrimSpace(res.Ended) != "" {
+		parts = append(parts, strings.TrimSpace(res.Ended))
+	}
 	return strings.Join(parts, "\n\n")
 }
 
@@ -823,6 +826,13 @@ func (s *Server) initSpeechHooks() {
 			outbox = ob
 		}
 	}
+	s.msgSvc.SetSkillText(func(section, agentID string, vars map[string]any) string {
+		txt, ok, _ := s.skillTextLoader(agentID).Maybe(section, vars)
+		if ok {
+			return txt
+		}
+		return ""
+	})
 	s.msgSvc.SetSpeechHooks(messaging.SpeechHooks{
 		Outbox: outbox,
 		Rates:  messaging.DefaultComposingRates(),

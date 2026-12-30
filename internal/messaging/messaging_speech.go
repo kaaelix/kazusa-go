@@ -134,6 +134,7 @@ type SpeechResult struct {
 	Heard      string   `json:"heard,omitempty"`
 	Meanwhile  string   `json:"meanwhile,omitempty"`
 	Unheard    string   `json:"unheard,omitempty"`
+	Ended      string   `json:"ended,omitempty"`
 }
 
 type SpeechHandoff struct {
@@ -346,6 +347,8 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 	var sent []SendMessageResult
 	var cut string
 	hasCut := false
+	var listeners []string
+	over := false
 	judged := false
 	choice := FloorNext
 	turns := make(map[string]bool)
@@ -400,6 +403,11 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 				chat, chatEvs, err := m.resolveChatLocked(sender, req, roster)
 				m.mu.Unlock()
 				if err != nil {
+					var convOver *ConversationOverError
+					if live && errors.As(err, &convOver) && (saying != nil || len(sent) > 0) {
+						over = true
+						break
+					}
 					return SpeechResult{}, err
 				}
 				for _, cev := range chatEvs {
@@ -414,6 +422,12 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 				req.Members = nil
 				req.Title = ""
 				req.Aloud = false
+				listeners = listeners[:0]
+				for _, mem := range chat.Members {
+					if mem != sender {
+						listeners = append(listeners, mem)
+					}
+				}
 				sp.mu.Lock()
 				sp.sessionKey = sk
 				sp.mu.Unlock()
@@ -535,9 +549,15 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 
 		res, err := m.Send(sender, senderName, req, roster, false)
 		if err != nil {
+			var convOver *ConversationOverError
+			if live && errors.As(err, &convOver) && (saying != nil || len(sent) > 0) {
+				over = true
+				break
+			}
 			return SpeechResult{}, err
 		}
 		sent = append(sent, res)
+		listeners = append([]string(nil), res.Recipients...)
 		addrSession = res.SessionKey
 		addrMembers = nil
 		addrTitle = ""
@@ -583,7 +603,10 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 	if len(unsaid) > 0 {
 		status = "interrupted"
 	}
-	sk := params.SessionKey
+	sk := addrSession
+	if sk == "" {
+		sk = params.SessionKey
+	}
 	chatID := ""
 	var recips []string
 	var msgIDs []string
@@ -606,6 +629,10 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 	if len(unheardList) > 0 {
 		unheard = m.namesOf(unheardList) + " did not hear you"
 	}
+	ended := ""
+	if over {
+		ended = m.wentBeforeTheEnd(sender, listeners)
+	}
 	return SpeechResult{
 		Status:     status,
 		ChatID:     chatID,
@@ -617,6 +644,7 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 		Heard:      cut,
 		Meanwhile:  meanwhile,
 		Unheard:    unheard,
+		Ended:      ended,
 	}, nil
 }
 

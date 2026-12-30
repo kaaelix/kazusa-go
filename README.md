@@ -5,8 +5,8 @@ Go backend for [Kazusa](https://github.com/f1yingbanana/kazusa) without Node.js 
 ## Upstream Sync
 
 - **Upstream version:** `@openrp-ai/kazusa` `0.1.0`
-- **Synced to commit:** [`569e541`](https://github.com/f1yingbanana/kazusa/commit/569e541697c5bfedb8137bef61f48efb8970a99f) (2026-12-30, `#285`)
-- **Included latest PRs:** `#272` (brain trace closing classification & run status), `#273` (voice moment timeout cleanup), `#276` (clearer `left-chat` text), `#279` (`defaultStartDate` & stable journal `id`), `#280` (background pacing & `simulation` settings), `#282` (minor characters move on after activity ends), `#283` (`POST /kazusa/player/activity` & up-close companion activity descriptions), `#285` (drawn stickers for Discord)
+- **Synced to commit:** [`43ca8e3`](https://github.com/f1yingbanana/kazusa/commit/43ca8e3fb924dadeaeefc2d0d337cff5085719f9) (2026-12-30, `#286`)
+- **Included latest PRs:** `#272` (brain trace closing classification & run status), `#273` (voice moment timeout cleanup), `#276` (clearer `left-chat` text), `#279` (`defaultStartDate` & stable journal `id`), `#280` (background pacing & `simulation` settings), `#282` (minor characters move on after activity ends), `#283` (`POST /kazusa/player/activity` & up-close companion activity descriptions), `#285` (drawn stickers for Discord), `#286` (interrupted `speak` reports who turned away or left)
 - **Excluded:** Kazusa Cloud (`world/publish`) and OpenClaw-specific shims
 
 ## Linux / macOS

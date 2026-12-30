@@ -636,7 +636,7 @@ func TestSleepReflectStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
 		t.Fatalf("expected MEMORY.md reverted after Restore, got %q", string(restoredMem))
 	}
 
-	// 2. formatSpeechReply reproduces speechReply + meanwhile + unheard identically to messaging/register.ts.
+	// 2. formatSpeechReply reproduces speechReply + meanwhile + unheard + ended identically to messaging/register.ts.
 	interrupted := formatSpeechReply(messaging.SpeechResult{
 		Status:    "interrupted",
 		Said:      []string{"Hold on", "Wait—"},
@@ -644,8 +644,9 @@ func TestSleepReflectStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
 		Heard:     "Wait—",
 		Meanwhile: "Yoshimi: Too late!",
 		Unheard:   "Natsu wasn't in this conversation.",
+		Ended:     "Sensei turned away before you finished, so they didn't hear the rest.",
 	})
-	if !strings.Contains(interrupted, `"status":"interrupted"`) || !strings.Contains(interrupted, `"said":1`) || !strings.Contains(interrupted, `"of":2`) || !strings.Contains(interrupted, "Yoshimi: Too late!") || !strings.Contains(interrupted, "Natsu wasn't") {
+	if !strings.Contains(interrupted, `"status":"interrupted"`) || !strings.Contains(interrupted, `"said":1`) || !strings.Contains(interrupted, `"of":2`) || !strings.Contains(interrupted, "Yoshimi: Too late!") || !strings.Contains(interrupted, "Natsu wasn't") || !strings.Contains(interrupted, "Sensei turned away before you finished") {
 		t.Fatalf("unexpected formatSpeechReply output: %q", interrupted)
 	}
 }

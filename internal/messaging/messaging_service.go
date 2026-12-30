@@ -100,6 +100,19 @@ type PlaceRef struct {
 	Title   string
 }
 
+type JustLeftEntry struct {
+	ID     string
+	Toward string
+	At     int64
+}
+
+// ConversationOverError mirrors `class ConversationOver extends Error` in kazusa-ref `messaging/messaging.ts:184`.
+type ConversationOverError struct {
+	Msg string
+}
+
+func (e *ConversationOverError) Error() string { return e.Msg }
+
 type MessagingDeps struct {
 	Store         *MessageStore
 	Friends       *FriendsManager
@@ -110,6 +123,8 @@ type MessagingDeps struct {
 	ConsoleMember func() string
 	OnReceive     func(agentID string, stim perception.Stimulus)
 	Awaiting      func(agentID string, stim perception.Stimulus)
+	JustLeft      func(agentID string) []JustLeftEntry
+	SkillText     func(section, agentID string, vars map[string]any) string
 }
 
 type ReceiptView struct {
@@ -385,6 +400,8 @@ type Service struct {
 	faces     map[string]string
 	typing    map[string]TypingEvent
 	unheardBy   map[string][]string
+	goneNow     map[string][]JustLeftEntry
+	recentLeft  map[string][]JustLeftEntry
 	speeches    map[string][]*activeSpeech
 	speechHooks SpeechHooks
 	sequence    int64
@@ -431,8 +448,10 @@ func NewService(deps MessagingDeps) *Service {
 		leaving:   make(map[string]bool),
 		faces:     make(map[string]string),
 		typing:    make(map[string]TypingEvent),
-		unheardBy: make(map[string][]string),
-		speeches:  make(map[string][]*activeSpeech),
+		unheardBy:  make(map[string][]string),
+		goneNow:    make(map[string][]JustLeftEntry),
+		recentLeft: make(map[string][]JustLeftEntry),
+		speeches:   make(map[string][]*activeSpeech),
 		sequence:  seq,
 		listeners: make(map[int]func(MessagingEvent)),
 		floors:    NewFloors(),
@@ -462,6 +481,121 @@ func (m *Service) emit(ev MessagingEvent) {
 	for _, fn := range subs {
 		fn(ev)
 	}
+}
+
+func (m *Service) SetSkillText(fn func(section, agentID string, vars map[string]any) string) {
+	m.mu.Lock()
+	m.deps.SkillText = fn
+	m.mu.Unlock()
+}
+
+func (m *Service) SetJustLeft(fn func(agentID string) []JustLeftEntry) {
+	m.mu.Lock()
+	m.deps.JustLeft = fn
+	m.mu.Unlock()
+}
+
+func (m *Service) refusal(key, sender string, vars map[string]any) string {
+	m.mu.Lock()
+	fn := m.deps.SkillText
+	m.mu.Unlock()
+	return renderRefusal(fn, key, sender, vars)
+}
+
+func (m *Service) refusalLocked(key, sender string, vars map[string]any) string {
+	return renderRefusal(m.deps.SkillText, key, sender, vars)
+}
+
+func renderRefusal(fn func(section, agentID string, vars map[string]any) string, key, sender string, vars map[string]any) string {
+	if fn != nil {
+		if txt := strings.TrimSpace(fn("kazusa-results#"+key, sender, vars)); txt != "" {
+			return txt
+		}
+	}
+	who, _ := vars["who"].(string)
+	place, _ := vars["place"].(string)
+	switch key {
+	case "conversation-over":
+		return "That conversation is over. `speak` to start a new one here."
+	case "turned-away":
+		return who + " turned away before you finished, so they didn't hear the rest."
+	case "aloud-not-here":
+		return who + " isn't here with you, so they can't hear you. Text them with `send_message`, or go where they are."
+	case "aloud-gone":
+		return who + " has already left, so they can't hear you. Text them with `send_message`, or go after them."
+	case "aloud-gone-toward":
+		return who + " has already left, heading toward " + place + ", so they can't hear you. Text them with `send_message`, or go after them."
+	case "aloud-unheard":
+		return who + " didn't hear you: they're in another conversation over there."
+	default:
+		return key
+	}
+}
+
+// notHere mirrors `notHere` in kazusa-ref `messaging/messaging.ts:1759-1768`.
+func (m *Service) notHere(sender, other string) string {
+	m.mu.Lock()
+	list := append([]JustLeftEntry(nil), m.goneNow[sender]...)
+	m.mu.Unlock()
+	whoName := m.nameOf(other)
+	for _, g := range list {
+		if g.ID == other {
+			if g.Toward != "" {
+				return m.refusal("aloud-gone-toward", sender, map[string]any{"who": whoName, "place": g.Toward})
+			}
+			return m.refusal("aloud-gone", sender, map[string]any{"who": whoName})
+		}
+	}
+	return m.refusal("aloud-not-here", sender, map[string]any{"who": whoName})
+}
+
+// wentBeforeTheEnd mirrors `wentBeforeTheEnd` in kazusa-ref `messaging/messaging.ts:1776-1796` (#286).
+func (m *Service) wentBeforeTheEnd(sender string, listeners []string) string {
+	if len(listeners) == 0 {
+		return ""
+	}
+	last := listeners[len(listeners)-1]
+	var here string
+	hasHere := false
+	if m.deps.PlaceOf != nil {
+		if p, ok := m.deps.PlaceOf(sender); ok && p.PlaceID != "" {
+			here = p.PlaceID
+			hasHere = true
+		}
+	}
+	var stayed []string
+	if hasHere && m.deps.PlaceOf != nil {
+		for _, l := range listeners {
+			if lp, ok := m.deps.PlaceOf(l); ok && lp.PlaceID == here {
+				stayed = append(stayed, l)
+			}
+		}
+	}
+	if len(stayed) > 0 {
+		return m.refusal("turned-away", sender, map[string]any{"who": m.namesOf(stayed)})
+	}
+	m.mu.Lock()
+	justLeftFn := m.deps.JustLeft
+	var fallback []JustLeftEntry
+	if justLeftFn == nil && hasHere {
+		nowMS := m.deps.NowSimMS()
+		for _, e := range m.recentLeft[here] {
+			if nowMS-e.At <= 10*60*1000 {
+				fallback = append(fallback, e)
+			}
+		}
+	}
+	m.mu.Unlock()
+	var gone []JustLeftEntry
+	if justLeftFn != nil {
+		gone = justLeftFn(sender)
+	} else {
+		gone = fallback
+	}
+	m.mu.Lock()
+	m.goneNow[sender] = gone
+	m.mu.Unlock()
+	return m.notHere(sender, last)
 }
 
 func (m *Service) nameOf(id string) string {
@@ -1454,7 +1588,7 @@ func (m *Service) joinHuddleLocked(sender string, addressed *ChatConversation) (
 		chat = &next
 	}
 	if chat == nil || len(chat.Members) == 0 {
-		return ChatConversation{}, nil, errors.New("This conversation is over.")
+		return ChatConversation{}, nil, &ConversationOverError{Msg: m.refusalLocked("conversation-over", sender, nil)}
 	}
 	if slices.Contains(chat.Members, sender) {
 		return *chat, nil, nil
@@ -1562,6 +1696,15 @@ func (m *Service) LeavePlace(who, placeID, toward string, at int64) {
 			continue
 		}
 		evs = append(evs, m.leaveHuddleLocked(c, who, []string{"leave", who, c.ID, fmt.Sprint(at)}, text)...)
+	}
+	if placeID != "" {
+		kept := m.recentLeft[placeID][:0]
+		for _, e := range m.recentLeft[placeID] {
+			if e.ID != who && at-e.At <= 10*60*1000 {
+				kept = append(kept, e)
+			}
+		}
+		m.recentLeft[placeID] = append(kept, JustLeftEntry{ID: who, Toward: toward, At: at})
 	}
 	m.mu.Unlock()
 	for _, ev := range evs {
