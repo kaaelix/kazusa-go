@@ -322,14 +322,24 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 			}
 		},
 		Record: func(agentID string, ev memory.SleepEvent, text string) error {
+			pages := ev.Pages
+			if pages == nil {
+				pages = []string{}
+			}
+			newPages := ev.NewPages
+			if newPages == nil {
+				newPages = []string{}
+			}
 			payload := map[string]any{
 				"runId":    ev.RunID,
 				"from":     ev.From,
 				"to":       ev.To,
-				"pages":    ev.Pages,
-				"newPages": ev.NewPages,
+				"pages":    pages,
+				"newPages": newPages,
 				"notes":    ev.Notes,
-				"dream":    ev.Dream,
+			}
+			if ev.Dream != "" {
+				payload["dream"] = ev.Dream
 			}
 			s.appendTaskLedger(agentID, text, ev.To, "memory.consolidated", payload)
 			if s.world != nil {

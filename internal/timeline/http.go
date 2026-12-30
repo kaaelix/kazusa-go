@@ -144,6 +144,9 @@ func RegisterHTTP(mux *http.ServeMux, isOwner func(*http.Request) bool, src Sour
 			t := int64(unique[len(unique)-1].SimTime)
 			next = &t
 		}
+		for i := range unique {
+			unique[i] = normalizeTimelineEvent(unique[i])
+		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(TimelineResponse{
 			Events:     unique,
@@ -151,4 +154,47 @@ func RegisterHTTP(mux *http.ServeMux, isOwner func(*http.Request) bool, src Sour
 			HasMore:    hasMore,
 		})
 	})
+}
+
+// normalizeTimelineEvent ensures required array fields in JournalEvent payloads never serialize as JSON null
+// (including historical SQLite ledger/decision rows written with nil Go slices) matching @kazusa/client Zod schemas.
+func normalizeTimelineEvent(e JournalEvent) JournalEvent {
+	if e.Actors == nil {
+		e.Actors = []string{}
+	}
+	if e.Payload == nil {
+		e.Payload = map[string]any{}
+	}
+	ensureArray := func(p map[string]any, keys ...string) map[string]any {
+		var cp map[string]any
+		for _, k := range keys {
+			v, exists := p[k]
+			if !exists || v == nil {
+				if cp == nil {
+					cp = make(map[string]any, len(p)+len(keys))
+					for mk, mv := range p {
+						cp[mk] = mv
+					}
+				}
+				cp[k] = []any{}
+			}
+		}
+		if cp != nil {
+			return cp
+		}
+		return p
+	}
+	switch e.Kind {
+	case "memory.consolidated":
+		e.Payload = ensureArray(e.Payload, "pages", "newPages")
+	case "attention.decided":
+		e.Payload = ensureArray(e.Payload, "lines")
+	case "location.noticed":
+		e.Payload = ensureArray(e.Payload, "subjects")
+	case "chat.created":
+		e.Payload = ensureArray(e.Payload, "members")
+	case "chat.members_changed":
+		e.Payload = ensureArray(e.Payload, "added", "removed")
+	}
+	return e
 }

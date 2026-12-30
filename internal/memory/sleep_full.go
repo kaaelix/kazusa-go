@@ -469,7 +469,8 @@ func (s *SleepService) end(agentID string) {
 		s.mu.Unlock()
 	}
 	if s.deps.Record != nil {
-		var pages, newPages []string
+		pages := make([]string, 0, len(n.Pages))
+		newPages := make([]string, 0, len(n.NewPages))
 		for p := range n.Pages {
 			pages = append(pages, p)
 		}

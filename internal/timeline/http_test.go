@@ -43,4 +43,25 @@ func TestTimelineHTTP(t *testing.T) {
 	if !strings.Contains(erec.Body.String(), `"events":[]`) {
 		t.Fatalf("expected empty events array [], got %s", erec.Body.String())
 	}
+
+	// Historical nil array fields in memory.consolidated / attention.decided payloads must serialize as [] (never null).
+	normMux := http.NewServeMux()
+	RegisterHTTP(normMux, func(*http.Request) bool { return true }, Sources{
+		Ledger: func(QueryWindow) []JournalEvent {
+			return []JournalEvent{
+				{
+					SimTime: 400,
+					Kind:    "memory.consolidated",
+					Actors:  []string{"arona"},
+					Payload: map[string]any{"runId": "r1", "from": 100, "to": 400, "pages": nil, "newPages": nil, "notes": 1},
+				},
+			}
+		},
+	})
+	nrec := httptest.NewRecorder()
+	normMux.ServeHTTP(nrec, httptest.NewRequest("GET", "/kazusa/timeline", nil))
+	body := nrec.Body.String()
+	if !strings.Contains(body, `"pages":[]`) || !strings.Contains(body, `"newPages":[]`) {
+		t.Fatalf("expected normalized empty arrays in memory.consolidated, got %s", body)
+	}
 }
