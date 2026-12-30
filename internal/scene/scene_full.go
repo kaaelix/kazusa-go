@@ -3,6 +3,7 @@ package scene
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -70,14 +71,20 @@ type BackdropSet struct {
 }
 
 var sceneImgTypes = map[string]string{
-	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
+	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+	".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif",
 }
 
 func splitPrefix(name string, declared map[string]string) (prefix, rest string) {
+	// Longest-prefix-first matching (`scene/backdrops.ts`) so overlapping prefixes are deterministic.
+	best := ""
 	for k := range declared {
-		if strings.HasPrefix(name, k+"-") {
-			return k, name[len(k)+1:]
+		if strings.HasPrefix(name, k+"-") && (len(k) > len(best) || (len(k) == len(best) && k < best)) {
+			best = k
 		}
+	}
+	if best != "" {
+		return best, name[len(best)+1:]
 	}
 	return "", name
 }
@@ -120,6 +127,9 @@ func ReadBackdropSet(libraryDir, setName string) (BackdropSet, bool) {
 			continue
 		}
 		name := strings.TrimSuffix(e.Name(), ext)
+		if !pictureNameRe.MatchString(name) {
+			continue
+		}
 		prefix, rest := splitPrefix(name, manifest.States)
 		if prefix != "" {
 			set.States[prefix] = manifest.States[prefix]
@@ -142,7 +152,11 @@ func ReadBackdropSet(libraryDir, setName string) (BackdropSet, bool) {
 }
 
 func BackdropURL(setName string, f BackdropFile) string {
-	return fmt.Sprintf("/kazusa/backdrop?set=%s&name=%s&v=%s", setName, f.Name, f.Version)
+	q := url.Values{}
+	q.Set("set", setName)
+	q.Set("name", f.Name)
+	q.Set("v", f.Version)
+	return "/kazusa/backdrop?" + q.Encode()
 }
 
 type PortraitItem struct {

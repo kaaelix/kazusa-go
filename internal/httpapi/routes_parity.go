@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/bridges"
 	"github.com/f1yingbanana/kazusa-go/internal/characters"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/editor"
@@ -27,6 +28,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/f1yingbanana/kazusa-go/internal/sentpictures"
 	"github.com/f1yingbanana/kazusa-go/internal/usage"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
@@ -37,15 +39,24 @@ import (
 // are live under /kazusa/* matching @kazusa/client Zod wire shapes.
 func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 	ms := s.milestonesMgr()
-	modelSel := models.NewSelectionStore(s.store)
+	modelSel := s.selectionStore()
 	machWatch := machine.NewMachineWatch()
 	machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
-	// Sample machine readings every 30s in background (`machine/register.ts:23-39`).
+	// Sample machine readings every 30s in background (`machine/register.ts:23-39`), stopped on shutdown.
+	s.machStopMu.Lock()
+	stopCh := make(chan struct{})
+	s.machStop = stopCh
+	s.machStopMu.Unlock()
 	go func() {
 		tk := time.NewTicker(30 * time.Second)
 		defer tk.Stop()
-		for range tk.C {
-			machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-tk.C:
+				machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+			}
 		}
 	}()
 
@@ -79,7 +90,6 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		httphelper.SendJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("GET /kazusa/machine", func(w http.ResponseWriter, _ *http.Request) {
-		machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
 		res := machWatch.Current()
 		if res == nil {
 			res = []machine.MachineResource{}
@@ -106,15 +116,20 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		for chatID, chID := range savedLinks {
 			entry := map[string]any{"platform": "discord", "chatId": chatID, "channelId": chID}
 			if s.msgSvc != nil && !s.msgSvc.HasChat(chatID) {
-				entry["problem"] = "MISSING_CHAT"
+				entry["problem"] = bridges.MissingChatMsg
 			}
 			if s.discord != nil && s.discord.Core() != nil {
-				if note := s.discord.Core().NoteOf(chatID); note != "" {
-					entry["note"] = note
+				if note := s.discord.Core().NoteOf(chatID); note != "" && entry["problem"] == nil {
+					entry["problem"] = note
 				}
 			}
 			if connected && s.discord != nil {
-				chk := s.discord.Check(chID)
+				var chk bridges.ChannelCheck
+				if s.discord.Core() != nil {
+					chk = s.discord.Core().CheckCached(chatID, chID, 15*time.Second)
+				} else {
+					chk = s.discord.Check(chID)
+				}
 				if chk.Name != "" {
 					entry["channelName"] = chk.Name
 				}
@@ -165,11 +180,15 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusOK, buildBridgesResp())
 			return
 		}
+		_ = s.store.SetWorldJSON("discord_bot_token", tok)
 		if err := s.discord.Start(tok); err != nil {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			resp := buildBridgesResp()
+			if dc, ok := resp["discord"].(map[string]any); ok {
+				dc["status"] = map[string]any{"state": "failed", "error": err.Error()}
+			}
+			httphelper.SendJSON(w, http.StatusOK, resp)
 			return
 		}
-		_ = s.store.SetWorldJSON("discord_bot_token", tok)
 		httphelper.SendJSON(w, http.StatusOK, buildBridgesResp())
 	})
 	mux.HandleFunc("POST /kazusa/bridges/link", func(w http.ResponseWriter, r *http.Request) {
@@ -196,6 +215,10 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			}
 		} else {
 			chID := strings.TrimSpace(*body.ChannelID)
+			if !bridges.ValidChannelID(chID) {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "A Discord channel ID is 17 to 20 digits."})
+				return
+			}
 			if !strings.HasPrefix(chatID, "group:") && !strings.HasPrefix(chatID, "direct:") {
 				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Only group or direct chats can be linked to Discord."})
 				return
@@ -461,13 +484,20 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 							}
 						}
 					}
-					nextPkg, aerr := world.ApplyGeneral(rawPkg, change, worldCastIDs(), "", played)
+					playingID := ""
+					if pc := s.playingActorFor("owner"); pc != nil {
+						playingID = pc.ID
+					}
+					nextPkg, aerr := world.ApplyGeneral(rawPkg, change, worldCastIDs(), playingID, played)
 					if aerr != nil {
 						httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": aerr.Error()})
 						return
 					}
 					if outBytes, merr := json.MarshalIndent(nextPkg, "", "  "); merr == nil {
-						_ = os.WriteFile(pkgPath, append(outBytes, '\n'), 0o644)
+						if werr := editor.WriteWhole(pkgPath, append(outBytes, '\n')); werr != nil {
+							httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": werr.Error()})
+							return
+						}
 					}
 				}
 			}
@@ -641,8 +671,11 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		if agentID == "" {
 			return true
 		}
-		roster := s.castRosterMap()
-		if roster[agentID] {
+		if s.castRosterMap()[agentID] {
+			return true
+		}
+		cIDs := s.consoleIDs()
+		if agentID == cIDs.Agent || agentID == cIDs.Member || agentID == s.loadWorldMeta().SystemAgent {
 			return true
 		}
 		httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Unknown agent: " + agentID + "."})
@@ -816,14 +849,15 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		_ = s.store.GetWorldJSON("model_starting", &worldStarting)
 		_ = s.store.GetWorldJSON("model_starting_console", &consoleStarting)
 		if agentID == "" && len(cands) > 0 {
+			mCfg := s.pluginModelsConfig()
 			if worldStarting == "" {
-				if startRef := models.StartingModel(cands, models.DefaultModelsConfig(), "chat", customIDs); startRef != "" {
+				if startRef := models.StartingModel(cands, mCfg, "chat", customIDs); startRef != "" {
 					worldStarting = startRef
 					_ = s.store.SetWorldJSON("model_starting", worldStarting)
 				}
 			}
 			if consoleStarting == "" {
-				if cRef := models.StartingModel(cands, models.DefaultModelsConfig(), "console", customIDs); cRef != "" {
+				if cRef := models.StartingModel(cands, mCfg, "console", customIDs); cRef != "" {
 					consoleStarting = cRef
 					_ = s.store.SetWorldJSON("model_starting_console", consoleStarting)
 				}
@@ -1141,30 +1175,38 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			})
 			opts = append(opts, rpOpts...)
 		}
-		// 4. OpenAI built-in TTS options when OpenAI key is present.
-		if apiKey, _, _, ok := s.store.GetProviderKey("openai"); ok && strings.TrimSpace(apiKey) != "" {
-			opts = append(opts, voices.VoiceModelOption{
-				Ref:       "openai/gpt-4o-mini-tts",
-				Provider:  "openai",
-				Name:      "GPT-4o Mini TTS",
-				Available: true,
-				Presets:   true,
-				Clone:     false,
-				Describe:  false,
-			})
+		// 4. OpenAI built-in TTS options (listed even when unconfigured with `missing-auth`, matching `voices/register.ts`).
+		oaiKey, _, _, oaiOK := s.store.GetProviderKey("openai")
+		oaiAvail := (oaiOK && strings.TrimSpace(oaiKey) != "") || strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != ""
+		oaiOpt := voices.VoiceModelOption{
+			Ref:       "openai/gpt-4o-mini-tts",
+			Provider:  "openai",
+			Name:      "GPT-4o Mini TTS",
+			Available: oaiAvail,
+			Presets:   true,
+			Clone:     false,
+			Describe:  false,
 		}
-		// 5. Google Gemini native TTS option when Google key is present.
-		if apiKey, _, _, ok := s.store.GetProviderKey("google"); (ok && strings.TrimSpace(apiKey) != "") || strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
-			opts = append(opts, voices.VoiceModelOption{
-				Ref:       "google/gemini-2.5-flash-preview-tts",
-				Provider:  "google",
-				Name:      "Gemini 2.5 Flash TTS",
-				Available: true,
-				Presets:   true,
-				Clone:     false,
-				Describe:  false,
-			})
+		if !oaiAvail {
+			oaiOpt.UnavailableReason = "missing-auth"
 		}
+		opts = append(opts, oaiOpt)
+		// 5. Google Gemini native TTS option.
+		gKey, _, _, gOK := s.store.GetProviderKey("google")
+		gAvail := (gOK && strings.TrimSpace(gKey) != "") || strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != ""
+		gOpt := voices.VoiceModelOption{
+			Ref:       "google/gemini-2.5-flash-preview-tts",
+			Provider:  "google",
+			Name:      "Gemini 2.5 Flash TTS",
+			Available: gAvail,
+			Presets:   true,
+			Clone:     false,
+			Describe:  false,
+		}
+		if !gAvail {
+			gOpt.UnavailableReason = "missing-auth"
+		}
+		opts = append(opts, gOpt)
 
 		chars, _ := s.store.ListCharacters()
 		withVoice := 0
@@ -1273,6 +1315,10 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			sel := s.readModelSelection()
 			sel.Voice = ref
 			_ = s.writeModelSelection(sel)
+			// Invalidate cached speech.cpp voice_id clones when voice model changes (`voices/register.ts`).
+			s.speechGivenMu.Lock()
+			s.speechGiven = make(map[string]string)
+			s.speechGivenMu.Unlock()
 		}
 		httphelper.SendJSON(w, http.StatusOK, voiceModelsResponse(r.Context()))
 	})
@@ -1435,8 +1481,13 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 				cv.Source = "preset"
 			}
 		}
-		if kept != "" && cv.ID != "" {
-			_ = voices.PickVoice(ws, kept, cv)
+		if kept == "" || strings.TrimSpace(cv.ID) == "" {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "A valid voice id and provider are required."})
+			return
+		}
+		if err := voices.PickVoice(ws, kept, cv); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
 		}
 		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), body.ID))
 	})
@@ -1788,7 +1839,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			Text:    body.Text,
 			HasBase: true,
 			Base:    body.Base,
-		}, nil)
+		}, recorder.NoteWrite)
 		if err != nil {
 			var conflict *memory.SourceConflict
 			if errors.As(err, &conflict) {
@@ -2117,7 +2168,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			Text:    composed,
 			HasBase: true,
 			Base:    body.Base,
-		}, nil)
+		}, recorder.NoteWrite)
 		if err != nil {
 			var conflict *memory.SourceConflict
 			if errors.As(err, &conflict) {
@@ -2174,7 +2225,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 						Text:    updated,
 						HasBase: true,
 						Base:    cur.Hash,
-					}, nil)
+					}, recorder.NoteWrite)
 				}
 			}
 		}
@@ -2420,6 +2471,10 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 				"cacheWrite":         a.cacheWrite,
 				"totalTokens":        a.in + a.out,
 				"totalCost":          a.cost,
+				"inputCost":          0.0,
+				"outputCost":         0.0,
+				"cacheReadCost":      0.0,
+				"cacheWriteCost":     0.0,
 				"missingCostEntries": a.missingCost,
 			}
 		}
@@ -2700,12 +2755,29 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			SessionKey string `json:"sessionKey"`
 			IsTyping   bool   `json:"isTyping"`
 		}
-		if err := httphelper.ReadJSONBody(r, &body, 8_000); err == nil && s.msgSvc != nil && body.SessionKey != "" {
+		if err := httphelper.ReadJSONBody(r, &body, 8_000); err != nil || strings.TrimSpace(body.SessionKey) == "" {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "sessionKey is required"})
+			return
+		}
+		if s.msgSvc != nil {
 			meta := s.loadWorldMeta()
 			viewerID, isOwner := s.viewerPersonID(r)
-			actor := viewerID
-			if pc := s.playingActorFor(viewerID); pc != nil && (!isOwner || meta.SystemAgent == "" || !strings.Contains(body.SessionKey, meta.SystemAgent)) {
+			targetsConsole := meta.SystemAgent != "" && strings.Contains(body.SessionKey, meta.SystemAgent)
+			if targetsConsole && !isOwner {
+				httphelper.SendJSON(w, http.StatusForbidden, map[string]any{"error": "Only the owner can type in the console chat."})
+				return
+			}
+			actor := ""
+			if targetsConsole && isOwner {
+				actor = meta.UserID
+				if actor == "" {
+					actor = viewerID
+				}
+			} else if pc := s.playingActorFor(viewerID); pc != nil {
 				actor = pc.ID
+			} else {
+				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
+				return
 			}
 			_ = s.msgSvc.SetTyping(actor, s.actorName(actor), body.SessionKey, body.IsTyping, "typing")
 		}

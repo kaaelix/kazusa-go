@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/f1yingbanana/kazusa-go/internal/decisions"
 )
 
 // LocalKey mirrors `LOCAL_KEY` in kazusa-ref `providers/http.ts`.
@@ -184,7 +186,7 @@ func CustomModels(use string, providers []CustomProvider) []map[string]any {
 }
 
 func inferModelUse(id, typ string, raw map[string]any) string {
-	if typ == "decision" || reDecisionID.MatchString(id) {
+	if typ == "decision" || reDecisionID.MatchString(id) || decisions.SaysItDecides(raw) {
 		return "decision"
 	}
 	if d, ok := raw["decision"].(bool); ok && d {

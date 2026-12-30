@@ -39,6 +39,11 @@ type perceptionSkillFrontmatter struct {
 		Instructions string `yaml:"instructions"`
 		Reply        struct {
 			Questions map[string]RubricQuestion `yaml:"questions"`
+			Group     map[string]RubricQuestion `yaml:"group"`
+			Habit     string                    `yaml:"habit"`
+			Habits    map[string]string         `yaml:"habits"`
+			Weights   *ReplyWeights             `yaml:"weights"`
+			Again     *AgainConfig              `yaml:"again"`
 		} `yaml:"reply"`
 		Group struct {
 			Questions map[string]RubricQuestion `yaml:"questions"`
@@ -49,10 +54,10 @@ type perceptionSkillFrontmatter struct {
 		} `yaml:"questions"`
 	} `yaml:"rubric"`
 	Reply struct {
-		Habit   string        `yaml:"habit"`
+		Habit   string            `yaml:"habit"`
 		Habits  map[string]string `yaml:"habits"`
-		Weights *ReplyWeights `yaml:"weights"`
-		Again   *AgainConfig  `yaml:"again"`
+		Weights *ReplyWeights     `yaml:"weights"`
+		Again   *AgainConfig      `yaml:"again"`
 	} `yaml:"reply"`
 }
 
@@ -69,25 +74,45 @@ func ParsePerceptionRubric(raw, agentID string) (*PerceptionRubric, error) {
 	if ver == "" {
 		ver = "30"
 	}
+	groupQs := fm.Rubric.Reply.Group
+	if len(groupQs) == 0 {
+		groupQs = fm.Rubric.Group.Questions
+	}
 	pr := &PerceptionRubric{
 		Version:        ver,
 		Instructions:   strings.TrimSpace(fm.Rubric.Instructions),
 		ReplyQuestions: fm.Rubric.Reply.Questions,
-		GroupQuestions: fm.Rubric.Group.Questions,
+		GroupQuestions: groupQs,
 		Questions:      make(map[string]RubricQuestion),
 		Habit:          HabitOrdinary,
 		Weights:        DefaultReplyWeights(),
 		Again:          DefaultAgainConfig(),
 	}
-	if fm.Reply.Weights != nil {
-		pr.Weights = *fm.Reply.Weights
+	// Merge YAML overrides over defaults (prefer `rubric.reply.*`, fall back to legacy top-level `reply.*`).
+	weights := fm.Rubric.Reply.Weights
+	if weights == nil {
+		weights = fm.Reply.Weights
 	}
-	if fm.Reply.Again != nil {
-		pr.Again = *fm.Reply.Again
+	if weights != nil {
+		pr.Weights = mergeReplyWeights(pr.Weights, *weights)
 	}
-	hStr := strings.ToUpper(strings.TrimSpace(fm.Reply.Habit))
-	if agentID != "" && len(fm.Reply.Habits) > 0 {
-		if ah := strings.ToUpper(strings.TrimSpace(fm.Reply.Habits[agentID])); ah != "" {
+	again := fm.Rubric.Reply.Again
+	if again == nil {
+		again = fm.Reply.Again
+	}
+	if again != nil {
+		pr.Again = mergeAgainConfig(pr.Again, *again)
+	}
+	hStr := strings.ToUpper(strings.TrimSpace(fm.Rubric.Reply.Habit))
+	if hStr == "" {
+		hStr = strings.ToUpper(strings.TrimSpace(fm.Reply.Habit))
+	}
+	habits := fm.Rubric.Reply.Habits
+	if len(habits) == 0 {
+		habits = fm.Reply.Habits
+	}
+	if agentID != "" && len(habits) > 0 {
+		if ah := strings.ToUpper(strings.TrimSpace(habits[agentID])); ah != "" {
 			hStr = ah
 		}
 	}
@@ -131,4 +156,111 @@ func ParsePerceptionRubric(raw, agentID string) (*PerceptionRubric, error) {
 		}
 	}
 	return pr, nil
+}
+
+func mergeReplyWeights(base, ov ReplyWeights) ReplyWeights {
+	if ov.Talk != 0 {
+		base.Talk = ov.Talk
+	}
+	if ov.Ask != 0 {
+		base.Ask = ov.Ask
+	}
+	if ov.Stuck != 0 {
+		base.Stuck = ov.Stuck
+	}
+	if ov.None != 0 {
+		base.None = ov.None
+	}
+	if ov.Some != 0 {
+		base.Some = ov.Some
+	}
+	if ov.Friend != 0 {
+		base.Friend = ov.Friend
+	}
+	if ov.Compels != 0 {
+		base.Compels = ov.Compels
+	}
+	if ov.Spark != 0 {
+		base.Spark = ov.Spark
+	}
+	if ov.Slow != 0 {
+		base.Slow = ov.Slow
+	}
+	if ov.Floods != 0 {
+		base.Floods = ov.Floods
+	}
+	if ov.No != 0 {
+		base.No = ov.No
+	}
+	if ov.Peek != 0 {
+		base.Peek = ov.Peek
+	}
+	if ov.FloodsPeek != 0 {
+		base.FloodsPeek = ov.FloodsPeek
+	}
+	if ov.TiresFrom != 0 {
+		base.TiresFrom = ov.TiresFrom
+	}
+	if ov.PerText != 0 {
+		base.PerText = ov.PerText
+	}
+	if ov.FloodsPerText != 0 {
+		base.FloodsPerText = ov.FloodsPerText
+	}
+	if ov.TiresMost != 0 {
+		base.TiresMost = ov.TiresMost
+	}
+	if ov.PerChat != 0 {
+		base.PerChat = ov.PerChat
+	}
+	if ov.ChatsMost != 0 {
+		base.ChatsMost = ov.ChatsMost
+	}
+	if ov.Ease != 0 {
+		base.Ease = ov.Ease
+	}
+	if ov.Bar != 0 {
+		base.Bar = ov.Bar
+	}
+	if ov.GroupFrom != 0 {
+		base.GroupFrom = ov.GroupFrom
+	}
+	if ov.PerLine != 0 {
+		base.PerLine = ov.PerLine
+	}
+	if ov.PerOwn != 0 {
+		base.PerOwn = ov.PerOwn
+	}
+	if ov.OutsiderOwn != 0 {
+		base.OutsiderOwn = ov.OutsiderOwn
+	}
+	if ov.Closed != 0 {
+		base.Closed = ov.Closed
+	}
+	if ov.Holds != 0 {
+		base.Holds = ov.Holds
+	}
+	return base
+}
+
+func mergeAgainConfig(base, ov AgainConfig) AgainConfig {
+	if len(ov.Minutes) > 0 {
+		base.Minutes = ov.Minutes
+	}
+	if ov.Ask != 0 {
+		base.Ask = ov.Ask
+	}
+	if ov.Talk != 0 {
+		base.Talk = ov.Talk
+	}
+	if ov.Slow != 0 {
+		base.Slow = ov.Slow
+	}
+	if ov.Compels != 0 {
+		base.Compels = ov.Compels
+	}
+	if ov.None != 0 {
+		base.None = ov.None
+	}
+	return base
 }

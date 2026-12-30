@@ -97,8 +97,8 @@ const DefaultStateCacheLimit = 4096
 
 var (
 	ByCharacterNamespaces = []string{
-		"desires", "familiarity", "inbox", "location", "memory",
-		"records", "stage", "stats", "tasks", "turn-notes",
+		"brain-closings", "desires", "familiarity", "inbox", "location", "memory",
+		"pace", "records", "stage", "stats", "tasks", "turn-notes",
 	}
 	ByScopeNamespaces = []string{"contextSettings", "models"}
 )

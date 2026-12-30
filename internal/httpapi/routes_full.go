@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/decisions"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
@@ -125,8 +126,9 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		}
 		return ""
 	}
+	picModelsCfg := s.pluginModelsConfig()
 	describer := sentpictures.NewDescriber(sentPicsDir, func() (sentpictures.VisionEndpoint, bool) {
-		cur, _ := sentpictures.PictureModelFor(picOptions(false), s.readModelSelection().Picture, worldModel(), nil, nil)
+		cur, _ := sentpictures.PictureModelFor(picOptions(false), s.readModelSelection().Picture, worldModel(), picModelsCfg.Picture, picModelsCfg.Providers)
 		if cur == nil {
 			return sentpictures.VisionEndpoint{}, false
 		}
@@ -154,6 +156,9 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		if p, ok, _ := st.Maybe("picture-description#prompt", nil); ok && strings.TrimSpace(p) != "" {
 			describer.Prompt = p
 		}
+		if cp, ok, _ := st.Maybe("picture-description#caption", nil); ok && strings.TrimSpace(cp) != "" {
+			describer.CaptionPrompt = cp
+		}
 	}
 	s.picDescriber = describer
 	sentpictures.RegisterHTTP(mux, sentpictures.HTTPDeps{
@@ -166,11 +171,13 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			return s.writeModelSelection(sel)
 		},
 		WorldModel: worldModel,
+		Wanted:     picModelsCfg.Picture,
+		Providers:  picModelsCfg.Providers,
 		Describer:  describer,
 	})
 
 	// 2. World/character stats catalog & values (`stats/http.ts`)
-	statsPath := filepath.Join(s.cfg.DataDir, "shared", "stats.json")
+	statsPath := core.SharedDir(s.cfg.DataDir, "stats.json")
 	if s.wikiDir != "" {
 		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
 	}
@@ -302,18 +309,21 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 				if def.On == "pair" && (isWorld || strings.TrimSpace(toward) == "") {
 					return fmt.Errorf("%s needs both characterId and toward.", name)
 				}
+				if def.On == "pair" && strings.TrimSpace(toward) == subject {
+					return fmt.Errorf("%s cannot point toward %s itself.", name, subject)
+				}
 				if def.On != "pair" && strings.TrimSpace(toward) != "" {
 					return fmt.Errorf("%s is not a pair state.", name)
 				}
 				if value != nil {
 					switch def.Kind {
 					case "number":
-						if num, ok := value.(float64); ok {
-							if num < def.Min {
-								value = def.Min
-							} else if num > def.Max {
-								value = def.Max
-							}
+						num, ok := value.(float64)
+						if !ok {
+							return fmt.Errorf("%s expects a number between %g and %g.", name, def.Min, def.Max)
+						}
+						if num < def.Min || num > def.Max {
+							return fmt.Errorf("%s must be between %g and %g.", name, def.Min, def.Max)
 						}
 					case "choice":
 						if sv, ok := value.(string); ok && len(def.Values) > 0 {
@@ -358,6 +368,18 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		provKeys = append(provKeys, k)
 	}
 	sort.Strings(provKeys)
+	keysURLByProvider := map[string]string{
+		"openrouter": "https://openrouter.ai/keys",
+		"openai":     "https://platform.openai.com/api-keys",
+		"anthropic":  "https://console.anthropic.com/settings/keys",
+		"google":     "https://aistudio.google.com/apikey",
+		"xai":        "https://console.x.ai/",
+		"deepseek":   "https://platform.deepseek.com/api_keys",
+		"groq":       "https://console.groq.com/keys",
+		"mistral":    "https://console.mistral.ai/api-keys",
+		"elevenlabs": "https://elevenlabs.io/app/settings/api-keys",
+		"openrp":     "https://openrp.ai/settings/keys",
+	}
 	entries := make([]providers.ProviderEntry, 0, len(provKeys))
 	for _, id := range provKeys {
 		spec := providers.BuiltinCatalog[id]
@@ -366,6 +388,7 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			Label:   spec.Name,
 			KeyName: strings.ToUpper(spec.ID) + "_API_KEY",
 			EnvVars: []string{strings.ToUpper(spec.ID) + "_API_KEY"},
+			KeysURL: keysURLByProvider[spec.ID],
 			Local:   spec.ID == "ollama" || spec.ID == "lmstudio",
 			Address: spec.BaseURL,
 		})
@@ -410,10 +433,19 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		SaveKey: func(provider, key string) error {
 			// Preserve existing custom baseURL & model instead of wiping them on key update.
 			_, prevURL, prevModel, _ := s.store.GetProviderKey(provider)
-			return s.store.SaveProviderKey(provider, key, prevURL, prevModel)
+			err := s.store.SaveProviderKey(provider, key, prevURL, prevModel)
+			if err == nil {
+				s.providerPause().ClearProvider(provider)
+				s.invalidateStartingModels()
+			}
+			return err
 		},
 		RemoveKey: func(provider string) error {
-			return s.store.DeleteProviderKey(provider)
+			err := s.store.DeleteProviderKey(provider)
+			if err == nil {
+				s.invalidateStartingModels()
+			}
+			return err
 		},
 		ReadAddress: func(entry providers.ProviderEntry) string {
 			var addrs map[string]string
@@ -455,7 +487,11 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			if err := s.store.SetWorldJSON("custom_providers", list); err != nil {
 				return err
 			}
-			return s.store.SaveProviderKey(cp.ID, key, cp.Address, "")
+			err := s.store.SaveProviderKey(cp.ID, key, cp.Address, "")
+			if err == nil {
+				s.invalidateStartingModels()
+			}
+			return err
 		},
 		DeleteCustom: func(id string) error {
 			var list []providers.CustomProvider
@@ -466,11 +502,15 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 					kept = append(kept, cp)
 				}
 			}
-			return s.store.SetWorldJSON("custom_providers", kept)
+			err := s.store.SetWorldJSON("custom_providers", kept)
+			if err == nil {
+				s.invalidateStartingModels()
+			}
+			return err
 		},
 		Picked: func() map[string]bool {
 			out := make(map[string]bool)
-			for _, p := range models.NewSelectionStore(s.store).PickedProviders() {
+			for _, p := range s.selectionStore().PickedProviders() {
 				out[p] = true
 			}
 			return out
@@ -512,6 +552,12 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			res := providers.LookUp(ctx, target, key, nil)
+			if res.Problem != "" {
+				ownRoot, _ := decisions.OwnRoot(entry.ID, target)
+				if decisions.DecidesAt(ctx, entry.ID, ownRoot, key, nil) {
+					return ""
+				}
+			}
 			return res.Problem
 		},
 		OnSaved: func(provider string) {
@@ -524,7 +570,7 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 	})
 
 	// 4. Scene portraits, backdrops & stickers (full manifest/outfits/patches/cut-stickers + immutable nosniff headers)
-	backdropsDir := filepath.Join(s.cfg.DataDir, "shared", "backdrops")
+	backdropsDir := core.SharedDir(s.cfg.DataDir, "backdrops")
 	if s.wikiDir != "" {
 		backdropsDir = scene.BackdropsBeside(s.wikiDir)
 	}
@@ -553,8 +599,11 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		}
 	})
 
-	// 5. Decision model selection (built-in JevRoutes + concurrent live FetchDecisionModels + ownRoot + routesWithPick)
+	// 5. Decision model selection (built-in JevRoutes + concurrent live FetchDecisionModels + decisions.OwnRoot + routesWithPick)
 	localOwnRoot := func(prov, raw string) string {
+		if r, ok := decisions.OwnRoot(prov, raw); ok {
+			return r
+		}
 		r := strings.TrimRight(strings.TrimSpace(raw), "/")
 		if r == "" {
 			if spec, ok := providers.BuiltinCatalog[prov]; ok {
@@ -606,8 +655,8 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 					defer wg.Done()
 					var found []decisions.JevRoute
 					for _, m := range decisions.FetchDecisionModels(ctx, p, rRoot, k, nil) {
-						// Filter duplicate OpenRouter `typesafe/jev-latest` (already in JevRoutes as `openrouter/jev-latest`).
-						if p == "openrouter" && strings.EqualFold(m.ID, "typesafe/jev-latest") {
+						// Filter duplicate OpenRouter `~typesafe/jev-latest` (already in JevRoutes as `openrouter/jev-latest`).
+						if p == "openrouter" && (strings.EqualFold(m.ID, "~typesafe/jev-latest") || strings.EqualFold(m.ID, "typesafe/jev-latest")) {
 							continue
 						}
 						found = append(found, decisions.JevRoute{
@@ -692,6 +741,11 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 					return true
 				}
 			}
+			var addrs map[string]string
+			_ = s.store.GetWorldJSON("provider_addresses", &addrs)
+			if strings.TrimSpace(addrs[provider]) != "" {
+				return true
+			}
 			return os.Getenv(strings.ToUpper(provider)+"_API_KEY") != ""
 		},
 		GetPicked: func() string {
@@ -702,6 +756,8 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			sel.Decision = ref
 			return s.writeModelSelection(sel)
 		},
+		Wanted:   s.pluginModelsConfig().Decision,
+		Providers: s.pluginModelsConfig().Providers,
 		Breaker:  decisionCB,
 		Failures: decisionFailures,
 	})
@@ -715,7 +771,8 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			customEmbProvs[cp.ID] = true
 		}
 	}
-	defModelsCfg := models.DefaultModelsConfig()
+	defModelsCfg := s.pluginModelsConfig()
+	memCfg := s.pluginMemoryConfig()
 	s.embedSvc = memory.NewEmbeddingModelsService(memory.EmbeddingModelsDeps{
 		ReadSelection: func() string { return s.readModelSelection().Embedding },
 		UpdateSelection: func(ref string) error {
@@ -723,21 +780,17 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			sel.Embedding = ref
 			return s.writeModelSelection(sel)
 		},
-		Configured: memory.EmbeddingChoice{
-			Provider: "openai",
-			Model:    "text-embedding-3-small",
-			Name:     "text-embedding-3-small",
-			BaseURL:  "https://api.openai.com/v1",
-			Vectors:  "openai/text-embedding-3-small",
-		},
+		Configured:      memory.ConfiguredChoice(memCfg.Embedding),
 		PreferredModels: defModelsCfg.Embedding,
 		PreferredProvs:  defModelsCfg.Providers,
 		CustomProviders: customEmbProvs,
 		UseVectors: func(vectors string) {
-			if mi := s.ensureFullMemoryIndex(); mi != nil && vectors != "" {
+			if mi := s.ensureFullMemoryIndex(); mi != nil {
 				mi.UseVectors(vectors)
-				go s.embedPendingMemoriesAsync()
 			}
+		},
+		FillIn: func() {
+			go s.embedPendingMemoriesAsync()
 		},
 		Progress: func() memory.EmbeddingProgress {
 			if mi := s.ensureFullMemoryIndex(); mi != nil {
@@ -757,7 +810,7 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			var out []memory.CustomEmbeddingModel
 			for _, cp := range list {
 				for _, m := range cp.Models {
-					if m.Use == "embedding" {
+					if m.Use == "memory" || m.Use == "embedding" {
 						out = append(out, memory.CustomEmbeddingModel{
 							Provider: cp.ID, ID: m.ID, Name: m.Name, Address: cp.Address,
 						})
@@ -774,8 +827,8 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 	if slots == nil {
 		slots = perception.NewBrainSlots(nil)
 	}
-	baseSettings := contextengine.DefaultContextSettings(s.cfg.MaxConcurrent)
-	contextengine.RegisterSettingsHTTP(mux, contextengine.NewSettingsStore(s.store), baseSettings, slots, func(id string) bool {
+	baseSettings := s.contextBaseSettings()
+	contextengine.RegisterSettingsHTTPWithModels(mux, s.contextSettingsStore(), baseSettings, slots, func(id string) bool {
 		chars, err := s.store.ListCharacters()
 		if err != nil {
 			return false
@@ -786,6 +839,22 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			}
 		}
 		return false
+	}, func(agentID string) int {
+		eff := s.selectionStore().Read(agentID)
+		if prov, mdl, ok := models.SplitModelRef(eff.Model); ok {
+			var customProvs []providers.CustomProvider
+			_ = s.store.GetWorldJSON("custom_providers", &customProvs)
+			for _, cp := range customProvs {
+				if cp.ID == prov {
+					for _, cm := range cp.Models {
+						if cm.ID == mdl && cm.ContextWindow > 0 {
+							return cm.ContextWindow
+						}
+					}
+				}
+			}
+		}
+		return baseSettings.MaxContextTokens
 	})
 
 	// 7. Voice profile & recording routes backed by workspaces/<id>/voice/

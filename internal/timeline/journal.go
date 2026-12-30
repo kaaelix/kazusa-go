@@ -5,11 +5,27 @@ import (
 	"strings"
 )
 
+// ValidJournalKinds mirrors `JOURNAL_KINDS` in `@kazusa/client`.
+var ValidJournalKinds = map[string]bool{
+	"task.started":         true,
+	"task.delayed":         true,
+	"task.stopped":         true,
+	"message.sent":         true,
+	"chat.created":         true,
+	"chat.renamed":         true,
+	"chat.members_changed": true,
+	"clock.changed":        true,
+	"attention.decided":    true,
+	"location.noticed":     true,
+	"memory.consolidated":  true,
+}
+
 type JournalEvent struct {
 	ID      string         `json:"id"`
 	Seq     int64          `json:"seq"`
 	SimTime float64        `json:"simTime"`
 	Kind    string         `json:"kind"`
+	ChatID  string         `json:"chatId,omitempty"`
 	Actors  []string       `json:"actors,omitempty"`
 	Payload map[string]any `json:"payload,omitempty"`
 }

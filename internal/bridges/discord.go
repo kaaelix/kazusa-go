@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,23 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 )
 
+const maxRememberedSpeakers = 500
+
+var (
+	reLinkCode = regexp.MustCompile(`^\s*([A-Za-z0-9]{6})\s*$`)
+	// Fatal Discord gateway close codes (`REFUSALS` in `bridges/discord.ts:43-47`).
+	discordRefusals = map[int]string{
+		4004: "Discord refused the token.",
+		4013: "Discord refused the bot's intents.",
+		4014: "Discord refused the Message Content intent: switch it on under Bot in the Developer Portal.",
+	}
+)
+
+type rememberedChannel struct {
+	names map[string]string // lowercase name -> userID ("" = ambiguous collision)
+	order []string          // FIFO cap at maxRememberedSpeakers
+}
+
 // DiscordBridge connects Discord channels to the Kazusa world simulation
 // and implements BridgeTransport for CoreBridge (webhooks, /link, Remove, PicturesOf, Readable).
 type DiscordBridge struct {
@@ -23,9 +41,62 @@ type DiscordBridge struct {
 	store    *store.Store
 	world    *sim.World
 	core     *CoreBridge
-	links    map[string]string            // discordChannelID -> worldLocationID
-	webhooks map[string]*discordgo.Webhook // discordChannelID -> Kazusa webhook
-	speakers map[string]map[string]string // discordChannelID -> displayName -> discordUserID
+	links    map[string]string              // discordChannelID -> worldLocationID
+	webhooks map[string]*discordgo.Webhook  // discordChannelID -> Kazusa webhook
+	speakers map[string]*rememberedChannel  // discordChannelID -> remembered names (500 LRU)
+	posters  map[string]map[string]bool     // discordChannelID -> lowercase character names posted here
+	lastErr  string
+	onLost   func(reason string)
+}
+
+// SetOnLost registers a post-connect fatal disconnect callback matching `handlers.lost(reason)` in `bridges/discord.ts:494`.
+func (b *DiscordBridge) SetOnLost(fn func(reason string)) {
+	b.mu.Lock()
+	b.onLost = fn
+	b.mu.Unlock()
+}
+
+// HandleCloseCode inspects a Discord gateway close code; for fatal refusals (4004/4013/4014)
+// it records the refusal, closes the session, and invokes the `onLost` callback (`bridges/discord.ts:490-496`).
+func (b *DiscordBridge) HandleCloseCode(code int) bool {
+	msg, fatal := discordRefusals[code]
+	if !fatal {
+		return false
+	}
+	b.mu.Lock()
+	b.lastErr = msg
+	sess := b.session
+	b.session = nil
+	cb := b.onLost
+	b.mu.Unlock()
+	if sess != nil {
+		_ = sess.Close()
+	}
+	if cb != nil {
+		cb(msg)
+	} else {
+		log.Printf("[discord] fatal gateway close (%d): %s", code, msg)
+	}
+	return true
+}
+
+func (b *DiscordBridge) onDisconnect(s *discordgo.Session, _ *discordgo.Disconnect) {
+	if s == nil {
+		return
+	}
+	// Check if discordgo already closed due to a fatal auth/intent refusal.
+	b.mu.Lock()
+	last := b.lastErr
+	cb := b.onLost
+	b.mu.Unlock()
+	for code, msg := range discordRefusals {
+		if strings.Contains(last, fmt.Sprintf("%d", code)) || last == msg {
+			if cb != nil {
+				cb(msg)
+			}
+			return
+		}
+	}
 }
 
 func NewDiscordBridge(st *store.Store, w *sim.World) *DiscordBridge {
@@ -34,7 +105,8 @@ func NewDiscordBridge(st *store.Store, w *sim.World) *DiscordBridge {
 		world:    w,
 		links:    make(map[string]string),
 		webhooks: make(map[string]*discordgo.Webhook),
-		speakers: make(map[string]map[string]string),
+		speakers: make(map[string]*rememberedChannel),
+		posters:  make(map[string]map[string]bool),
 	}
 	_ = st.GetWorldJSON("discord_links", &b.links)
 	b.core = NewCoreBridge(BridgeDeps{
@@ -98,10 +170,14 @@ func (b *DiscordBridge) Start(token string) error {
 	}
 	dg.AddHandler(b.onMessage)
 	dg.AddHandler(b.onInteraction)
+	dg.AddHandler(b.onDisconnect)
 	dg.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentMessageContent
 	if err := dg.Open(); err != nil {
-		return fmt.Errorf("discord open: %w", err)
+		msg := classifyDiscordOpenError(err)
+		b.lastErr = msg
+		return fmt.Errorf("%s", msg)
 	}
+	b.lastErr = ""
 	if dg.State != nil && dg.State.User != nil {
 		_, _ = dg.ApplicationCommandCreate(dg.State.User.ID, "", &discordgo.ApplicationCommand{
 			Name:        "link",
@@ -183,7 +259,49 @@ func (b *DiscordBridge) Status() map[string]any {
 	return map[string]any{
 		"connected": b.session != nil,
 		"user":      user,
+		"error":     b.lastErr,
 		"links":     linksCopy,
+	}
+}
+
+func classifyDiscordOpenError(err error) string {
+	s := err.Error()
+	for code, msg := range discordRefusals {
+		if strings.Contains(s, fmt.Sprintf("%d", code)) {
+			return msg
+		}
+	}
+	return "discord open: " + s
+}
+
+func (b *DiscordBridge) rememberLocked(channelID, userID string, names ...string) {
+	if channelID == "" || userID == "" {
+		return
+	}
+	rc := b.speakers[channelID]
+	if rc == nil {
+		rc = &rememberedChannel{names: make(map[string]string)}
+		b.speakers[channelID] = rc
+	}
+	for _, raw := range names {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		if prev, exists := rc.names[name]; exists {
+			// Ambiguous name shared by two different Discord users maps to "" and pings nobody (`bridges/discord.ts:242`).
+			if prev != "" && prev != userID {
+				rc.names[name] = ""
+			}
+			continue
+		}
+		rc.names[name] = userID
+		rc.order = append(rc.order, name)
+		for len(rc.order) > maxRememberedSpeakers {
+			oldest := rc.order[0]
+			rc.order = rc.order[1:]
+			delete(rc.names, oldest)
+		}
 	}
 }
 
@@ -230,11 +348,21 @@ func (b *DiscordBridge) Post(channelID string, line OutgoingLine) error {
 			return err
 		}
 		b.mu.Lock()
+		// Record character poster name so `@Character` never pings a Discord user (`bridges/discord.ts:247`).
+		if poster := strings.ToLower(strings.TrimSpace(line.Name)); poster != "" {
+			if b.posters[channelID] == nil {
+				b.posters[channelID] = make(map[string]bool)
+			}
+			b.posters[channelID][poster] = true
+		}
 		var spkCopy map[string]string
-		if chSpk := b.speakers[channelID]; len(chSpk) > 0 {
-			spkCopy = make(map[string]string, len(chSpk))
-			for k, v := range chSpk {
-				spkCopy[k] = v
+		if rc := b.speakers[channelID]; rc != nil && len(rc.names) > 0 {
+			chPosters := b.posters[channelID]
+			spkCopy = make(map[string]string, len(rc.names))
+			for k, v := range rc.names {
+				if v != "" && !chPosters[k] {
+					spkCopy[k] = v
+				}
 			}
 		}
 		b.mu.Unlock()
@@ -330,17 +458,27 @@ func (b *DiscordBridge) Check(channelID string) ChannelCheck {
 	}
 	ch, err := s.Channel(channelID)
 	if err != nil {
+		var restErr *discordgo.RESTError
+		if errors.As(err, &restErr) && restErr.Response != nil {
+			if restErr.Response.StatusCode == http.StatusForbidden {
+				return ChannelCheck{Problem: "Bot doesn't have permission to view this channel."}
+			}
+			if restErr.Response.StatusCode == http.StatusNotFound {
+				return ChannelCheck{Problem: "Discord couldn't find that channel."}
+			}
+		}
 		return ChannelCheck{Problem: fmt.Sprintf("Cannot see channel %s: %v", channelID, err)}
 	}
 	if ch.Type != discordgo.ChannelTypeGuildText && ch.Type != discordgo.ChannelTypeGuildNews {
 		return ChannelCheck{Name: ch.Name, Problem: "Only text and announcement channels can be linked."}
 	}
-	if s.State != nil && s.State.User != nil {
-		if perms, perr := s.State.UserChannelPermissions(s.State.User.ID, channelID); perr == nil {
-			if perms&discordgo.PermissionManageWebhooks == 0 {
-				return ChannelCheck{Name: ch.Name, Problem: "Bot needs Manage Webhooks permission in this channel."}
-			}
+	// Probe real webhook access (`bridges/discord.ts`: distinguishes 403 Manage Webhooks vs 404).
+	if _, werr := b.webhookFor(s, channelID); werr != nil {
+		var restErr *discordgo.RESTError
+		if errors.As(werr, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusForbidden {
+			return ChannelCheck{Name: ch.Name, Problem: "Bot needs Manage Webhooks permission in this channel."}
 		}
+		return ChannelCheck{Name: ch.Name, Problem: fmt.Sprintf("Cannot manage webhooks in this channel: %v", werr)}
 	}
 	server := ""
 	if ch.GuildID != "" {
@@ -396,14 +534,17 @@ func (b *DiscordBridge) onMessage(s *discordgo.Session, m *discordgo.MessageCrea
 	if m.Member != nil && m.Member.Nick != "" {
 		authorName = m.Member.Nick
 	}
-	// Match bridges/discord.ts: redeem 6-char link codes sent directly via Discord DM (`m.GuildID == ""`).
+	// Match bridges/discord.ts:34: strict 6-char alphanumeric LINK_CODE in DMs (`m.GuildID == ""`).
 	if m.GuildID == "" {
-		code := strings.TrimSpace(m.Content)
+		match := reLinkCode.FindStringSubmatch(m.Content)
+		if len(match) < 2 {
+			return
+		}
 		b.mu.Lock()
 		core := b.core
 		b.mu.Unlock()
-		if core != nil && len(code) >= 6 && len(code) <= 12 {
-			reply := core.Redeem(code, PlatformAccount{ID: m.Author.ID, Name: authorName}, time.Now())
+		if core != nil {
+			reply := core.Redeem(match[1], PlatformAccount{ID: m.Author.ID, Name: authorName}, time.Now())
 			_, _ = s.ChannelMessageSend(m.ChannelID, reply)
 		}
 		return
@@ -438,12 +579,9 @@ func (b *DiscordBridge) onMessage(s *discordgo.Session, m *discordgo.MessageCrea
 		Pictures:  PicturesOf(atts),
 	}
 	b.mu.Lock()
-	if b.speakers[m.ChannelID] == nil {
-		b.speakers[m.ChannelID] = make(map[string]string)
-	}
-	b.speakers[m.ChannelID][authorName] = m.Author.ID
-	if m.Author.Username != "" {
-		b.speakers[m.ChannelID][m.Author.Username] = m.Author.ID
+	b.rememberLocked(m.ChannelID, m.Author.ID, authorName, m.Author.Username, m.Author.GlobalName)
+	for _, u := range m.Mentions {
+		b.rememberLocked(m.ChannelID, u.ID, u.GlobalName, u.Username)
 	}
 	core := b.core
 	b.mu.Unlock()

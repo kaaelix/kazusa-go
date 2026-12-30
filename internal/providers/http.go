@@ -284,11 +284,18 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 				return
 			}
 		}
+		prevAddr := ""
+		if deps.ReadAddress != nil && entry.Address != "" {
+			prevAddr = deps.ReadAddress(entry)
+		}
 		if deps.WriteAddress != nil && entry.Address != "" {
 			_ = deps.WriteAddress(entry, addr)
 		}
 		if deps.SaveKey != nil {
 			if err := deps.SaveKey(entry.ID, key); err != nil {
+				if deps.WriteAddress != nil && entry.Address != "" {
+					_ = deps.WriteAddress(entry, prevAddr)
+				}
 				writeMu.Unlock()
 				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return

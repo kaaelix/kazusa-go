@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -21,10 +22,12 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/migrations"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
+	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/sim"
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
@@ -34,6 +37,23 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "pack-portraits" {
+		if len(os.Args) < 3 || os.Args[2] == "-h" || os.Args[2] == "--help" {
+			fmt.Fprintln(os.Stderr, "Usage: kazusa pack-portraits <workspaceDir>")
+			if len(os.Args) >= 3 {
+				os.Exit(0)
+			}
+			os.Exit(2)
+		}
+		res, err := scene.PackPortraits(os.Args[2])
+		if err != nil {
+			log.Fatalf("pack-portraits: %v", err)
+		}
+		out, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Println(string(out))
+		return
+	}
+
 	// Respect GOMEMLIMIT if configured by the operator (do not force a 48 MiB ceiling that thrashes GC on large casts).
 	cfg := config.Load()
 
@@ -52,17 +72,216 @@ func main() {
 
 	wikiDir := os.Getenv("KAZUSA_WIKI_DIR")
 	workspacesDir := os.Getenv("KAZUSA_WORKSPACES_DIR")
+	worldDir := ""
+	if wikiDir != "" {
+		worldDir = filepath.Dir(filepath.Dir(wikiDir))
+	}
+	pluginCfg := config.LoadPluginConfig(worldDir, cfg.DataDir)
+	userID, userName := "owner", "Sensei"
+	if worldDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(worldDir, "package.json")); err == nil {
+			var pkg struct {
+				Kazusa struct {
+					Config struct {
+						User struct {
+							ID   string `json:"id"`
+							Name string `json:"name"`
+						} `json:"user"`
+					} `json:"config"`
+				} `json:"kazusa"`
+			}
+			if json.Unmarshal(raw, &pkg) == nil {
+				if pkg.Kazusa.Config.User.ID != "" {
+					userID = pkg.Kazusa.Config.User.ID
+				}
+				if pkg.Kazusa.Config.User.Name != "" {
+					userName = pkg.Kazusa.Config.User.Name
+				}
+			}
+		}
+	}
+	var userPluginCfg struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if pluginCfg.Decode("user", &userPluginCfg) {
+		if userPluginCfg.ID != "" {
+			userID = userPluginCfg.ID
+		}
+		if userPluginCfg.Name != "" {
+			userName = userPluginCfg.Name
+		}
+	}
+	if worldDir != "" {
+		world.ClearStaleLocks(worldDir)
+		world.RecoverStarts(worldDir,
+			func(id string) []world.KeptNight {
+				var sr memory.SleepStateRecord
+				if !st.GetAgentJSON(id, "sleep_runs", &sr) || len(sr.Runs) == 0 {
+					return nil
+				}
+				nights := make([]world.KeptNight, 0, len(sr.Runs))
+				for _, run := range sr.Runs {
+					post := make(map[string]*string, len(run.Postimages))
+					for k, v := range run.Postimages {
+						cp := v
+						post[k] = &cp
+					}
+					nights = append(nights, world.KeptNight{Preimages: run.Preimages, Postimages: post})
+				}
+				return nights
+			},
+			func(id string) int {
+				var sr memory.SleepStateRecord
+				if !st.GetAgentJSON(id, "sleep_runs", &sr) {
+					return 0
+				}
+				return len(sr.Runs)
+			},
+		)
+	}
+	migStage := stage.NewManager(st)
+	migSel := models.NewSelectionStore(st)
+	migStats := map[string]migrations.StatToward{}
+	for _, aid := range st.ListAgentIDs("stats") {
+		var rec stats.FullRecord
+		if st.GetAgentJSON(aid, "stats", &rec) && len(rec.Toward) > 0 {
+			tw := migrations.StatToward{}
+			for target, m := range rec.Toward {
+				inner := make(map[string]any, len(m))
+				for k, v := range m {
+					inner[k] = v
+				}
+				tw[target] = inner
+			}
+			migStats[aid] = tw
+		}
+	}
+	migLocs := map[string]migrations.LocPos{}
+	for _, aid := range st.ListAgentIDs("location") {
+		var lr location.LocationRecord
+		if st.GetAgentJSON(aid, "location", &lr) && lr.PlaceID != "" {
+			migLocs[aid] = migrations.LocPos{PlaceID: lr.PlaceID, Since: lr.Since}
+		}
+	}
+	migFam := map[string]memory.FamiliarityRecord{}
+	for _, aid := range st.ListAgentIDs("familiarity") {
+		var fr memory.FamiliarityRecord
+		if st.GetAgentJSON(aid, "familiarity", &fr) && len(fr) > 0 {
+			migFam[aid] = fr
+		}
+	}
 	if err := migrations.Run(st, []migrations.Migration{
 		migrations.PlayAsMigration(migrations.PlayAsDeps{
-			OperatorID: "owner",
+			OperatorID: userID,
 			WorldWiki:  wikiDir,
+			OwnWikis: func() []string {
+				if workspacesDir == "" {
+					return nil
+				}
+				entries, err := os.ReadDir(workspacesDir)
+				if err != nil {
+					return nil
+				}
+				var out []string
+				for _, e := range entries {
+					if e.IsDir() {
+						out = append(out, filepath.Join(workspacesDir, e.Name(), "wiki"))
+					}
+				}
+				return out
+			},
+			IsAgent: func(id string) bool {
+				if id == "" {
+					return false
+				}
+				if _, ok := st.GetCharacter(id); ok {
+					return true
+				}
+				if workspacesDir != "" {
+					if fi, err := os.Stat(filepath.Join(workspacesDir, id)); err == nil && fi.IsDir() {
+						return true
+					}
+				}
+				return false
+			},
+			Stats:       migStats,
+			Locations:   migLocs,
+			Familiarity: migFam,
+			SaveStats: func(agentID string, toward migrations.StatToward) error {
+				var rec stats.FullRecord
+				_ = st.GetAgentJSON(agentID, "stats", &rec)
+				nextToward := make(map[string]map[string]stats.StatEntry, len(toward))
+				for target, m := range toward {
+					inner := make(map[string]stats.StatEntry, len(m))
+					for k, v := range m {
+						if ve, ok := v.(stats.StatEntry); ok {
+							inner[k] = ve
+						}
+					}
+					nextToward[target] = inner
+				}
+				rec.Toward = nextToward
+				return st.SetAgentJSON(agentID, "stats", rec)
+			},
+			SaveLocation: func(agentID string, pos migrations.LocPos) error {
+				return st.SetAgentJSON(agentID, "location", location.LocationRecord{PlaceID: pos.PlaceID, Since: pos.Since})
+			},
+			SaveFamiliarity: func(agentID string, rec memory.FamiliarityRecord) error {
+				return st.SetAgentJSON(agentID, "familiarity", rec)
+			},
+			OldChats: func() int {
+				var chats []map[string]any
+				_ = st.GetWorldJSON("chats", &chats)
+				n := 0
+				for _, ch := range chats {
+					if cid, _ := ch["id"].(string); strings.Contains(cid, userID) {
+						n++
+					}
+				}
+				return n
+			},
+			Playing: func() string {
+				if id, ok := migStage.Playing(userID); ok {
+					return id
+				}
+				return ""
+			},
+			Play: func(id string) error {
+				return migStage.PlayAsPlayer(id, userID, userName, time.Now().UnixMilli(), false)
+			},
 		}),
 		migrations.AronaInWorldMigration(migrations.AronaInWorldDeps{
-			Face: func() string { return "arona" },
+			Face: func() string {
+				if wikiDir != "" {
+					if f := core.ReadFace(filepath.Dir(filepath.Dir(wikiDir))); f != "" {
+						return f
+					}
+				}
+				return "arona"
+			},
 			HasPage: func(id string) bool {
-				return os.Getenv("KAZUSA_CLEAN_LEGACY_FILES") == "1" && workspacesDir != "" && id != ""
+				if id == "" || wikiDir == "" {
+					return false
+				}
+				_, err := os.Stat(filepath.Join(wikiDir, "characters", id+".md"))
+				return err == nil
 			},
 			WorkspaceOf: func(id string) string { return filepath.Join(workspacesDir, id) },
+			KeepModel: func(id string) (bool, error) {
+				ov := migSel.Overrides(id)
+				if ov.Model == "" && ov.Thinking == "" {
+					return false, nil
+				}
+				consoleScope := "console"
+				if cur := migSel.Overrides(consoleScope); cur.Model != "" || cur.Thinking != "" {
+					return false, nil
+				}
+				if _, err := migSel.Update(consoleScope, models.ModelSelection{Model: ov.Model, Thinking: ov.Thinking}); err != nil {
+					return false, err
+				}
+				return true, nil
+			},
 		}),
 	}); err != nil {
 		log.Printf("[migrations] warning: %v", err)
@@ -83,11 +302,12 @@ func main() {
 		log.Fatalf("open messages fts db: %v", err)
 	}
 	defer msgDB.Close()
-	decDB, err := perception.OpenDecisionDatabase(filepath.Join(cfg.DataDir, "decisions.sqlite"))
+	percStores := perception.OpenPerceptionStoresAt(st, filepath.Join(cfg.DataDir, "decisions.sqlite"))
+	defer percStores.Close()
+	decDB, err := percStores.DB()
 	if err != nil {
-		log.Fatalf("open decisions db: %v", err)
+		log.Printf("[perception] warning: open decisions db: %v", err)
 	}
-	defer decDB.Close()
 	memIdx, err := memory.OpenIndexDB(filepath.Join(cfg.DataDir, "memory_index.sqlite"))
 	if err != nil {
 		log.Fatalf("open memory fts db: %v", err)
@@ -99,6 +319,7 @@ func main() {
 		}
 	}
 	pCfg := perception.DefaultConfig()
+	pluginCfg.Decode("perception", &pCfg)
 	brainSlots := perception.NewBrainSlots(nil)
 	sysAgentID := "arona"
 	if wikiDir != "" {
@@ -172,8 +393,8 @@ func main() {
 			return messaging.PlaceRef{PlaceID: placeID, Title: wm.PlaceLabel(placeID)}, true
 		},
 		NameOf: func(id string) string {
-			if id == "" || id == "owner" || id == "user:sensei" {
-				return "Sensei"
+			if id == "" || id == "owner" || id == "user:sensei" || id == userID {
+				return userName
 			}
 			if name, ok := st.GetCharacterName(id); ok {
 				return name
@@ -190,7 +411,7 @@ func main() {
 			return sysAgentID
 		},
 	})
-	statsPath := filepath.Join(cfg.DataDir, "shared", "stats.json")
+	statsPath := core.SharedDir(cfg.DataDir, "stats.json")
 	if wikiDir != "" {
 		statsPath = filepath.Join(filepath.Dir(wikiDir), "stats.json")
 	}
@@ -207,8 +428,11 @@ func main() {
 	}
 	defer discord.Stop()
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	lifetime := core.NewLifetime()
+	lifetime.Follow(sigCtx)
+	ctx := lifetime.Context()
 
 	go simWorld.Run(ctx)
 	// Unified simulation now runs exclusively through taskman + perception + runCharacterTurn
@@ -253,7 +477,7 @@ func main() {
 			}
 			if !anyPlayed {
 				_, _, simSec := simWorld.State()
-				_ = stg.PlayAsPlayer(wp.Kazusa.DefaultUserCharacter, "owner", "Sensei", int64(simSec*1000), false)
+				_ = stg.PlayAsPlayer(wp.Kazusa.DefaultUserCharacter, userID, userName, int64(simSec*1000), false)
 			}
 		}
 	}
@@ -275,6 +499,7 @@ func main() {
 	}()
 
 	<-ctx.Done()
+	lifetime.NoteShutdown("signal")
 	log.Println("shutting down kazusa-go...")
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -9,11 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
+	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
@@ -40,7 +43,7 @@ func (ss sqliteSleepStore) Register(agentID string, state memory.SleepStateRecor
 }
 
 func (s *Server) loadStatsCatalog() []stats.StatDef {
-	statsPath := filepath.Join(s.cfg.DataDir, "shared", "stats.json")
+	statsPath := core.SharedDir(s.cfg.DataDir, "stats.json")
 	if s.wikiDir != "" {
 		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
 	}
@@ -55,7 +58,7 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 	if s.sleepSvc != nil {
 		return s.sleepSvc
 	}
-	cfg := memory.DefaultMemoryConfig()
+	cfg := s.pluginMemoryConfig()
 	s.sleepSvc = memory.NewSleepService(memory.SleepDeps{
 		Enabled:      cfg.Sleep.Enabled,
 		Categories:   cfg.Sleep.Categories,
@@ -67,7 +70,14 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 		WorkspaceOf:  func(agentID string) string { return s.safeWorkspaceDir(agentID) },
 		Store:        sqliteSleepStore{st: s.store},
 		WentOver: func(agentID string) bool {
-			return world.WentOverADay(s.safeWorkspaceDir(agentID))
+			runs := 0
+			if s.store != nil {
+				var sr memory.SleepStateRecord
+				if s.store.GetAgentJSON(agentID, "sleep_runs", &sr) {
+					runs = len(sr.Runs)
+				}
+			}
+			return world.WentOverADayWithSleepRuns(s.safeWorkspaceDir(agentID), runs)
 		},
 		Touched: func(agentID string, since int64) []string {
 			seen := map[string]bool{}
@@ -78,16 +88,20 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 					out = append(out, id)
 				}
 			}
-			// Match memory/register.ts:650-665: use familiarity uses since `since` + recent company, never dump all files.
+			// Match memory/familiarity.ts `Since()` 1-hour lookback + company.
+			lookback := since
+			if lookback != clock.NEVER {
+				lookback = since - 3_600_000
+			}
 			var famRec memory.FamiliarityRecord
 			if s.store != nil && s.store.GetAgentJSON(agentID, "familiarity", &famRec) {
 				for id, u := range famRec {
-					if u.Since >= since {
+					if u.Since >= lookback {
 						add(id)
 						continue
 					}
 					for _, rt := range u.Recent {
-						if rt >= since {
+						if rt >= lookback {
 							add(id)
 							break
 						}
@@ -223,7 +237,11 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 			case "kazusa-results#looked-back":
 				return "Looked back on what happened."
 			case "kazusa-results#page-unknown":
-				return fmt.Sprintf("No page named %v yet. Similar: %v", values["name"], values["similar"])
+				sim := values["pages"]
+				if sim == nil {
+					sim = values["similar"]
+				}
+				return fmt.Sprintf("No page named %v yet. Similar: %v", values["name"], sim)
 			case "kazusa-results#reflect-unread":
 				return fmt.Sprintf("Recall %v before replacing its full text.", values["name"])
 			case "kazusa-results#reflect-replace-missing":
@@ -235,38 +253,20 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 			}
 		},
 		StatesText: func(agentID string, people []string) string {
-			cat := stats.Reviewed(s.loadStatsCatalog())
+			cat := s.loadStatsCatalog()
 			if len(cat) == 0 {
 				return ""
 			}
 			var rec stats.FullRecord
 			_ = s.store.GetAgentJSON(agentID, "stats", &rec)
-			var lines []string
-			for _, d := range cat {
-				if d.On == "character" {
-					var ep *stats.StatEntry
-					if e, ok := stats.EntryOf(&rec, stats.StatTarget{Name: d.Name}); ok {
-						ep = &e
-					}
-					val := stats.StatValue(d, ep)
-					word, _ := stats.StatWordAndMeaning(d, val)
-					lines = append(lines, fmt.Sprintf("- Self (`about: \"me\"`) %s = %s — %s", d.Name, word, stats.DescribeStat(d)))
-				}
-			}
+			labelled := make([]stats.LabelledPerson, 0, len(people))
 			for _, p := range people {
-				for _, d := range cat {
-					if d.On == "pair" {
-						var ep *stats.StatEntry
-						if e, ok := stats.EntryOf(&rec, stats.StatTarget{Name: d.Name, Toward: p}); ok {
-							ep = &e
-						}
-						val := stats.StatValue(d, ep)
-						word, _ := stats.StatWordAndMeaning(d, val)
-						lines = append(lines, fmt.Sprintf("- Toward %s (`%s`) %s = %s — %s", s.actorName(p), p, d.Name, word, stats.DescribeStat(d)))
-					}
-				}
+				labelled = append(labelled, stats.LabelledPerson{
+					ID:    p,
+					Label: fmt.Sprintf("%s (`%s`)", s.actorName(p), p),
+				})
 			}
-			return strings.Join(lines, "\n")
+			return stats.ReviewText(cat, &rec, labelled)
 		},
 		StatesApply: func(agentID string, people []string, answer any) ([]string, []string, error) {
 			cat := s.loadStatsCatalog()
@@ -448,7 +448,19 @@ func (s *Server) activeBatchEmbedder() *memory.BatchEmbedder {
 			return s.cfg.DefaultKey
 		}
 		return os.Getenv(strings.ToUpper(choice.Provider) + "_API_KEY")
-	}, nil)
+	}, func(outcome string, texts, chars, inputTokens int) {
+		recorder.NoteCall(recorder.OwnCall{
+			Kind:     "embed",
+			Provider: choice.Provider,
+			Model:    choice.Model,
+			Extra: map[string]any{
+				"outcome":     outcome,
+				"texts":       texts,
+				"chars":       chars,
+				"inputTokens": inputTokens,
+			},
+		})
+	})
 }
 
 func (s *Server) embedPendingMemoriesAsync() {
@@ -504,9 +516,14 @@ func (s *Server) embedQueryVector(query string) []float32 {
 // recollectOnYourMind mirrors `memory/recollect.ts` + `memory/retrieve.ts` + `memory/render.ts`
 // (`RenderOnYourMind`) used by `context-engine/context-engine.ts` for each character turn.
 func (s *Server) recollectOnYourMind(charID, stimulus, taskDesc, charLoc string, hereIDs []string, curSimMS int64, maxTokens int) string {
+	text, _ := s.recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc, hereIDs, nil, curSimMS, maxTokens)
+	return text
+}
+
+func (s *Server) recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc string, hereIDs, awaitingIDs []string, curSimMS int64, maxTokens int) (string, []string) {
 	mi := s.ensureFullMemoryIndex()
 	if mi == nil {
-		return ""
+		return "", nil
 	}
 	here := make([]string, 0, len(hereIDs)+1)
 	if charLoc != "" {
@@ -514,47 +531,137 @@ func (s *Server) recollectOnYourMind(charID, stimulus, taskDesc, charLoc string,
 	}
 	here = append(here, hereIDs...)
 
-	var famMap map[string]float64
+	famMap := make(map[string]float64)
+	decay := s.pluginMemoryConfig().Familiarity.Decay
 	if s.store != nil {
 		var famRec map[string]memory.Uses
 		if s.store.GetAgentJSON(charID, "familiarity", &famRec) && len(famRec) > 0 {
-			famMap = make(map[string]float64, len(famRec))
-			decay := memory.DefaultFamiliarityConfig().Decay
 			for id, uses := range famRec {
 				famMap[id] = memory.Activation(uses, curSimMS, decay)
 			}
 		}
 	}
+	// Merge personal page `seen` / newest-note timestamps (`fromPage` in `memory/familiarity.ts`).
+	for id, pg := range mi.Personal(charID) {
+		if _, exists := famMap[id]; exists {
+			continue
+		}
+		latest := pg.Frontmatter.Seen
+		for _, n := range pg.Notes {
+			if n.Date > latest {
+				latest = n.Date
+			}
+		}
+		if latest != "" {
+			if t, err := time.Parse("2006-01-02", latest); err == nil {
+				u := memory.Uses{Recent: []int64{t.UTC().UnixMilli()}}
+				famMap[id] = memory.Activation(u, curSimMS, decay)
+			}
+		}
+	}
 
 	var plans []string
-	if ws := s.safeWorkspaceDir(charID); ws != "" && curSimMS > 0 {
+	if ws := s.safeWorkspaceDir(charID); ws != "" && curSimMS != clock.NEVER {
 		if rawMem, err := os.ReadFile(filepath.Join(ws, "MEMORY.md")); err == nil {
 			dayStr := time.UnixMilli(curSimMS).UTC().Format("2006-01-02")
 			plans = memory.PlansOn(string(rawMem), dayStr)
 		}
 	}
-	req := memory.BrainRequest(charID, stimulus, taskDesc, here, plans, curSimMS)
+	req := memory.BrainRequest(charID, stimulus, taskDesc, here, awaitingIDs, curSimMS)
+	req.Plans = plans
 	if strings.TrimSpace(req.Stimulus) == "" && strings.TrimSpace(stimulus) != "" {
 		// Support plain non-envelope stimulus strings (e.g. task wakes, direct prompts) alongside bullet envelopes.
 		req.Stimulus = strings.TrimSpace(stimulus)
 	}
 	req.Familiarity = famMap
-	if qv := s.embedQueryVector(req.Stimulus); len(qv) > 0 {
-		req.QueryVector = qv
-	}
-	entities := memory.RetrieveFull(mi, req)
-	if len(entities) == 0 {
-		return ""
+	// Batch-embed all distinct SearchConcerns via `memory.EmbedQueries` (`memory/embeddings.ts` + `memory/register.ts`).
+	if emb := s.activeBatchEmbedder(); emb != nil {
+		concerns := memory.SearchConcerns(req)
+		texts := make([]string, 0, len(concerns))
+		for _, c := range concerns {
+			if strings.TrimSpace(c.Text) != "" {
+				texts = append(texts, c.Text)
+			}
+		}
+		if len(texts) > 0 {
+			if qvs := memory.EmbedQueries(context.Background(), emb, texts, nil); len(qvs) > 0 {
+				req.QueryVectors = qvs
+				req.QueryVector = qvs[0]
+			}
+		}
 	}
 	if maxTokens <= 0 {
 		maxTokens = 1500
 	}
-	rendered, _ := memory.RenderOnYourMind(entities, memory.RenderOptions{
-		MaxTokens: maxTokens,
-		NameOf:    s.actorName,
-		Focus:     &memory.Focus{Now: curSimMS},
-	})
-	return strings.TrimSpace(rendered)
+	// Pass 1 (`memory/recollect.ts` 2-pass episodes -> wiki): fetch up to 2 relevant recent
+	// conversation episodes with `memory.LinkedPages` wiki cues, and feed their lines into
+	// `req.Recalled` BEFORE `memory.RetrieveFull` so `SigEpisode` surfaces entities mentioned there.
+	var epLines []string
+	if s.msgSvc != nil && strings.TrimSpace(req.Stimulus) != "" && maxTokens >= 600 {
+		maxEp := 2
+		epBudget := maxTokens / 4
+		if epBudget > 400 {
+			epBudget = 400
+		}
+		linked := memory.LinkedPages(mi, req, req.Stimulus+"\n"+req.Background, nil)
+		pageLinks := make([]messaging.PageLink, 0, len(linked))
+		for _, lp := range linked {
+			pageLinks = append(pageLinks, messaging.PageLink{
+				ID:      lp.ID,
+				Names:   lp.Names,
+				Words:   lp.Words,
+				Vectors: lp.Vectors,
+			})
+		}
+		epQ := messaging.EpisodeSearchQuery{
+			Texts:   []string{req.Stimulus},
+			Pages:   pageLinks,
+			Recency: &messaging.EpisodeRecency{Now: curSimMS},
+			Limits:  &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
+		}
+		if len(req.QueryVector) > 0 {
+			vecModel := ""
+			if emb := s.activeBatchEmbedder(); emb != nil {
+				vecModel = emb.Vectors
+			}
+			epQ.Vectors = &messaging.EpisodeVectors{Model: vecModel, ByText: [][]float32{req.QueryVector}}
+		}
+		eps := s.msgSvc.Episodes(charID, epQ, epBudget)
+		for _, ep := range eps {
+			var lines []string
+			for _, m := range ep.Lines {
+				who := m.SenderName
+				if who == "" {
+					who = s.actorName(m.Sender)
+				}
+				lines = append(lines, fmt.Sprintf("[%s] %s: %s", contextengine.FormatSimTime(m.Timestamp), who, m.Text))
+			}
+			if len(lines) > 0 {
+				block := strings.Join(lines, "\n")
+				epLines = append(epLines, block)
+				req.Recalled = append(req.Recalled, block)
+			}
+		}
+	}
+	// Pass 2: retrieve wiki pages enriched with `SigEpisode` from Pass 1.
+	entities := memory.RetrieveFull(mi, req)
+	var sections []string
+	var renderedIDs []string
+	if len(entities) > 0 {
+		rendered, ids := memory.RenderOnYourMind(entities, memory.RenderOptions{
+			MaxTokens: maxTokens,
+			NameOf:    s.actorName,
+			Focus:     &memory.Focus{Now: curSimMS},
+		})
+		renderedIDs = ids
+		if t := strings.TrimSpace(rendered); t != "" {
+			sections = append(sections, t)
+		}
+	}
+	if len(epLines) > 0 {
+		sections = append(sections, "From earlier conversations:\n"+strings.Join(epLines, "\n---\n"))
+	}
+	return strings.TrimSpace(strings.Join(sections, "\n\n")), renderedIDs
 }
 
 // activeRecallText mirrors `recall` tool execution in kazusa-ref `memory/register.ts:1091-1138`.
@@ -566,12 +673,15 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 		maxEp := memory.ActiveRecall.Episodes.Count
 		budget := memory.ActiveRecall.Episodes.Tokens
 		epQ := messaging.EpisodeSearchQuery{
-			Texts:   []string{query},
-			Recency: &messaging.EpisodeRecency{Now: simMS},
-			Limits:  &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
+			Texts:  []string{query},
+			Limits: &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
 		}
 		if len(qv) > 0 {
-			epQ.Vectors = &messaging.EpisodeVectors{ByText: [][]float32{qv}}
+			vecModel := ""
+			if emb := s.activeBatchEmbedder(); emb != nil {
+				vecModel = emb.Vectors
+			}
+			epQ.Vectors = &messaging.EpisodeVectors{Model: vecModel, ByText: [][]float32{qv}}
 		}
 		eps := s.msgSvc.Episodes(charID, epQ, budget)
 		for i, ep := range eps {
@@ -707,8 +817,15 @@ func (s *Server) initSpeechHooks() {
 	if s.msgSvc == nil {
 		return
 	}
+	var outbox messaging.OutboxStore
+	if s.msgStore != nil {
+		if ob, err := messaging.NewSQLiteOutbox(s.msgStore); err == nil {
+			outbox = ob
+		}
+	}
 	s.msgSvc.SetSpeechHooks(messaging.SpeechHooks{
-		Rates: messaging.DefaultComposingRates(),
+		Outbox: outbox,
+		Rates:  messaging.DefaultComposingRates(),
 		SleepSim: func(ctx context.Context, simMS int64, hurry <-chan struct{}) bool {
 			if simMS <= 0 {
 				return true
@@ -765,46 +882,46 @@ func (s *Server) initSpeechHooks() {
 			if len(speakingNames) == 0 && facts.Turn != "" {
 				speakingNames = append(speakingNames, s.actorName(facts.Turn))
 			}
-			timeout := time.Duration(perception.DefaultConfig().DecisionTimeoutMS) * time.Millisecond
+			timeout := time.Duration(s.pluginPerceptionConfig().DecisionTimeoutMS) * time.Millisecond
 			if timeout <= 0 || timeout > 8*time.Second {
 				timeout = 5 * time.Second
 			}
 			jctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
-			if endpointURL, apiKey, model, isJev := s.resolveJevDecisionEndpoint(); isJev && endpointURL != "" && model != "" && decisionCB.Allow(time.Now()) {
-				stateObj := map[string]any{
-					"character":   map[string]any{"id": agentID, "name": s.actorName(agentID)},
-					"brainStatus": "busy_thinking",
-					"currentSpeech": map[string]any{
-						"sessionKey": curSK,
-						"medium":     "speaking",
-						"said":       curSaid,
-						"unsaid":     curUnsaid,
-					},
-					"speech": map[string]any{
-						"sessionKey": curSK,
-						"medium":     "speaking",
-						"floor": map[string]any{
-							"speaking": speakingNames,
-							"turn":     facts.Turn,
-							"waiting":  facts.Waiting,
-						},
-					},
-				}
-				stateBytes, _ := json.Marshal(stateObj)
-				questions := map[string]any{
+			stateObj := map[string]any{
+				"character":   map[string]any{"id": agentID, "name": s.actorName(agentID)},
+				"brainStatus": "busy_thinking",
+				"currentSpeech": map[string]any{
+					"sessionKey": curSK,
+					"medium":     "speaking",
+					"said":       curSaid,
+					"unsaid":     curUnsaid,
+				},
+				"speech": map[string]any{
+					"sessionKey": curSK,
+					"medium":     "speaking",
 					"floor": map[string]any{
-						"type":         "choice",
-						"instructions": "The character is about to say currentSpeech.unsaid in a face-to-face conversation, and someone else has the floor. How badly do they want in?",
-						"criteria": map[string]string{
-							"CUT_IN": "Rare: speak right now over the current speaker out of anger, alarm, urgent correction, or a habit of interrupting.",
-							"NEXT":   "Ordinary lively conversation: jump in at the next pause.",
-							"WAIT":   "Let the current speaker finish completely and let more eager people speak first out of deference, shyness, laziness, or low urgency.",
-						},
+						"speaking": speakingNames,
+						"turn":     facts.Turn,
+						"waiting":  facts.Waiting,
 					},
-				}
-				ans, usage, err := callJevEvaluate(jctx, endpointURL, apiKey, model, string(stateBytes), questions)
-				s.recordDecisionUsage(agentID, "jev", model, usage, err != nil)
+				},
+			}
+			stateBytes, _ := json.Marshal(stateObj)
+			questions := map[string]any{
+				"floor": map[string]any{
+					"type":         "choice",
+					"instructions": "The character is about to say currentSpeech.unsaid in a face-to-face conversation, and someone else has the floor. How badly do they want in?",
+					"criteria": map[string]string{
+						"CUT_IN": "Rare: speak right now over the current speaker out of anger, alarm, urgent correction, or a habit of interrupting.",
+						"NEXT":   "Ordinary lively conversation: jump in at the next pause.",
+						"WAIT":   "Let the current speaker finish completely and let more eager people speak first out of deference, shyness, laziness, or low urgency.",
+					},
+				},
+			}
+			if ans, usage, handled, err := s.callDecisionQuestions(jctx, agentID, string(stateBytes), questions); handled {
+				_, _, mdl := s.loadDecisionLLMConfig()
+				s.recordDecisionUsage(agentID, s.decisionProviderName(), mdl, usage, err != nil)
 				if err == nil {
 					switch jevAnswerChoice(ans, "floor") {
 					case "CUT_IN":

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,26 +25,37 @@ type VisionEndpoint struct {
 	Model   string
 }
 
+type describeFlight struct {
+	done chan struct{}
+	desc string
+	err  error
+}
+
 // Describer generates and caches plain-text image descriptions using a configured vision model.
 type Describer struct {
-	Dir     string
-	Cache   *DescriptionCache
-	Resolve func() (VisionEndpoint, bool)
-	Client  *http.Client
-	Prompt  string
+	Dir           string
+	Cache         *DescriptionCache
+	Resolve       func() (VisionEndpoint, bool)
+	Client        *http.Client
+	Prompt        string
+	CaptionPrompt string
+	flightMu      sync.Mutex
+	inFlight      map[string]*describeFlight
 }
 
 func NewDescriber(dir string, resolve func() (VisionEndpoint, bool)) *Describer {
 	return &Describer{
-		Dir:     dir,
-		Cache:   NewDescriptionCache(),
-		Resolve: resolve,
-		Client:  &http.Client{Timeout: 30 * time.Second},
-		Prompt:  DefaultDescribePrompt,
+		Dir:      dir,
+		Cache:    NewDescriptionCache(),
+		Resolve:  resolve,
+		Client:   &http.Client{Timeout: 60 * time.Second},
+		Prompt:   DefaultDescribePrompt,
+		inFlight: make(map[string]*describeFlight),
 	}
 }
 
-// Describe returns a cached or newly generated plain description for a stored sent picture.
+// Describe returns a cached or newly generated plain description for a stored sent picture,
+// deduplicating concurrent in-flight vision calls for the same (ref, caption) key.
 func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (string, error) {
 	if d == nil {
 		return "", errors.New("describer not configured")
@@ -54,6 +66,34 @@ func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (stri
 	if cached, ok := d.Cache.Get(ref, caption); ok {
 		return cached, nil
 	}
+	flightKey := SentPictureName(ref) + "\x00" + strings.TrimSpace(caption)
+	d.flightMu.Lock()
+	if d.inFlight == nil {
+		d.inFlight = make(map[string]*describeFlight)
+	}
+	if fl, active := d.inFlight[flightKey]; active {
+		d.flightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.desc, fl.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	fl := &describeFlight{done: make(chan struct{})}
+	d.inFlight[flightKey] = fl
+	d.flightMu.Unlock()
+
+	desc, err := d.describeUncached(ctx, ref, caption)
+	fl.desc, fl.err = desc, err
+	close(fl.done)
+	d.flightMu.Lock()
+	delete(d.inFlight, flightKey)
+	d.flightMu.Unlock()
+	return desc, err
+}
+
+func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption string) (string, error) {
 	if d.Resolve == nil {
 		return "", errors.New("no vision model configured")
 	}
@@ -73,12 +113,12 @@ func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (stri
 	if strings.TrimSpace(prompt) == "" {
 		prompt = DefaultDescribePrompt
 	}
-	textPrompt := FormatDescribePrompt(prompt, "", caption)
+	textPrompt := FormatDescribePrompt(prompt, d.CaptionPrompt, caption)
 	b64 := base64.StdEncoding.EncodeToString(data)
 
 	client := d.Client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: 60 * time.Second}
 	}
 	lowBase := strings.ToLower(ep.BaseURL)
 	isAnthropic := strings.Contains(lowBase, "anthropic.com") || (strings.HasPrefix(strings.ToLower(ep.Model), "claude") && !strings.Contains(lowBase, "openrouter") && !strings.Contains(lowBase, "openrp"))

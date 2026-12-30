@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"gopkg.in/yaml.v3"
 )
 
@@ -16,6 +17,9 @@ type SkillFrontmatter struct {
 	UserInvocable          bool           `yaml:"user-invocable"`
 	DisableModelInvocation bool           `yaml:"disable-model-invocation"`
 	Homepage               string         `yaml:"homepage"`
+	CommandDispatch        string         `yaml:"command-dispatch"`
+	CommandTool            string         `yaml:"command-tool"`
+	CommandArgMode         string         `yaml:"command-arg-mode"`
 	Metadata               map[string]any `yaml:"metadata"`
 }
 
@@ -24,25 +28,31 @@ type SkillDocument struct {
 	Body        string
 }
 
-// ParseSkillMarkdown parses `SKILL.md` YAML frontmatter and markdown body.
+// ParseSkillMarkdown parses `SKILL.md` YAML frontmatter (`---` or `...` closing delimiter)
+// and unwraps prose-wrapped body lines (`context-engine/skill-loader.ts`).
 func ParseSkillMarkdown(raw string) SkillDocument {
 	norm := strings.TrimPrefix(raw, "\uFEFF")
 	norm = strings.ReplaceAll(norm, "\r\n", "\n")
 	if !strings.HasPrefix(norm, "---\n") {
-		return SkillDocument{Body: strings.TrimSpace(norm)}
+		return SkillDocument{Body: core.UnwrapLines(strings.TrimSpace(norm))}
 	}
 	rest := norm[4:]
 	end := strings.Index(rest, "\n---\n")
+	delimLen := 5
+	if dot := strings.Index(rest, "\n...\n"); dot >= 0 && (end < 0 || dot < end) {
+		end = dot
+	}
 	if end < 0 {
-		return SkillDocument{Body: strings.TrimSpace(norm)}
+		return SkillDocument{Body: core.UnwrapLines(strings.TrimSpace(norm))}
 	}
 	var fm SkillFrontmatter
+	body := core.UnwrapLines(strings.TrimSpace(rest[end+delimLen:]))
 	if err := yaml.Unmarshal([]byte(rest[:end]), &fm); err != nil {
-		return SkillDocument{Body: strings.TrimSpace(rest[end+5:])}
+		return SkillDocument{Body: body}
 	}
 	return SkillDocument{
 		Frontmatter: &fm,
-		Body:        strings.TrimSpace(rest[end+5:]),
+		Body:        body,
 	}
 }
 

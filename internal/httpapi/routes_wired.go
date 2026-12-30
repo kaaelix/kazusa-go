@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/characters"
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
@@ -184,13 +185,28 @@ func (s *Server) characterSkillSummary(charID string) string {
 //   - internal/location     (GET /kazusa/places, POST /kazusa/places/edit,
 //                            GET /kazusa/locations, POST /kazusa/move)
 func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
+	if s.stage != nil {
+		if stCfg, ok := s.pluginStageConfig(); ok {
+			s.stage.Configure(stCfg)
+		}
+	}
 	meta := s.loadWorldMeta()
 	zeroSpeed := 0.0
 	_, _, initSimSec := s.world.State()
+	initTimeMS := int64(initSimSec * 1000)
+	defSpeed := &zeroSpeed
+	if cfgStartMS, cfgSpeed := s.pluginClockConfig(); cfgStartMS != nil || cfgSpeed != nil {
+		if cfgStartMS != nil {
+			initTimeMS = *cfgStartMS
+		}
+		if cfgSpeed != nil {
+			defSpeed = cfgSpeed
+		}
+	}
 	clk, err := clock.New(clock.Options{
 		Store:        sqliteClockStore{st: s.store},
-		InitialTime:  int64(initSimSec * 1000),
-		DefaultSpeed: &zeroSpeed,
+		InitialTime:  initTimeMS,
+		DefaultSpeed: defSpeed,
 		StartPaused:  os.Getenv("KAZUSA_START_PAUSED") == "1",
 	})
 	if err == nil {
@@ -210,6 +226,8 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				s.arrivalWakes.Rearm()
 			}
 			if before.Speed <= 0 && snap.Speed > 0 {
+				// Matches providers/pause.ts `resetOnResume`: clear benched keys & guard stale failures.
+				s.providerPause().ResetOnResume(time.Now().UnixMilli())
 				// Matches perception/register.ts & perception.ts:1274-1279: drain queued & deferred items when clock resumes.
 				if s.perception != nil {
 					go s.perception.Resume()
@@ -229,7 +247,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 	}
 
 	s.desiresSvc = &desires.Service{
-		Config: desires.DefaultConfig(),
+		Config: s.pluginDesiresConfig(),
 		Cast:   s.characterIDs,
 		Entries: func() map[string]desires.DesireRecord {
 			out := make(map[string]desires.DesireRecord)
@@ -242,6 +260,11 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			return out
 		},
 	}
+	s.desiresSvc.OnChange(func(agentID string, rec desires.DesireRecord) {
+		if s.world != nil && agentID != "" {
+			s.world.Broadcast("desires", []string{agentID}, map[string]any{"characterId": agentID, "record": rec})
+		}
+	})
 	s.desiresSvc.RegisterHTTP(mux)
 
 	wsDir := func(id string) string {
@@ -283,8 +306,18 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				playedSince = sr.SinceMS
 			}
 			wasBroughtOn := sr.BroughtOn
+			wasActivity := sr.Activity
 			_ = s.stage.ReleasePlayer(pc.ID, simMS)
+			if wasActivity != nil {
+				s.finishPlayedActivity(pc.ID, *wasActivity, simMS)
+			}
 			if wasBroughtOn && personID != meta.UserID && personID != "owner" {
+				// Match stage/register.ts:173-181: resume desires before sending brought-on character offstage.
+				var desRec desires.DesireRecord
+				if s.store.GetAgentJSON(pc.ID, "desires", &desRec) {
+					resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, playedSince, simMS)
+					_ = s.store.SetAgentJSON(pc.ID, "desires", resumed)
+				}
 				_ = s.stage.SetOnstage(pc.ID, false, simMS)
 				if s.msgSvc != nil {
 					s.msgSvc.Interrupt(pc.ID, nil)
@@ -486,8 +519,15 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if !prev.Onstage && prev.SinceMS > 0 {
 				var desRec desires.DesireRecord
 				if s.store.GetAgentJSON(id, "desires", &desRec) {
-					resumed := desires.ResumeAfter(desires.DefaultConfig(), desRec, prev.SinceMS, simMS)
+					dCfg := s.pluginDesiresConfig()
+					if s.desiresSvc != nil {
+						dCfg = s.desiresSvc.Config
+					}
+					resumed := desires.ResumeAfter(dCfg, desRec, prev.SinceMS, simMS)
 					_ = s.store.SetAgentJSON(id, "desires", resumed)
+					if s.desiresSvc != nil {
+						s.desiresSvc.Notify(id, resumed)
+					}
 				}
 			}
 			var locRec location.LocationRecord
@@ -538,6 +578,9 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if s.stage == nil {
 				return nil
 			}
+			// Serialize concurrent play/stage transitions (`stage/register.ts` playControl queue).
+			s.playMu.Lock()
+			defer s.playMu.Unlock()
 			// Matches characters/http.ts:350-380 & stage/register.ts:162-201:
 			// HTTP `play` permission is enforced by `withKazusaAccess`; reject if already played by someone else.
 			if characterID != "" {
@@ -567,8 +610,13 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				if wasActivity != nil {
 					s.finishPlayedActivity(cur, *wasActivity, simMS)
 				}
-				// Match stage/register.ts:171-174: a character brought onstage by a non-owner collaborator goes back offstage on release.
+				// Match stage/register.ts:171-181: resume desires before sending brought-on collaborator character offstage.
 				if wasBroughtOn && wasPlayedBy != "" && wasPlayedBy != meta.UserID && wasPlayedBy != "owner" {
+					var desRec desires.DesireRecord
+					if s.store.GetAgentJSON(cur, "desires", &desRec) {
+						resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, playedSince, simMS)
+						_ = s.store.SetAgentJSON(cur, "desires", resumed)
+					}
 					_ = s.stage.SetOnstage(cur, false, simMS)
 					if s.msgSvc != nil {
 						s.msgSvc.Interrupt(cur, nil)
@@ -602,8 +650,15 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 					if prevRec.SinceMS > 0 {
 						var desRec desires.DesireRecord
 						if s.store.GetAgentJSON(characterID, "desires", &desRec) {
-							resumed := desires.ResumeAfter(desires.DefaultConfig(), desRec, prevRec.SinceMS, simMS)
+							dCfg := s.pluginDesiresConfig()
+							if s.desiresSvc != nil {
+								dCfg = s.desiresSvc.Config
+							}
+							resumed := desires.ResumeAfter(dCfg, desRec, prevRec.SinceMS, simMS)
 							_ = s.store.SetAgentJSON(characterID, "desires", resumed)
+							if s.desiresSvc != nil {
+								s.desiresSvc.Notify(characterID, resumed)
+							}
 						}
 					}
 					var locRec location.LocationRecord
@@ -647,7 +702,15 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			return out
 		},
 		CreateCastEntry: func(id, _ string) error {
-			return s.store.UpsertCharacter(store.Character{ID: id, Name: id})
+			name := id
+			if s.wikiDir != "" {
+				if raw, err := os.ReadFile(wikilayout.CharacterFile(s.wikiDir, id)); err == nil {
+					if pg := markdown.ParsePage(string(raw), ""); strings.TrimSpace(pg.Name) != "" {
+						name = strings.TrimSpace(pg.Name)
+					}
+				}
+			}
+			return s.store.UpsertCharacter(store.Character{ID: id, Name: name})
 		},
 		DeleteCastEntry: func(id string) error {
 			chars, _ := s.store.ListCharacters()
@@ -676,11 +739,32 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				return nil, nil
 			}
 			p := wikilayout.CharacterFile(s.wikiDir, id)
+			var pageName string
+			var aliases []string
+			if raw, err := os.ReadFile(p); err == nil {
+				pg := markdown.ParsePage(string(raw), p)
+				pageName = pg.Name
+				aliases = pg.Aliases
+			}
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 				return nil, err
 			}
+			changed := []string{p}
+			var workspaces []string
+			if s.workspacesDir != "" {
+				if entries, err := os.ReadDir(s.workspacesDir); err == nil {
+					for _, e := range entries {
+						if e.IsDir() {
+							workspaces = append(workspaces, filepath.Join(s.workspacesDir, e.Name()))
+						}
+					}
+				}
+			}
+			if unlinked, err := location.UnlinkPage(s.wikiDir, workspaces, id, pageName, aliases, s.worldRootDir()); err == nil {
+				changed = append(changed, unlinked...)
+			}
 			s.invalidateFullMemoryIndex()
-			return []string{p}, nil
+			return changed, nil
 		},
 		HasPageOn: func(owner, target string) bool {
 			ws := wsDir(owner)
@@ -705,14 +789,16 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			}
 			err := s.saveChats(filtered)
 			chatsMu.Unlock()
-			// Clean all agent KV state namespaces (`state.ts:154-203`).
+			// Clean all agent KV state namespaces (`state.ts:154-203`) by deleting rows instead of writing "null".
 			for _, ns := range []string{
 				"desires", "stats", "stage", "location", "task", "familiarity",
 				"deferred_stimuli", "records", "perception", "turn_notes",
-				"model_selection", "context_settings", "memory", "inbox", "last_deadline_fired",
+				"model_selection", "context_settings", "contextSettings", "memory",
+				"inbox", "last_deadline_fired", "pace", "brain-closings", "sleep_runs",
 			} {
-				_ = s.store.SetAgentJSON(id, ns, nil)
+				_ = s.store.DeleteAgentState(id, ns)
 			}
+			_ = s.store.DeleteAgentState("agent:"+id, "contextSettings")
 			s.recordsFromMu.Lock()
 			delete(s.recordsFrom, id)
 			s.recordsFromMu.Unlock()
@@ -726,12 +812,14 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if s.ledger != nil {
 				s.ledger.ForgetAgent(id)
 			}
+			s.closingsStore().Forget(id)
+			_ = s.selectionStore().DeleteScope(id)
 			s.world.Broadcast("character.deleted", []string{id}, map[string]any{"id": id})
 			return err
 		},
 	})
 
-	backdropsDir := filepath.Join(s.cfg.DataDir, "shared", "backdrops")
+	backdropsDir := core.SharedDir(s.cfg.DataDir, "backdrops")
 	if s.wikiDir != "" {
 		backdropsDir = scene.BackdropsBeside(s.wikiDir)
 	}
@@ -819,7 +907,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			return scene.BackdropsOnWire(loadLib())
 		},
 		Times: func() []map[string]any {
-			bands, _ := scene.ValidateSceneTimes(nil)
+			bands := s.pluginSceneTimes()
 			out := make([]map[string]any, 0, len(bands))
 			for _, b := range bands {
 				out = append(out, map[string]any{"name": b.Name, "from": b.From})

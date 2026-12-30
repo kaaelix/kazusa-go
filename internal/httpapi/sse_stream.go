@@ -58,6 +58,11 @@ func (s *Server) buildWireStatus(agentID string) map[string]any {
 	if offstageSince > 0 {
 		out["offstageSince"] = offstageSince
 	}
+	if failure == nil {
+		if df := s.decisionFailureOf(agentID); df != nil {
+			failure = df
+		}
+	}
 	if failure != nil {
 		out["failure"] = failure
 	}
@@ -256,8 +261,29 @@ func (s *Server) translateSimEventForViewer(ev sim.StreamEvent, viewerRole, view
 		}
 	case "journal":
 		if evObj, ok := ev.Payload["event"]; ok && evObj != nil {
-			if !manages && audienceHasUser(ev.Actors) {
-				break
+			if !manages {
+				if audienceHasUser(ev.Actors) {
+					break
+				}
+				// Match identity.ts `involvesUser`: also hide attention.decided lines authored by user:* outsiders.
+				if m, ok := evObj.(map[string]any); ok {
+					if p, ok := m["payload"].(map[string]any); ok {
+						if lines, ok := p["lines"].([]any); ok {
+							hasUserLine := false
+							for _, ln := range lines {
+								if lm, ok := ln.(map[string]any); ok {
+									if snd, _ := lm["sender"].(string); isUserID(snd) {
+										hasUserLine = true
+										break
+									}
+								}
+							}
+							if hasUserLine {
+								break
+							}
+						}
+					}
+				}
 			}
 			out = append(out, map[string]any{
 				"type":  "journal",

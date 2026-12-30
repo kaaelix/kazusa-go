@@ -286,10 +286,82 @@ func BrainTurns(rows []TranscriptRow) []BrainTurn {
 	return turns
 }
 
+// WithClosings merges persisted tool-free closing calls back into transcript turns
+// (`withClosings` in kazusa-ref `perception/brain-trace.ts:255-280`).
+func WithClosings(turns []BrainTurn, closings []Closing) []BrainTurn {
+	told := append([]BrainTurn(nil), turns...)
+	for _, cl := range closings {
+		idx := -1
+		for i := range told {
+			if told[i].ID == cl.RunID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			for i := len(told) - 1; i >= 0; i-- {
+				if told[i].At > 0 && told[i].At <= cl.Call.At {
+					idx = i
+					break
+				}
+			}
+			if idx < 0 || !strings.HasPrefix(told[idx].ID, "waiting:") {
+				continue
+			}
+		}
+		turn := told[idx]
+		var last *BrainCall
+		if len(turn.Calls) > 0 {
+			last = &turn.Calls[len(turn.Calls)-1]
+			hasTool := false
+			for _, st := range last.Steps {
+				if st.Type == "tool" {
+					hasTool = true
+					break
+				}
+			}
+			if !hasTool {
+				continue
+			}
+			if cl.Call.Closing != "note" && cl.Call.Closing != "typed" {
+				continue
+			}
+		}
+		turn.ID = cl.RunID
+		turn.Calls = append(append([]BrainCall(nil), turn.Calls...), cl.Call)
+		turn.Usage = addBrainUsage(turn.Usage, cl.Call.Usage)
+		told[idx] = turn
+	}
+	return told
+}
+
+// WithRun attaches the live BrainRunView to the trailing turn when applicable
+// (`withRun` in kazusa-ref `perception/brain-trace.ts:283-297`).
+func WithRun(turns []BrainTurn, run *BrainRunView, runID string) []BrainTurn {
+	out := append([]BrainTurn(nil), turns...)
+	if run == nil || len(out) == 0 {
+		return out
+	}
+	last := out[len(out)-1]
+	waiting := run.Phase == "waiting"
+	over := (waiting && run.Since == 0) || (len(last.Calls) > 0 && (waiting || (runID != "" && last.ID != runID)))
+	if over {
+		return out
+	}
+	cp := *run
+	last.Run = &cp
+	out[len(out)-1] = last
+	return out
+}
+
 // WithFailure is a 1:1 port of `withFailure` in kazusa-ref `perception/brain-trace.ts`.
 func WithFailure(turns []BrainTurn, failure *RunFailure) []BrainTurn {
 	out := append([]BrainTurn(nil), turns...)
 	if failure == nil {
+		return out
+	}
+	if len(out) > 0 && out[len(out)-1].Run != nil {
+		// A turn with a live run came after the failure.
 		return out
 	}
 	told := *failure

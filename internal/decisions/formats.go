@@ -288,6 +288,9 @@ func ToSystemOne(format DecisionFormat, model string, body map[string]any) (outM
 			if s, ok := m["score"].(float64); ok {
 				ans.Score = s
 			}
+			if cf, ok := m["confidence"].(float64); ok {
+				ans.Confidence = &cf
+			}
 			if probs, ok := m["probabilities"].([]any); ok {
 				for _, p := range probs {
 					if pm, ok := p.(map[string]any); ok {

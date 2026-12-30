@@ -125,7 +125,7 @@ func validStickerSquare(sq [3]int) bool {
 
 // registerEditorRoutes mirrors all 6 routes in kazusa-ref `editor/register.ts`.
 func (s *Server) registerEditorRoutes(mux *http.ServeMux, backdropsDir string, workspaceOf func(id string) (string, bool)) {
-	times, _ := scene.ValidateSceneTimes(nil)
+	times := s.pluginSceneTimes()
 	timeNames := make([]string, len(times))
 	for i, t := range times {
 		timeNames[i] = t.Name

@@ -60,6 +60,41 @@ type Endpoint struct {
 	Own    string
 }
 
+var defaultOwnAddresses = map[string]string{
+	"ollama":   "http://127.0.0.1:11434",
+	"lmstudio": "http://127.0.0.1:1234",
+}
+
+// OwnRoot returns the root URL (without `/v1`) for self-hosted decision sources (`ownRoot` in `decisions/catalog.ts:88`).
+func OwnRoot(provider, address string) (string, bool) {
+	spec, ok := Sources[provider]
+	if !ok || spec.API != "" {
+		return "", false
+	}
+	base := strings.TrimSpace(address)
+	if base == "" {
+		base = defaultOwnAddresses[provider]
+	}
+	base = strings.TrimRight(base, "/")
+	if len(base) >= 3 && strings.EqualFold(base[len(base)-3:], "/v1") {
+		base = base[:len(base)-3]
+	}
+	if base == "" {
+		return "", false
+	}
+	return base, true
+}
+
+// DecidesAt checks whether a self-hosted provider at `address` lists at least one decision model
+// (`decidesAt` in `decisions/catalog.ts`).
+func DecidesAt(ctx context.Context, provider, address, key string, client *http.Client) bool {
+	root, ok := OwnRoot(provider, address)
+	if !ok {
+		return false
+	}
+	return len(FetchDecisionModels(ctx, provider, root, key, client)) > 0
+}
+
 func EndpointOf(provider, root string) (Endpoint, bool) {
 	spec, ok := Sources[provider]
 	if !ok {

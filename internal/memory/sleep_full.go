@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/wikilayout"
 	"github.com/f1yingbanana/kazusa-go/internal/world"
@@ -254,7 +255,7 @@ func (s *SleepService) settle(agentID string) {
 
 func (s *SleepService) lastNight(agentID string) int64 {
 	s.settle(agentID)
-	var best int64
+	best := clock.NEVER
 	if s.deps.Store != nil {
 		if st, ok := s.deps.Store.Lookup(agentID); ok && len(st.Runs) > 0 {
 			best = st.Runs[0].At
@@ -270,7 +271,7 @@ func (s *SleepService) lastNight(agentID string) int64 {
 
 func (s *SleepService) lastSlept(agentID string) int64 {
 	s.settle(agentID)
-	var best int64
+	best := clock.NEVER
 	if s.deps.Store != nil {
 		if st, ok := s.deps.Store.Lookup(agentID); ok {
 			for _, r := range st.Runs {

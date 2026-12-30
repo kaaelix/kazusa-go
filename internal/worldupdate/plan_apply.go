@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/f1yingbanana/kazusa-go/internal/characters"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
@@ -254,6 +256,99 @@ func mapKeys(m map[string]string) []string {
 	return out
 }
 
+var (
+	publishedMu sync.Mutex
+	publishedID = map[string]string{}
+)
+
+func publishedBlobID(file string, raw []byte, own string) string {
+	rule, ok := world.LookupReleaseRule(file)
+	if !ok || (rule.Kind != "picture" && rule.Kind != "voice") {
+		return own
+	}
+	publishedMu.Lock()
+	if id, cached := publishedID[own]; cached {
+		publishedMu.Unlock()
+		return id
+	}
+	publishedMu.Unlock()
+	id := own
+	if plain, err := world.PlainArt(file, raw); err == nil {
+		id = BlobID(plain)
+	}
+	publishedMu.Lock()
+	publishedID[own] = id
+	publishedMu.Unlock()
+	return id
+}
+
+func withUnsent(theirs, mine, sent map[string]any) (map[string]any, bool) {
+	out := make(map[string]any, len(theirs)+len(mine))
+	for k, v := range theirs {
+		out[k] = v
+	}
+	for k, v := range mine {
+		next, hasNext := theirs[k]
+		was, hasWas := sent[k]
+		vm, vIsMap := v.(map[string]any)
+		wm, wIsMap := was.(map[string]any)
+		nm, nIsMap := next.(map[string]any)
+		if vIsMap && hasWas && wIsMap && hasNext && nIsMap {
+			inner, ok := withUnsent(nm, vm, wm)
+			if !ok {
+				return nil, false
+			}
+			out[k] = inner
+		} else if reflect.DeepEqual(next, was) {
+			out[k] = v
+		} else if !reflect.DeepEqual(v, was) {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+type liveSideInfo struct {
+	id        string
+	isWhole   bool
+	hasWhole  bool
+	updatedTo func(release string) (string, bool)
+}
+
+func inspectLiveSide(file string, raw []byte, tHash, bHash string) liveSideInfo {
+	own := BlobID(raw)
+	if own == tHash || own == bHash {
+		return liveSideInfo{id: own}
+	}
+	if sent, ok := world.ReleasedSettings(file, string(raw)); ok {
+		var mine, was map[string]any
+		if json.Unmarshal(raw, &mine) == nil && json.Unmarshal([]byte(sent), &was) == nil {
+			mergedSelf, okSelf := withUnsent(was, mine, was)
+			return liveSideInfo{
+				id:       BlobID([]byte(sent)),
+				isWhole:  okSelf && reflect.DeepEqual(mergedSelf, was),
+				hasWhole: true,
+				updatedTo: func(release string) (string, bool) {
+					var theirs map[string]any
+					if json.Unmarshal([]byte(release), &theirs) != nil {
+						return "", false
+					}
+					next, ok := withUnsent(theirs, mine, was)
+					if !ok {
+						return "", false
+					}
+					b, err := json.MarshalIndent(next, "", "  ")
+					if err != nil {
+						return "", false
+					}
+					return string(b) + "\n", true
+				},
+			}
+		}
+	}
+	return liveSideInfo{id: publishedBlobID(file, raw, own)}
+}
+
 // PlanUpdate computes a full three-way update plan without modifying disk (`world-update/plan.ts`).
 func PlanUpdate(live string, template, base Tree, layout string) Plan {
 	renames := renamesOf(template)
@@ -452,7 +547,8 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 				}
 			} else {
 				raw, _ := os.ReadFile(filepath.Join(live, filepath.FromSlash(origL)))
-				unchanged = BlobID(raw) == bHash
+				here := inspectLiveSide(file, raw, tHash, bHash)
+				unchanged = here.id == bHash && (!here.hasWhole || here.isWhole)
 			}
 			if unchanged {
 				changes = append(changes, Change{Path: file, Outcome: OutcomeRemoved, From: from})
@@ -477,7 +573,7 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 					arrangedMoved++
 				}
 			}
-			if SameMarkdown(l, t, "fm:map") && from == "" {
+			if SameMarkdown(l, t) && from == "" {
 				continue
 			}
 			var basePtr *string
@@ -486,7 +582,7 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 			}
 			merged := MergeMarkdown(basePtr, t, l, policy)
 			keptTheirs += merged.KeptTheirs
-			if SameMarkdown(merged.Text, l, "fm:map") && from == "" && len(merged.Conflicts) == 0 {
+			if SameMarkdown(merged.Text, l) && from == "" && len(merged.Conflicts) == 0 {
 				continue
 			}
 			outcome := OutcomeMerged
@@ -503,56 +599,75 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 		}
 
 		raw, _ := os.ReadFile(filepath.Join(live, filepath.FromSlash(origL)))
-		hereID := BlobID(raw)
-		if hereID == tHash && from == "" {
+		here := inspectLiveSide(file, raw, tHash, bHash)
+		if here.id == tHash && from == "" {
 			continue
 		}
-		if hereID == bHash {
-			changes = append(changes, Change{Path: file, Outcome: OutcomeUpdated, From: from, CopyFromTemplate: true})
-		} else if tHash != bHash {
+		if here.id == bHash {
+			if here.updatedTo != nil {
+				if nextTxt, ok := here.updatedTo(templateText(file)); ok {
+					changes = append(changes, Change{Path: file, Outcome: OutcomeUpdated, From: from, Text: &nextTxt})
+					continue
+				}
+			} else {
+				changes = append(changes, Change{Path: file, Outcome: OutcomeUpdated, From: from, CopyFromTemplate: true})
+				continue
+			}
+		}
+		if tHash != bHash {
 			changes = append(changes, Change{Path: file, Outcome: OutcomeConflict, From: from, Conflicts: []PartConflict{{Part: "file"}}})
 		}
+	}
+
+	// Match `world-update/plan.ts:555-605`: detect character place cards whose place no longer exists (`forgotten`/`orphaned`).
+	removedSet := make(map[string]bool)
+	for _, ch := range changes {
+		if ch.Outcome == OutcomeRemoved {
+			removedSet[ch.Path] = true
+		}
+	}
+	textOf := func(f string) string {
+		if _, ok := liveFiles[f]; ok {
+			return liveText(f)
+		}
+		return templateText(f)
+	}
+	finalPlaces := make(map[string]bool)
+	for _, f := range all {
+		if !rePlacePage.MatchString(f) || removedSet[f] {
+			continue
+		}
+		_, inL := liveFiles[f]
+		_, inT := tIDs[f]
+		if !inL && !inT {
+			continue
+		}
+		if isPlace(f, textOf(f)) {
+			finalPlaces[strings.TrimSuffix(filepath.Base(f), ".md")] = true
+		}
+	}
+	wasPlace := func(id string) bool {
+		for _, cand := range []string{
+			"shared/wiki/entities/places/" + id + ".md",
+			"shared/wiki/concepts/" + id + ".md",
+		} {
+			if _, ok := baseOriginal[cand]; ok {
+				if bt, ok := baseText(cand); ok && isPlace(cand, bt) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 
 	planned := make(map[string]Change, len(changes))
 	for _, ch := range changes {
 		planned[ch.Path] = ch
 	}
-	for f, origL := range liveFiles {
-		if _, exists := planned[f]; exists || !strings.HasSuffix(f, ".md") {
-			continue
-		}
-		txt := liveText(f)
-		if txt != readLive(origL) {
-			cp := txt
-			planned[f] = Change{Path: f, Outcome: OutcomeUpdated, Text: &cp}
-		}
-	}
-
-	// Match `world-update/plan.ts:569-618`: detect character place cards whose place no longer exists (`forgotten`/`orphaned`).
-	finalPlaces := make(map[string]bool)
-	for f := range tIDs {
-		if rePlacePage.MatchString(f) {
-			base := strings.TrimSuffix(filepath.Base(f), ".md")
-			finalPlaces[base] = true
-		}
-	}
-	for f, ch := range planned {
-		if rePlacePage.MatchString(f) && (ch.Outcome == OutcomeRemoved || ch.Outcome == OutcomeForgotten) {
-			delete(finalPlaces, strings.TrimSuffix(filepath.Base(f), ".md"))
-		}
-	}
 	reCharPlaceCard := regexp.MustCompile(`^workspaces/[^/]+/wiki/(?:entities/places|concepts)/([^/]+)\.md$`)
 	for f, origL := range liveFiles {
-		if _, exists := planned[f]; exists {
-			continue
-		}
 		m := reCharPlaceCard.FindStringSubmatch(f)
 		if len(m) < 2 {
-			continue
-		}
-		rawTxt := readLive(origL)
-		if !isPlace(f, rawTxt) {
 			continue
 		}
 		pid := m[1]
@@ -562,10 +677,42 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 		if _, inTmpl := tIDs[f]; inTmpl {
 			continue
 		}
-		if bt, ok := baseText(f); ok && SameMarkdown(rawTxt, bt, "fm:map") {
-			planned[f] = Change{Path: f, Outcome: OutcomeForgotten}
+		txt := liveText(f)
+		if !isPlace(f, txt) && !wasPlace(pid) {
+			continue
+		}
+		ownWords := false
+		for _, part := range ParseDoc(txt).Body {
+			if part.Key != "title" {
+				ownWords = true
+				break
+			}
+		}
+		bt, hasB := baseText(f)
+		seed := hasB && SameMarkdown(txt, bt, "fm:map")
+		from := ""
+		if origL != f {
+			from = origL
+		}
+		if ownWords && !seed {
+			if wasPlace(pid) {
+				planned[f] = Change{Path: f, Outcome: OutcomeOrphaned, From: from, Reason: "its place no longer exists"}
+			} else {
+				planned[f] = Change{Path: f, Outcome: OutcomeOrphaned, From: from, Reason: "its place was already gone before this update", BeforeThisUpdate: true}
+			}
 		} else {
-			planned[f] = Change{Path: f, Outcome: OutcomeOrphaned, Reason: "the place was removed from the world"}
+			planned[f] = Change{Path: f, Outcome: OutcomeForgotten, From: from}
+		}
+	}
+
+	for f, origL := range liveFiles {
+		if _, exists := planned[f]; exists || !strings.HasSuffix(f, ".md") {
+			continue
+		}
+		txt := liveText(f)
+		if txt != readLive(origL) {
+			cp := txt
+			planned[f] = Change{Path: f, Outcome: OutcomeUpdated, Text: &cp}
 		}
 	}
 

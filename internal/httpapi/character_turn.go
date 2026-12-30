@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
@@ -16,7 +17,6 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
-	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/reposearch"
@@ -94,8 +94,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		selfID = core.SpeaksAs(cIDs, charID)
 	}
 
-	// Read exact limits from perception.DefaultConfig() (matching kazusa-ref perception/types.ts).
-	pCfg := perception.DefaultConfig()
+	// Read limits from plugin perception config (`perception/register.ts`).
+	pCfg := s.pluginPerceptionConfig()
 	maxModelCalls := pCfg.MaxModelCalls
 	thinkTimeout := time.Duration(pCfg.MaxThinkingSeconds) * time.Second
 	if isOp {
@@ -201,10 +201,11 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	)
 	_ = curTask
 	_ = charLoc
+	resolvedProv := s.cfg.DefaultProv
 	if s.rt != nil {
 		ev := &runtime.HookEvent{
-			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, System: sysPrompt, Prompt: userText, Model: mdl, Provider: s.cfg.DefaultProv,
-			Meta: map[string]any{"callId": reqID + ":0"},
+			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, System: sysPrompt, Prompt: userText, Model: mdl, Provider: resolvedProv,
+			Meta: map[string]any{"callId": reqID + ":0", "sessionKey": "agent:" + charID + ":brain"},
 		}
 		s.rt.Bus.Emit(ctx, runtime.HookBeforeAgentReply, ev)
 		if ev.Cancel {
@@ -219,6 +220,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 		}
 		s.rt.Bus.Emit(ctx, runtime.HookBeforeModelResolve, ev)
+		if ev.Provider != "" {
+			resolvedProv = ev.Provider
+		}
 		if ev.Provider != "" && ev.Provider != s.cfg.DefaultProv {
 			if pbURL, pKey, pMdl := s.loadLLMConfig(ev.Provider); pbURL != "" {
 				bURL, key = pbURL, pKey
@@ -230,6 +234,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		if ev.Model != "" {
 			mdl = ev.Model
 		}
+		ev.Meta["tools"] = []string{"send_message", "speak", "create_group", "manage_chat", "start_task", "remember", "recall"}
 		s.rt.Bus.Emit(ctx, runtime.HookLLMInput, ev)
 	}
 	if s.rt == nil && s.rec != nil {
@@ -359,7 +364,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					"source":    map[string]any{"type": "string", "description": "seen it | told by <id> | overheard <id> | read it | my guess"},
 					"certainty": map[string]any{"type": "string", "enum": []string{"sure", "think so", "suspect", "doubt it"}},
 					"on":        map[string]any{"type": "string", "description": "Optional YYYY-MM-DD date"},
-					"new":       map[string]any{"type": "boolean"},
+					"new":       map[string]any{"type": "boolean", "description": "Set true to confirm creating a brand-new page when similar pages exist"},
 				},
 				"required": []string{"about", "note"},
 			},
@@ -561,14 +566,29 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	}
 
 	spokeOrMessaged := false
+	var turnStepsMu sync.Mutex
+	var turnSteps []perception.BrainStep
 	execTool := func(tctx context.Context, name, argsJSON string) (string, error) {
 		_, _, ts := s.world.State()
 		tsMS := int64(ts * 1000)
+		recordStep := func(out string, err error) {
+			turnStepsMu.Lock()
+			turnSteps = append(turnSteps, perception.BrainStep{
+				ID:      fmt.Sprintf("%s:t%d", reqID, len(turnSteps)),
+				Name:    name,
+				Input:   argsJSON,
+				Result:  out,
+				IsError: err != nil,
+			})
+			turnStepsMu.Unlock()
+		}
 		// Dispatch plugin tools through runtime.ToolRegistry (fires before_tool_call / after_tool_call).
 		if !localNames[name] && s.rt != nil {
-			return s.rt.Tools().Execute(tctx, s.rt.Bus, runtime.ToolContext{
+			out, err := s.rt.Tools().Execute(tctx, s.rt.Bus, runtime.ToolContext{
 				AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: tsMS,
 			}, name, argsJSON)
+			recordStep(out, err)
+			return out, err
 		}
 		var args map[string]any
 		if argsJSON != "" {
@@ -1568,6 +1588,36 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 								src = alt
 							}
 						}
+						// Match memory/register.ts `Similar`/`new` guard: refuse creating a duplicate page
+						// on an unknown subject when similar pages already exist unless `new: true`.
+						_, inWorld := wm.Pages[slug]
+						allowNew, _ := args["new"].(bool)
+						if !inWorld && !src.Exists && !allowNew {
+							if mi := s.ensureFullMemoryIndex(); mi != nil {
+								qLow := strings.ToLower(about)
+								var sims []string
+								seenSim := map[string]bool{}
+								checkSim := func(pid, pname string) {
+									if len(sims) >= 5 || seenSim[pid] {
+										return
+									}
+									if strings.Contains(strings.ToLower(pid), qLow) || strings.Contains(strings.ToLower(pname), qLow) || (pname != "" && strings.Contains(qLow, strings.ToLower(pname))) {
+										seenSim[pid] = true
+										sims = append(sims, fmt.Sprintf("%s (`%s`)", pname, pid))
+									}
+								}
+								for pid, p := range mi.Personal(charID) {
+									checkSim(pid, p.Name)
+								}
+								for pid, p := range mi.World().Pages {
+									checkSim(pid, p.Name)
+								}
+								if len(sims) > 0 {
+									outStr = fmt.Sprintf("No page named %q yet. Similar pages: %s. Use one of those IDs or pass `new: true` to create a new page.", about, strings.Join(sims, ", "))
+									break
+								}
+							}
+						}
 						p := filepath.Join(wikiPersonal, src.Path)
 						var finalRaw string
 						if err := sleepSvc.Write(charID, p, func(cur string, exists bool) string {
@@ -1743,32 +1793,39 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			ev.ToolOut = outStr
 			ev.Err = toolErr
 			s.rt.Bus.Emit(tctx, runtime.HookAfterToolCall, ev)
-		} else if s.rec != nil {
-			s.rec.RecordCall(map[string]any{
+		} else if s.rec != nil && toolErr == nil && (name == "speak" || name == "send_message") {
+			s.rec.RecordReply(map[string]any{
 				"simTime": tsMS, "agentId": charID, "runId": reqID,
-				"tool": name, "args": argsJSON, "result": outStr, "error": fmt.Sprint(toolErr),
+				"sessionKey": cid, "tool": name,
 			})
 		}
+		recordStep(outStr, toolErr)
 		return outStr, toolErr
 	}
 
 	if s.perception != nil {
 		s.perception.Thinking(charID)
 	}
-	// Resolve per-character / world model + thinking overrides (`models/selection.ts`).
+	// Resolve per-character / world thinking level; model override + fallback already ran via
+	// HookBeforeModelResolve (`s.resolveCharacterModel`). Only fall back to resolveCharacterModel
+	// directly when s.rt == nil (unit tests without runtime bus).
 	thinkingLevel := ""
 	if s.store != nil {
-		eff := models.NewSelectionStore(s.store).Read(charID)
+		eff := s.selectionStore().Read(charID)
 		thinkingLevel = strings.TrimSpace(eff.Thinking)
-		if m := strings.TrimSpace(eff.Model); m != "" {
-			if prov, after, ok := strings.Cut(m, "/"); ok && prov != "" && after != "" {
-				if pbURL, pKey, _ := s.loadLLMConfig(prov); pbURL != "" {
-					bURL, key, mdl = pbURL, pKey, after
-				} else {
-					mdl = after
+		if s.rt == nil {
+			if prov, m := s.resolveCharacterModel(ctx, charID); prov != "" || m != "" {
+				if prov != "" {
+					resolvedProv = prov
 				}
-			} else {
-				mdl = m
+				if prov != "" && prov != s.cfg.DefaultProv {
+					if pbURL, pKey, _ := s.loadLLMConfig(prov); pbURL != "" {
+						bURL, key = pbURL, pKey
+					}
+				}
+				if m != "" {
+					mdl = m
+				}
 			}
 		}
 	}
@@ -1783,7 +1840,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		OnBeforeCompact: func(tokensBefore int) {
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookBeforeCompaction, &runtime.HookEvent{
-					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv,
+					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv,
 					Meta: map[string]any{"tokensBefore": tokensBefore},
 				})
 			}
@@ -1791,7 +1848,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		OnAfterCompact: func(tokensBefore, tokensAfter int, summary string) {
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookAfterCompaction, &runtime.HookEvent{
-					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv, Reply: summary,
+					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv, Reply: summary,
 					Meta: map[string]any{"tokensBefore": tokensBefore, "tokensAfter": tokensAfter},
 				})
 			}
@@ -1799,7 +1856,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		OnModelCallStart: func(turn int) {
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookModelCallStarted, &runtime.HookEvent{
-					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv,
+					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv,
 					Meta: map[string]any{"callId": fmt.Sprintf("%s:%d", reqID, turn)},
 				})
 			}
@@ -1820,7 +1877,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookModelCallEnded, &runtime.HookEvent{
-					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv,
+					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv,
 					PromptTok: promptToks, CompTok: compToks, Err: reportedErr,
 					Meta: map[string]any{"callId": fmt.Sprintf("%s:%d", reqID, turn), "durationMs": durMS},
 				})
@@ -1860,7 +1917,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			if isIntentionalAbort(why) {
 				if s.rt != nil {
 					s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, &runtime.HookEvent{
-						AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv, Prompt: userText, Cancel: true,
+						AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv, Prompt: userText, Cancel: true,
 						Meta: map[string]any{"durationMs": llmDurMS, "abortReason": why},
 					})
 				}
@@ -1883,7 +1940,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			_ = s.store.RecordUsageBucket(store.UsageBucket{
 				Date:     time.Now().UTC().Format("2006-01-02"),
 				AgentID:  charID,
-				Provider: s.cfg.DefaultProv,
+				Provider: resolvedProv,
 				Model:    mdl,
 				Kind:     "chat",
 				Calls:    1,
@@ -1893,7 +1950,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 		if s.rt != nil {
 			ev := &runtime.HookEvent{
-				AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: s.cfg.DefaultProv, Prompt: userText, Err: err,
+				AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv, Prompt: userText, Err: err,
 				Meta: map[string]any{"durationMs": llmDurMS},
 			}
 			s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, ev)
@@ -1920,9 +1977,12 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 	}
 	if s.rt != nil {
+		turnStepsMu.Lock()
+		stepsSnap := append([]perception.BrainStep(nil), turnSteps...)
+		turnStepsMu.Unlock()
 		ev := &runtime.HookEvent{
 			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS,
-			Model: mdl, Provider: s.cfg.DefaultProv, Prompt: userText, Reply: reply, PromptTok: pt, CompTok: ct,
+			Model: mdl, Provider: resolvedProv, Prompt: userText, Reply: reply, PromptTok: pt, CompTok: ct,
 			Meta: map[string]any{
 				"callId":     reqID + ":0",
 				"durationMs": llmDurMS,
@@ -1931,6 +1991,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				"cost":       tres.Cost,
 				"hasCost":    tres.HasCost,
 				"toolCalls":  len(tres.ToolCalls),
+				"brainSteps": stepsSnap,
 			},
 		}
 		s.rt.Bus.Emit(ctx, runtime.HookLLMOutput, ev)
@@ -1974,34 +2035,17 @@ func (s *Server) characterExpressionLists(charID string) (moods []string, sticke
 			}
 		}
 	}
-	// Match messaging/register.ts:757-763: offer only moods of currently worn outfit (falling back to default "").
+	// Match messaging/faces.ts (`FaceMoods`): offer only moods of currently worn outfit,
+	// returning empty for undrawn characters (`pset.Default == ""`).
 	pset := scene.ReadPortraits(ws)
-	collectMoods := func(outfit string) []string {
-		seen := make(map[string]bool)
-		var out []string
-		for _, p := range pset.Portraits {
-			if p.Outfit == outfit && p.Mood != "" && !seen[p.Mood] {
-				seen[p.Mood] = true
-				out = append(out, p.Mood)
-			}
-		}
-		sort.Strings(out)
-		return out
+	mset := messaging.PortraitSet{
+		Default:   pset.Default,
+		Portraits: make(map[string]messaging.PortraitInfo, len(pset.Portraits)),
 	}
-	moods = collectMoods(worn)
-	if len(moods) == 0 && worn != "" {
-		moods = collectMoods("")
+	for k, p := range pset.Portraits {
+		mset.Portraits[k] = messaging.PortraitInfo{Mood: p.Mood, Outfit: p.Outfit}
 	}
-	if len(moods) == 0 {
-		seen := make(map[string]bool)
-		for _, p := range pset.Portraits {
-			if p.Mood != "" && !seen[p.Mood] {
-				seen[p.Mood] = true
-				moods = append(moods, p.Mood)
-			}
-		}
-		sort.Strings(moods)
-	}
+	moods = messaging.FaceMoods(mset, worn)
 	// Match messaging/register.ts:614-616: offer only stickers of currently worn outfit via WornStickers.
 	sset := stickers.ReadStickers(ws)
 	for _, st := range stickers.WornStickers(sset, worn) {

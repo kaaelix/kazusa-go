@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	_ "modernc.org/sqlite"
@@ -22,8 +23,29 @@ type IndexedHit struct {
 
 // IndexDB is a pure-Go SQLite + FTS5 wiki index mirroring kazusa-ref `memory/index.ts`.
 type IndexDB struct {
-	db *sql.DB
+	mu   sync.RWMutex
+	path string
+	db   *sql.DB
 }
+
+const indexDBSchema = `
+CREATE TABLE IF NOT EXISTS pages (
+	rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+	scope TEXT NOT NULL,
+	page_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	summary TEXT NOT NULL,
+	body TEXT NOT NULL,
+	UNIQUE(scope, page_id)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(name, summary, body, content='pages', content_rowid='rowid');
+CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
+	INSERT INTO pages_fts(rowid, name, summary, body) VALUES (new.rowid, new.name, new.summary, new.body);
+END;
+CREATE TRIGGER IF NOT EXISTS pages_ad AFTER DELETE ON pages BEGIN
+	INSERT INTO pages_fts(pages_fts, rowid, name, summary, body) VALUES('delete', old.rowid, old.name, old.summary, old.body);
+END;
+`
 
 func OpenIndexDB(dbPath string) (*IndexDB, error) {
 	if dbPath != ":memory:" {
@@ -44,32 +66,63 @@ func OpenIndexDB(dbPath string) (*IndexDB, error) {
 	if dbPath == ":memory:" {
 		db.SetConnMaxIdleTime(0)
 	}
-	schema := `
-CREATE TABLE IF NOT EXISTS pages (
-	rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-	scope TEXT NOT NULL,
-	page_id TEXT NOT NULL,
-	name TEXT NOT NULL,
-	summary TEXT NOT NULL,
-	body TEXT NOT NULL,
-	UNIQUE(scope, page_id)
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(name, summary, body, content='pages', content_rowid='rowid');
-CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
-	INSERT INTO pages_fts(rowid, name, summary, body) VALUES (new.rowid, new.name, new.summary, new.body);
-END;
-CREATE TRIGGER IF NOT EXISTS pages_ad AFTER DELETE ON pages BEGIN
-	INSERT INTO pages_fts(pages_fts, rowid, name, summary, body) VALUES('delete', old.rowid, old.name, old.summary, old.body);
-END;
-`
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(indexDBSchema); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return &IndexDB{db: db}, nil
+	return &IndexDB{path: dbPath, db: db}, nil
+}
+
+// ReplaceOnDisk atomically checkpoints & closes memory_index.sqlite under an exclusive write lock,
+// runs `fn` to swap the file on disk (e.g. save load), and reopens it before releasing the lock.
+func (idx *IndexDB) ReplaceOnDisk(fn func() error) error {
+	if idx == nil {
+		if fn != nil {
+			return fn()
+		}
+		return nil
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.db != nil {
+		_, _ = idx.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = idx.db.Close()
+	}
+	var fnErr error
+	if fn != nil {
+		fnErr = fn()
+	}
+	if idx.path != "" {
+		dsn := idx.path
+		if idx.path != ":memory:" {
+			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", idx.path)
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			if fnErr != nil {
+				return fnErr
+			}
+			return err
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if idx.path == ":memory:" {
+			db.SetConnMaxIdleTime(0)
+		}
+		idx.db = db
+		if _, err := idx.db.Exec(indexDBSchema); err != nil && fnErr == nil {
+			return err
+		}
+	}
+	return fnErr
 }
 
 func (idx *IndexDB) Close() error {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.db == nil {
+		return nil
+	}
 	return idx.db.Close()
 }
 
@@ -107,6 +160,11 @@ func (idx *IndexDB) UpsertPage(scope string, p markdown.Page) error {
 		body.WriteString("\n\nWhat they think of me\n")
 		body.WriteString(p.TheyThinkOfMe)
 	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.db == nil {
+		return sql.ErrConnDone
+	}
 	_, _ = idx.db.Exec(`DELETE FROM pages WHERE scope = ? AND page_id = ?`, scope, p.ID)
 	_, err := idx.db.Exec(
 		`INSERT INTO pages (scope, page_id, name, summary, body) VALUES (?, ?, ?, ?, ?)`,
@@ -140,6 +198,11 @@ func (idx *IndexDB) SearchFTS(scope, query string, limit int) ([]IndexedHit, err
 		limit = 8
 	}
 	clean := `"` + strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`) + `"`
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := idx.db.Query(
 		`SELECT p.page_id, p.scope, p.name, p.summary, p.body, -bm25(pages_fts) AS score
 		 FROM pages_fts

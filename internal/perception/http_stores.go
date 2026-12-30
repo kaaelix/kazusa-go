@@ -27,10 +27,20 @@ type PerceptionStores struct {
 
 // OpenPerceptionStores constructs Perception's two stores with lazy SQLite decisions opening.
 func OpenPerceptionStores(st *store.Store, stateDir string) *PerceptionStores {
+	return OpenPerceptionStoresAt(st, filepath.Join(stateDir, "kazusa", "decisions.sqlite"))
+}
+
+// OpenPerceptionStoresAt constructs PerceptionStores pointing at an explicit decisions SQLite path.
+func OpenPerceptionStoresAt(st *store.Store, decisionsPath string) *PerceptionStores {
 	return &PerceptionStores{
 		inboxStore: st,
-		decisionsP: filepath.Join(stateDir, "kazusa", "decisions.sqlite"),
+		decisionsP: decisionsPath,
 	}
+}
+
+// DB lazily opens and returns the underlying DecisionDatabase.
+func (ps *PerceptionStores) DB() (*DecisionDatabase, error) {
+	return ps.database()
 }
 
 func (ps *PerceptionStores) database() (*DecisionDatabase, error) {
@@ -134,6 +144,8 @@ type BrainTraceHTTPDeps struct {
 	IsSystemAgent      func(agentID string) bool
 	IsViewerOwner      func(r *http.Request) bool
 	ReadTranscriptRows func(agentID, sessionKey string) []TranscriptRow
+	ClosingsOf         func(agentID string) []Closing
+	RunNowOf           func(agentID string) (*BrainRunView, string)
 	FailureOf          func(agentID string) *RunFailure
 }
 
@@ -174,11 +186,20 @@ func RegisterBrainTraceHTTP(mux *http.ServeMux, deps BrainTraceHTTPDeps) {
 		if deps.ReadTranscriptRows != nil {
 			rows = deps.ReadTranscriptRows(agentID, sessionKey)
 		}
+		var closings []Closing
+		if deps.ClosingsOf != nil {
+			closings = deps.ClosingsOf(agentID)
+		}
+		var runView *BrainRunView
+		var runID string
+		if deps.RunNowOf != nil {
+			runView, runID = deps.RunNowOf(agentID)
+		}
 		var failure *RunFailure
 		if deps.FailureOf != nil {
 			failure = deps.FailureOf(agentID)
 		}
-		turns := WithFailure(BrainTurns(rows), failure)
+		turns := WithFailure(WithRun(WithClosings(BrainTurns(rows), closings), runView, runID), failure)
 		total := len(turns)
 		start := total - limit
 		if start < 0 {

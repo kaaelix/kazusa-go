@@ -60,11 +60,17 @@ func PlansOn(raw, date string) []string {
 	var plans []string
 	for _, line := range strings.Split(strings.ReplaceAll(rest, "\r\n", "\n"), "\n") {
 		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
 		if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") {
 			item := strings.TrimSpace(t[2:])
 			if item != "" {
 				plans = append(plans, item)
 			}
+		} else if len(plans) > 0 && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
+			// Join wrapped continuation lines onto the preceding bullet (`memory/writes.ts:75-89`).
+			plans[len(plans)-1] = plans[len(plans)-1] + " " + t
 		}
 	}
 	return plans

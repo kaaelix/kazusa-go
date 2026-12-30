@@ -219,6 +219,7 @@ func decodeDelivery(id string, seq int64, sender, senderName, chatID string, ts 
 // MessageStore is the full pure-Go SQLite + FTS5 port of kazusa-ref `messaging/message-database.ts` (schema v4).
 type MessageStore struct {
 	mu              sync.Mutex
+	path            string
 	db              *sql.DB
 	now             func() int64
 	silenceInPerson int64
@@ -254,6 +255,7 @@ func OpenMessageStore(opts MessageStoreOptions) (*MessageStore, error) {
 		silTxt = opts.Silence.Text
 	}
 	ms := &MessageStore{
+		path:            opts.Path,
 		db:              db,
 		now:             nowFn,
 		silenceInPerson: silIP,
@@ -266,9 +268,53 @@ func OpenMessageStore(opts MessageStoreOptions) (*MessageStore, error) {
 	return ms, nil
 }
 
+// ReplaceOnDisk atomically checkpoints & closes messaging_v4.sqlite under `s.mu`,
+// runs `fn` to replace the file on disk (e.g. save load), and reopens it before releasing `s.mu`.
+func (s *MessageStore) ReplaceOnDisk(fn func() error) error {
+	if s == nil {
+		if fn != nil {
+			return fn()
+		}
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = s.db.Close()
+	}
+	var fnErr error
+	if fn != nil {
+		fnErr = fn()
+	}
+	if s.path != "" {
+		dsn := s.path
+		if s.path != ":memory:" {
+			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", s.path)
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			if fnErr != nil {
+				return fnErr
+			}
+			return err
+		}
+		db.SetMaxOpenConns(1)
+		s.db = db
+		s.speller = nil
+		if err := s.initSchema(); err != nil && fnErr == nil {
+			return err
+		}
+	}
+	return fnErr
+}
+
 func (s *MessageStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
 	return s.db.Close()
 }
 

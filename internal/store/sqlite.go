@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -37,7 +38,9 @@ type Message struct {
 }
 
 type Store struct {
-	db *sql.DB
+	mu   sync.RWMutex
+	path string
+	db   *sql.DB
 }
 
 func Open(dbPath string) (*Store, error) {
@@ -52,19 +55,66 @@ func Open(dbPath string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
+	s := &Store{path: dbPath, db: db}
+	if err := s.migrateLocked(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
+// ReplaceOnDisk atomically checkpoints & closes SQLite under an exclusive write lock,
+// invokes `fn` to swap the on-disk database file (e.g. during save restore), and reopens it
+// before releasing the lock so concurrent readers/writers never observe a closed handle or data race.
+func (s *Store) ReplaceOnDisk(fn func() error) error {
+	if s == nil {
+		if fn != nil {
+			return fn()
+		}
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil {
+		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = s.db.Close()
+	}
+	var fnErr error
+	if fn != nil {
+		fnErr = fn()
+	}
+	if s.path != "" {
+		dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", s.path)
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			if fnErr != nil {
+				return fnErr
+			}
+			return err
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		s.db = db
+		if err := s.migrateLocked(); err != nil && fnErr == nil {
+			return err
+		}
+		if err := s.migrateSimTablesLocked(); err != nil && fnErr == nil {
+			return err
+		}
+	}
+	return fnErr
+}
+
 func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return nil
+	}
 	return s.db.Close()
 }
 
-func (s *Store) migrate() error {
+func (s *Store) migrateLocked() error {
 	schema := `
 CREATE TABLE IF NOT EXISTS world_state (
 	key TEXT PRIMARY KEY,
@@ -105,6 +155,11 @@ CREATE TABLE IF NOT EXISTS provider_keys (
 }
 
 func (s *Store) SaveProviderKey(provider, apiKey, baseURL, model string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO provider_keys(provider, api_key, base_url, model) VALUES(?,?,?,?)
 		 ON CONFLICT(provider) DO UPDATE SET api_key=excluded.api_key, base_url=excluded.base_url, model=excluded.model`,
@@ -114,6 +169,11 @@ func (s *Store) SaveProviderKey(provider, apiKey, baseURL, model string) error {
 }
 
 func (s *Store) GetProviderKey(provider string) (apiKey, baseURL, model string, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return "", "", "", false
+	}
 	err := s.db.QueryRow(
 		`SELECT api_key, base_url, model FROM provider_keys WHERE provider = ?`, provider,
 	).Scan(&apiKey, &baseURL, &model)
@@ -121,11 +181,21 @@ func (s *Store) GetProviderKey(provider string) (apiKey, baseURL, model string, 
 }
 
 func (s *Store) DeleteProviderKey(provider string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(`DELETE FROM provider_keys WHERE provider = ?`, provider)
 	return err
 }
 
 func (s *Store) ListConfiguredProviders() ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := s.db.Query(`SELECT provider FROM provider_keys ORDER BY provider`)
 	if err != nil {
 		return nil, err
@@ -142,6 +212,11 @@ func (s *Store) ListConfiguredProviders() ([]string, error) {
 }
 
 func (s *Store) UpsertPlace(p Place) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO places(id, name, description) VALUES(?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description`,
@@ -151,6 +226,11 @@ func (s *Store) UpsertPlace(p Place) error {
 }
 
 func (s *Store) ListPlaces() ([]Place, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := s.db.Query(`SELECT id, name, description FROM places ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -167,6 +247,11 @@ func (s *Store) ListPlaces() ([]Place, error) {
 }
 
 func (s *Store) UpsertCharacter(c Character) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO characters(id, name, location, activity, mood, prompt, voice_id) VALUES(?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, location=excluded.location, activity=excluded.activity, mood=excluded.mood, prompt=excluded.prompt, voice_id=excluded.voice_id`,
@@ -176,6 +261,11 @@ func (s *Store) UpsertCharacter(c Character) error {
 }
 
 func (s *Store) ListCharacters() ([]Character, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := s.db.Query(`SELECT id, name, location, activity, mood, prompt, voice_id FROM characters ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -192,6 +282,11 @@ func (s *Store) ListCharacters() ([]Character, error) {
 }
 
 func (s *Store) GetCharacter(id string) (Character, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return Character{}, false
+	}
 	var c Character
 	err := s.db.QueryRow(
 		`SELECT id, name, location, activity, mood, prompt, voice_id FROM characters WHERE id = ?`,
@@ -201,6 +296,11 @@ func (s *Store) GetCharacter(id string) (Character, bool) {
 }
 
 func (s *Store) GetCharacterName(id string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return "", false
+	}
 	var name string
 	err := s.db.QueryRow(`SELECT name FROM characters WHERE id = ?`, id).Scan(&name)
 	return name, err == nil && name != ""
@@ -208,6 +308,11 @@ func (s *Store) GetCharacterName(id string) (string, bool) {
 
 func (s *Store) ListCharacterIDsAt(location string) []string {
 	if location == "" {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
 		return nil
 	}
 	rows, err := s.db.Query(`SELECT id FROM characters WHERE location = ? ORDER BY id`, location)
@@ -226,16 +331,31 @@ func (s *Store) ListCharacterIDsAt(location string) []string {
 }
 
 func (s *Store) MoveCharacter(id, location string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(`UPDATE characters SET location = ? WHERE id = ?`, location, id)
 	return err
 }
 
 func (s *Store) UpdateCharacterMood(id, mood string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(`UPDATE characters SET mood = ? WHERE id = ?`, mood, id)
 	return err
 }
 
 func (s *Store) DeleteCharacter(id string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return false, sql.ErrConnDone
+	}
 	res, err := s.db.Exec(`DELETE FROM characters WHERE id = ?`, id)
 	if err != nil {
 		return false, err
@@ -247,6 +367,11 @@ func (s *Store) DeleteCharacter(id string) (bool, error) {
 }
 
 func (s *Store) AppendMessage(simTime float64, location, actorID, content string) (int64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return 0, sql.ErrConnDone
+	}
 	res, err := s.db.Exec(
 		`INSERT INTO messages(sim_time, location, actor_id, content, created_at) VALUES(?,?,?,?,?)`,
 		simTime, location, actorID, content, time.Now().Unix(),
@@ -258,6 +383,11 @@ func (s *Store) AppendMessage(simTime float64, location, actorID, content string
 }
 
 func (s *Store) RecentMessages(location string, limit int) ([]Message, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := s.db.Query(
 		`SELECT id, sim_time, location, actor_id, content, created_at
 		 FROM messages WHERE location = ? ORDER BY id DESC LIMIT ?`,
@@ -282,6 +412,11 @@ func (s *Store) SetWorldJSON(key string, v any) error {
 	if err != nil {
 		return err
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err = s.db.Exec(
 		`INSERT INTO world_state(key, value) VALUES(?,?)
 		 ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
@@ -291,8 +426,15 @@ func (s *Store) SetWorldJSON(key string, v any) error {
 }
 
 func (s *Store) GetWorldJSON(key string, dst any) bool {
+	s.mu.RLock()
+	if s.db == nil {
+		s.mu.RUnlock()
+		return false
+	}
 	var raw string
-	if err := s.db.QueryRow(`SELECT value FROM world_state WHERE key = ?`, key).Scan(&raw); err != nil {
+	err := s.db.QueryRow(`SELECT value FROM world_state WHERE key = ?`, key).Scan(&raw)
+	s.mu.RUnlock()
+	if err != nil {
 		return false
 	}
 	return json.Unmarshal([]byte(raw), dst) == nil
@@ -304,6 +446,11 @@ func (s *Store) BackupTo(dstPath string) error {
 		return err
 	}
 	_ = os.Remove(dstPath)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(`VACUUM INTO ?`, dstPath)
 	return err
 }

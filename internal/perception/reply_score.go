@@ -13,33 +13,33 @@ const (
 
 // ReplyWeights mirrors `WEIGHTS` in kazusa-ref `perception/reply-score.ts`.
 type ReplyWeights struct {
-	Talk          float64
-	Ask           float64
-	Stuck         float64
-	None          float64
-	Some          float64
-	Friend        float64
-	Compels       float64
-	Spark         float64
-	Slow          float64
-	Floods        float64
-	No            float64
-	Peek          float64
-	FloodsPeek    float64
-	TiresFrom     float64
-	PerText       float64
-	FloodsPerText float64
-	TiresMost     float64
-	PerChat       float64
-	ChatsMost     float64
-	Ease          float64
-	Bar           float64
-	GroupFrom     float64
-	PerLine       float64
-	PerOwn        float64
-	OutsiderOwn   float64
-	Closed        float64
-	Holds         int
+	Talk          float64 `yaml:"talk"`
+	Ask           float64 `yaml:"ask"`
+	Stuck         float64 `yaml:"stuck"`
+	None          float64 `yaml:"none"`
+	Some          float64 `yaml:"some"`
+	Friend        float64 `yaml:"friend"`
+	Compels       float64 `yaml:"compels"`
+	Spark         float64 `yaml:"spark"`
+	Slow          float64 `yaml:"slow"`
+	Floods        float64 `yaml:"floods"`
+	No            float64 `yaml:"no"`
+	Peek          float64 `yaml:"peek"`
+	FloodsPeek    float64 `yaml:"floodsPeek"`
+	TiresFrom     float64 `yaml:"tiresFrom"`
+	PerText       float64 `yaml:"perText"`
+	FloodsPerText float64 `yaml:"floodsPerText"`
+	TiresMost     float64 `yaml:"tiresMost"`
+	PerChat       float64 `yaml:"perChat"`
+	ChatsMost     float64 `yaml:"chatsMost"`
+	Ease          float64 `yaml:"ease"`
+	Bar           float64 `yaml:"bar"`
+	GroupFrom     float64 `yaml:"groupFrom"`
+	PerLine       float64 `yaml:"perLine"`
+	PerOwn        float64 `yaml:"perOwn"`
+	OutsiderOwn   float64 `yaml:"outsiderOwn"`
+	Closed        float64 `yaml:"closed"`
+	Holds         int     `yaml:"holds"`
 }
 
 func DefaultReplyWeights() ReplyWeights {
@@ -76,12 +76,12 @@ func DefaultReplyWeights() ReplyWeights {
 
 // AgainConfig mirrors `AGAIN` in kazusa-ref `perception/reply-score.ts`.
 type AgainConfig struct {
-	Minutes []float64
-	Ask     float64
-	Talk    float64
-	Slow    float64
-	Compels float64
-	None    float64
+	Minutes []float64 `yaml:"minutes"`
+	Ask     float64   `yaml:"ask"`
+	Talk    float64   `yaml:"talk"`
+	Slow    float64   `yaml:"slow"`
+	Compels float64   `yaml:"compels"`
+	None    float64   `yaml:"none"`
 }
 
 func DefaultAgainConfig() AgainConfig {

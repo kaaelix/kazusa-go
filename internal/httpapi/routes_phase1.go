@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
@@ -83,8 +84,20 @@ func (s *Server) handleBrainAbort(w http.ResponseWriter, r *http.Request) {
 	if s.slots != nil {
 		s.slots.CancelWait(body.AgentID)
 	}
+	// Settle up to 2000ms for any active turn to drain (`perception/http.ts:45-50`).
+	drained := true
+	if aborted && s.turnQ != nil {
+		deadline := time.Now().Add(2 * time.Second)
+		for s.turnQ.isTurnActive(body.AgentID) {
+			if time.Now().After(deadline) {
+				drained = false
+				break
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
 	// Do NOT call s.perception.TakeOver here (that wipes the pending queue; abort stops only the active run, matching perception/http.ts:35-50).
-	writeJSON(w, http.StatusOK, map[string]any{"aborted": aborted, "drained": aborted})
+	writeJSON(w, http.StatusOK, map[string]any{"aborted": aborted, "drained": drained})
 }
 
 func (s *Server) handlePerceptionReceive(w http.ResponseWriter, r *http.Request) {

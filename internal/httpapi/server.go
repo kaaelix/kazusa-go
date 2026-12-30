@@ -19,6 +19,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/bridges"
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/config"
+	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/draw"
@@ -26,6 +27,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/milestones"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/recorder"
@@ -100,10 +102,152 @@ type Server struct {
 	ghWorld        *bridges.WorldOnGitHub
 	milestonesMu   sync.Mutex
 	milestones     *milestones.Manager
+	modelSelMu     sync.Mutex
+	modelSel       *models.SelectionStore
+	pluginCfgMu    sync.Mutex
+	pluginCfg      *config.PluginConfig
+	sharedWorldMu  sync.Mutex
+	sharedWorld    *location.SharedWorld
+	pauseTrackerMu sync.Mutex
+	pauseTracker   *providers.PauseTracker
+	closingsMu     sync.Mutex
+	closings       *perception.BrainClosingsStore
+	ctxSettingsMu  sync.Mutex
+	ctxSettings    *contextengine.SettingsStore
+	rubricCacheMu  sync.Mutex
+	rubricCache    map[string]cachedRubric
+	ownCatalog     *models.OwnCatalogTracker
+	playMu         sync.Mutex
+	machStopMu     sync.Mutex
+	machStop       chan struct{}
 	discord       *bridges.DiscordBridge
 	nextURL       string
 	wikiDir       string
 	workspacesDir string
+}
+
+// selectionStore returns the single shared SelectionStore so all routes observe fresh writes.
+func (s *Server) selectionStore() *models.SelectionStore {
+	s.modelSelMu.Lock()
+	defer s.modelSelMu.Unlock()
+	if s.modelSel == nil {
+		s.modelSel = models.NewSelectionStore(s.store)
+	}
+	return s.modelSel
+}
+
+func (s *Server) invalidateStartingModels() {
+	if s.store == nil {
+		return
+	}
+	_ = s.store.SetWorldJSON("model_starting", "")
+	_ = s.store.SetWorldJSON("model_starting_console", "")
+}
+
+func (s *Server) providerPause() *providers.PauseTracker {
+	s.pauseTrackerMu.Lock()
+	defer s.pauseTrackerMu.Unlock()
+	if s.pauseTracker == nil {
+		s.pauseTracker = providers.NewPauseTracker()
+	}
+	return s.pauseTracker
+}
+
+type cachedRubric struct {
+	path   string
+	mtime  int64
+	rubric *perception.PerceptionRubric
+}
+
+func (s *Server) contextSettingsStore() *contextengine.SettingsStore {
+	s.ctxSettingsMu.Lock()
+	defer s.ctxSettingsMu.Unlock()
+	if s.ctxSettings == nil {
+		s.ctxSettings = contextengine.NewSettingsStore(s.store)
+	}
+	return s.ctxSettings
+}
+
+func (s *Server) closingsStore() *perception.BrainClosingsStore {
+	s.closingsMu.Lock()
+	defer s.closingsMu.Unlock()
+	if s.closings == nil {
+		s.closings = perception.NewBrainClosingsStore(s.store)
+	}
+	return s.closings
+}
+
+func (s *Server) ownCatalogTracker() *models.OwnCatalogTracker {
+	s.modelSelMu.Lock()
+	defer s.modelSelMu.Unlock()
+	if s.ownCatalog == nil {
+		s.ownCatalog = models.NewOwnCatalogTracker()
+	}
+	return s.ownCatalog
+}
+
+// startSharedWorldWatcher starts `location.OpenSharedWorld` watching wikiDir & backdrops
+// for external disk edits, auto-reloading `s.fullMap` and broadcasting `places` SSE (`location/world.ts`).
+func (s *Server) startSharedWorldWatcher() {
+	if s.wikiDir == "" {
+		return
+	}
+	s.sharedWorldMu.Lock()
+	if s.sharedWorld != nil {
+		s.sharedWorldMu.Unlock()
+		return
+	}
+	sw := location.OpenSharedWorld(s.wikiDir, location.WorldHandlers{
+		Warn: func(msg string) {
+			fmt.Fprintf(os.Stderr, "[location-watch] %s\n", msg)
+		},
+		OnChange: func(ch location.WorldChange) {
+			if ch.After != nil && ch.After.Map != nil {
+				s.fullMapMu.Lock()
+				s.fullMap = ch.After.Map
+				s.fullMapMu.Unlock()
+			} else {
+				s.invalidateFullMap()
+			}
+			// Relocate any characters whose place was renamed on disk.
+			if len(ch.Renames) > 0 && s.store != nil {
+				if chars, err := s.store.ListCharacters(); err == nil {
+					for _, c := range chars {
+						if nextID, renamed := ch.Renames[c.Location]; renamed && nextID != "" {
+							c.Location = nextID
+							_ = s.store.UpsertCharacter(c)
+							var rec location.LocationRecord
+							if s.store.GetAgentJSON(c.ID, "location", &rec) {
+								rec.PlaceID = nextID
+								_ = s.store.SetAgentJSON(c.ID, "location", rec)
+							}
+						}
+					}
+				}
+			}
+			s.invalidateFullMemoryIndex()
+			if s.world != nil {
+				s.world.Broadcast("places", nil, nil)
+			}
+		},
+	}, 2*time.Second)
+	s.sharedWorld = sw
+	if cur := sw.Current(); cur != nil && cur.Map != nil {
+		s.fullMapMu.Lock()
+		s.fullMap = cur.Map
+		s.fullMapMu.Unlock()
+	}
+	s.sharedWorldMu.Unlock()
+}
+
+func (s *Server) stopSharedWorldWatcher() {
+	s.sharedWorldMu.Lock()
+	sw := s.sharedWorld
+	s.sharedWorld = nil
+	s.sharedWorldMu.Unlock()
+	if sw != nil {
+		sw.Close()
+	}
 }
 
 func (s *Server) AttachBrainSlots(slots *perception.BrainSlots) {
@@ -135,7 +279,7 @@ func (s *Server) AttachRecorder(rec *recorder.Recorder) {
 		})
 	}
 	if len(roots) > 0 {
-		rec.WatchMemory(roots, s.currentSimMS())
+		rec.WatchMemoryWithClock(roots, s.currentSimMS)
 	}
 	recorder.SetCallSink(func(call recorder.OwnCall) {
 		entry := map[string]any{
@@ -178,6 +322,7 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 	s.msgSvc = svc
 	if svc != nil {
 		s.initSpeechHooks()
+		go svc.FlushOutbox(context.Background(), s.castRosterMap())
 		svc.OnEvent(func(ev messaging.MessagingEvent) {
 			if s.world == nil {
 				return
@@ -215,7 +360,7 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 				// linked players' Discord messages are deleted by `Incoming` and reposted here as their character.
 				if ev.Delivery != nil && s.discord != nil && s.discord.Core() != nil {
 					d := *ev.Delivery
-					if !core.IsGuest(d.Sender) && len(d.Audience) >= 2 {
+					if !core.IsGuest(d.Sender) && (!strings.HasPrefix(d.ChatID, "direct:") || len(d.Audience) >= 2) {
 						txt := strings.TrimSpace(d.Params.Text)
 						var outFile *bridges.OutgoingFile
 						switch d.Params.Type {
@@ -239,6 +384,8 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 											}
 											outFile = &bridges.OutgoingFile{Name: st.Name + ext, Data: data}
 											txt = ""
+										} else {
+											fmt.Fprintf(os.Stderr, "[discord] bridge: sticker %q for %s could not be drawn\n", st.Name, d.Sender)
 										}
 									}
 								}
@@ -269,9 +416,11 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 					if ev.Typing.SenderID != "" {
 						s.world.Broadcast("status", []string{ev.Typing.SenderID}, map[string]any{"id": ev.Typing.SenderID})
 					}
-					if ev.Typing.IsTyping && s.discord != nil && ev.Typing.ChatID != "" {
-						if chID := s.discord.LinksByChat()[ev.Typing.ChatID]; chID != "" {
-							go s.discord.SendTyping(chID)
+					if s.discord != nil && s.discord.Core() != nil && ev.Typing.ChatID != "" {
+						if ev.Typing.IsTyping {
+							s.discord.Core().Typing(ev.Typing.ChatID, ev.Typing.SenderID, bridges.DefaultTypingTTL)
+						} else {
+							s.discord.Core().StopTyping(ev.Typing.ChatID, ev.Typing.SenderID)
 						}
 					}
 				}
@@ -369,7 +518,7 @@ func (s *Server) avatarURLForDiscord(agentID string) string {
 	if gh == nil {
 		return ""
 	}
-	for _, ext := range []string{"png", "jpg", "jpeg", "webp", "avif"} {
+	for _, ext := range []string{"webp", "png", "jpg", "jpeg", "gif", "avif"} {
 		cand := filepath.Join(ws, "avatar."+ext)
 		if _, err := os.Stat(cand); err == nil {
 			return bridges.RawGitHubURL(*gh, cand)
@@ -564,7 +713,8 @@ func (s *Server) initDiscordBridge() {
 			members := s.msgSvc.MembersOf(chatID)
 			if linked.Person != "owner" && linked.Person != meta.UserID {
 				if s.absence != nil {
-					s.absence.Here(linked.Person)
+					done := s.absence.Here(linked.Person)
+					defer done()
 				}
 				cMem := s.consoleIDs().Member
 				hasOp, hasCon := false, false
@@ -728,6 +878,7 @@ func NewServer(
 		workspacesDir: workspacesDir,
 	}
 	srv.turnQ = newTurnScheduler(srv.processCoalescedBatch)
+	srv.turnQ.midTurnDelay = time.Duration(srv.pluginPerceptionConfig().MidTurnGatherMS) * time.Millisecond
 	srv.turnQ.steerCheckFn = srv.evaluateMidSpeechSteer
 	return srv
 }
@@ -925,7 +1076,7 @@ func (s *Server) handleCharacterDetail(w http.ResponseWriter, r *http.Request) {
 	if s.store.GetAgentJSON(id, "desires", &desRec) {
 		desPtr = &desRec
 	}
-	levels := desires.LevelsAt(desires.DefaultConfig(), desPtr, simMS)
+	levels := desires.LevelsAt(s.pluginDesiresConfig(), desPtr, simMS)
 
 	var t taskman.ActiveTask
 	hasTask := s.store.GetAgentJSON(id, "task", &t)
@@ -962,7 +1113,7 @@ func (s *Server) handleDesiresGet(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agentId": id,
-		"levels":  desires.LevelsAt(desires.DefaultConfig(), desPtr, int64(simSec*1000)),
+		"levels":  desires.LevelsAt(s.pluginDesiresConfig(), desPtr, int64(simSec*1000)),
 	})
 }
 

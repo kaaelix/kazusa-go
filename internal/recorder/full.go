@@ -152,23 +152,14 @@ func (r *Recorder) keepTextLocked(name, text string, exists bool, simTime int64)
 	appendPlainLine(filepath.Join(r.dir, "memory.jsonl"), append(line, '\n'))
 }
 
-// WatchMemory takes a baseline snapshot of all matching memory files under each root.
-func (r *Recorder) WatchMemory(roots []MemoryRoot, simTime int64) {
-	if !r.enabled || r.dir == "" {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if len(r.watchedRoots) > 0 {
-		return
-	}
-	_ = os.MkdirAll(filepath.Join(r.dir, "memory"), 0o755)
-	for _, root := range roots {
+func (r *Recorder) rescanLocked(simTime int64) {
+	r.ensureMemoryState()
+	seenNow := make(map[string]bool)
+	for _, root := range r.watchedRoots {
 		fi, err := os.Stat(root.Dir)
 		if err != nil || !fi.IsDir() {
 			continue
 		}
-		r.watchedRoots = append(r.watchedRoots, root)
 		_ = filepath.WalkDir(root.Dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return nil
@@ -185,9 +176,105 @@ func (r *Recorder) WatchMemory(roots []MemoryRoot, simTime int64) {
 				return nil
 			}
 			name := root.Label + "/" + filepath.ToSlash(rel)
+			seenNow[name] = true
 			r.keepTextLocked(name, string(raw), true, simTime)
 			return nil
 		})
+	}
+	// Detect external deletions since previous scan.
+	var gone []string
+	for name := range r.memorySeen {
+		if !seenNow[name] {
+			gone = append(gone, name)
+		}
+	}
+	for _, name := range gone {
+		r.keepTextLocked(name, "", false, simTime)
+	}
+}
+
+// WatchMemory takes a baseline snapshot of all matching memory files under each root.
+func (r *Recorder) WatchMemory(roots []MemoryRoot, simTime int64) {
+	r.WatchMemoryWithClock(roots, func() int64 { return simTime })
+}
+
+// WatchMemoryWithClock snapshots all watched memory roots and polls periodically until Close().
+func (r *Recorder) WatchMemoryWithClock(roots []MemoryRoot, simTimeFn func() int64) {
+	if !r.enabled || r.dir == "" {
+		return
+	}
+	if simTimeFn == nil {
+		simTimeFn = func() int64 { return time.Now().UnixMilli() }
+	}
+	r.mu.Lock()
+	if len(r.watchedRoots) > 0 || r.closed {
+		r.mu.Unlock()
+		return
+	}
+	_ = os.MkdirAll(filepath.Join(r.dir, "memory"), 0o755)
+	for _, root := range roots {
+		fi, err := os.Stat(root.Dir)
+		if err != nil || !fi.IsDir() {
+			continue
+		}
+		r.watchedRoots = append(r.watchedRoots, root)
+	}
+	r.simTimeFn = simTimeFn
+	r.rescanLocked(simTimeFn())
+	if len(r.watchedRoots) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	r.stopCh = stopCh
+	r.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				r.mu.Lock()
+				if r.closed {
+					r.mu.Unlock()
+					return
+				}
+				fn := r.simTimeFn
+				simT := int64(0)
+				if fn != nil {
+					simT = fn()
+				}
+				r.rescanLocked(simT)
+				r.mu.Unlock()
+			}
+		}
+	}()
+}
+
+// Close stops memory watchers and flushes any final pending memory changes (`recorder.ts:288-299`).
+func (r *Recorder) Close() {
+	if r == nil || !r.enabled {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
+	r.closed = true
+	if r.stopCh != nil {
+		close(r.stopCh)
+		r.stopCh = nil
+	}
+	if len(r.watchedRoots) > 0 && r.dir != "" {
+		simT := int64(0)
+		if r.simTimeFn != nil {
+			simT = r.simTimeFn()
+		}
+		r.rescanLocked(simT)
 	}
 }
 

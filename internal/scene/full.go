@@ -188,8 +188,25 @@ func ReadPortraitsManifest(workspace string) PortraitsManifest {
 		return PortraitsManifest{}
 	}
 	var m PortraitsManifest
-	if err := json.Unmarshal(raw, &m); err != nil {
+	if err := json.Unmarshal(raw, &m); err == nil {
+		return m
+	}
+	// Per-field fallback (`scene/portrait-files.ts`): a single invalid layout hint must not drop `patches`.
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
 		return PortraitsManifest{}
+	}
+	if b, ok := obj["size"]; ok {
+		_ = json.Unmarshal(b, &m.Size)
+	}
+	if b, ok := obj["eyeline"]; ok {
+		_ = json.Unmarshal(b, &m.Eyeline)
+	}
+	if b, ok := obj["placement"]; ok {
+		_ = json.Unmarshal(b, &m.Placement)
+	}
+	if b, ok := obj["patches"]; ok {
+		_ = json.Unmarshal(b, &m.Patches)
 	}
 	return m
 }
@@ -336,10 +353,15 @@ func RemovePatch(workspace, name string) (bool, error) {
 }
 
 func splitOutfitMood(name string, outfits map[string]bool) (outfit, mood string) {
+	// Longest-prefix-first matching (`scene/portraits.ts`) so overlapping outfit names are deterministic.
+	best := ""
 	for o := range outfits {
-		if strings.HasPrefix(name, o+"-") {
-			return o, name[len(o)+1:]
+		if strings.HasPrefix(name, o+"-") && (len(o) > len(best) || (len(o) == len(best) && o < best)) {
+			best = o
 		}
+	}
+	if best != "" {
+		return best, name[len(best)+1:]
 	}
 	return "", name
 }

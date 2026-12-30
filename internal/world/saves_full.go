@@ -261,18 +261,35 @@ func StageBeforeUpdate(git GitBinary, worldDir, targetVersion string) (SaveReque
 }
 
 // WentOverADay mirrors `wentOverADay` in kazusa-ref `world/saves.ts:266-273`:
-// true if the character's workspace contains at least one day page under `wiki/days/*.md`.
+// true if the character's workspace contains at least one day page under `wiki/days/*.md`
+// or session transcripts under `.state/agents/<id>/sessions/*.jsonl`.
 func WentOverADay(workspace string) bool {
+	return WentOverADayWithSleepRuns(workspace, 0)
+}
+
+// WentOverADayWithSleepRuns also considers persisted `sleep_runs` counts from SQLite.
+func WentOverADayWithSleepRuns(workspace string, sleepRuns int) bool {
+	if sleepRuns > 0 {
+		return true
+	}
 	if workspace == "" {
 		return false
 	}
-	entries, err := os.ReadDir(filepath.Join(workspace, "wiki", "days"))
-	if err != nil {
-		return false
+	if entries, err := os.ReadDir(filepath.Join(workspace, "wiki", "days")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+				return true
+			}
+		}
 	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
-			return true
+	// Check sibling `.state/agents/<id>/sessions/*.jsonl` when workspace is `<worldDir>/workspaces/<id>`.
+	id := filepath.Base(workspace)
+	worldDir := filepath.Dir(filepath.Dir(workspace))
+	if entries, err := os.ReadDir(filepath.Join(worldDir, ".state", "agents", id, "sessions")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".jsonl") {
+				return true
+			}
 		}
 	}
 	return false

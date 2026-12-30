@@ -458,7 +458,7 @@ func (s *Server) prepareVoiceMoment(ctx context.Context, agentID, cid, message s
 	}
 	stateBytes, _ := json.Marshal(stateObj)
 	started := time.Now()
-	jctx, cancel := context.WithTimeout(ctx, time.Duration(perception.DefaultConfig().DecisionTimeoutMS)*time.Millisecond)
+	jctx, cancel := context.WithTimeout(ctx, time.Duration(s.pluginPerceptionConfig().DecisionTimeoutMS)*time.Millisecond)
 	defer cancel()
 	ans, usage, handled, err := s.callDecisionQuestions(jctx, agentID, string(stateBytes), questions)
 	if !handled {

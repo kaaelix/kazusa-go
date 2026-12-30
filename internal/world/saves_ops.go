@@ -28,9 +28,9 @@ var (
 	}{
 		{what: "provider keys and machine state", table: "config_machine_state", where: "1"},
 		{
-			what:  "model, context and provider settings",
+			what:  "model, context, simulation and provider settings",
 			table: "plugin_state_entries",
-			where: "plugin_id = 'kazusa' AND namespace IN ('@retained.models', '@retained.embedding', '@retained.contextSettings', '@retained.providerSettings')",
+			where: "plugin_id = 'kazusa' AND namespace IN ('@retained.models', '@retained.embedding', '@retained.contextSettings', '@retained.simulationSettings', '@retained.providerSettings')",
 		},
 		{
 			what:  "Discord links and each person's own settings",
@@ -261,7 +261,13 @@ type kazusaGoMachineSnapshot struct {
 }
 
 var kazusaGoMachineWorldKeys = []string{
+	"models",
 	"model_selection",
+	"model_starting",
+	"model_starting_console",
+	"context_settings",
+	"simulation_settings",
+	"embedding_model",
 	"provider_addresses",
 	"custom_providers",
 	"provider_pause_on_problem",

@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// NEVER is before any valid simulation timestamp, for events that have not happened yet
+// (not 0, since worlds can start before 1970). Mirrors `NEVER` in `clock/types.ts:7`.
+const NEVER int64 = -8_640_000_000_000_000
+
 // Hold mirrors `ClockHoldSchema` in kazusa-ref `packages/client/src/index.ts:534-540`:
 // `{ provider: string, problem: "credit" | "key", at: number }`.
 type Hold struct {
@@ -384,12 +388,37 @@ func SleepSim(ctx context.Context, c *Clock, simMS int64, release, hurry <-chan 
 	}
 }
 
+// UntilRunning blocks while the simulation clock is paused (`speed <= 0`), returning when
+// the clock resumes or ctx is cancelled. Mirrors `untilRunning` in `clock/clock.ts:322-331`.
+func UntilRunning(ctx context.Context, c *Clock, poll time.Duration) error {
+	if c == nil {
+		return nil
+	}
+	if poll <= 0 {
+		poll = 250 * time.Millisecond
+	}
+	for c.Now().Speed <= 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
+}
+
 // DefaultCapabilities mirrors `DEFAULT_CAPABILITIES` in `clock/http.ts`.
 var DefaultCapabilities = map[string]string{
 	"clock": "live", "chats": "live", "observe": "live", "characters": "live",
 	"status": "live", "timeline": "live", "desires": "live", "stats": "live",
 	"stage": "live", "models": "live", "context": "live", "general": "live",
 	"wiki": "live", "brain": "live", "usage": "live", "scene": "live",
+	"simulation": "live",
 }
 
 // RegisterHTTP mounts `POST /kazusa/clock` matching `clock/http.ts`.

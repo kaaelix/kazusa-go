@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/google/uuid"
 )
 
@@ -58,13 +59,24 @@ func ApplyOperation(file string, op func(current string, exists bool) string) er
 			return err
 		}
 		tmp := filepath.Join(filepath.Dir(file), "."+filepath.Base(file)+"."+uuid.NewString()+".tmp")
-		if err := os.WriteFile(tmp, []byte(next), 0o644); err != nil {
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		if _, err := f.WriteString(next); err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmp)
+			return err
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(tmp)
 			return err
 		}
 		if err := os.Rename(tmp, file); err != nil {
 			_ = os.Remove(tmp)
 			return err
 		}
+		recorder.NoteWrite(file, next)
 		return nil
 	}
 	return fmt.Errorf("%s kept changing; try again", filepath.Base(file))

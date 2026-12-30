@@ -33,6 +33,27 @@ var (
 	reNonAlnumSp   = regexp.MustCompile(`[^\p{L}\p{N}]+`)
 )
 
+// visibleLinks mirrors `visibleLinks` in kazusa-ref `memory/retrieve.ts:130-137`:
+// only returns outgoing wiki links from tiers the character's knowledge depth can see.
+func visibleLinks(p markdown.Page, depth Depth) []string {
+	at := depthOrder[depth]
+	var out []string
+	if at >= depthOrder[DepthHeardOf] {
+		out = append(out, p.LinksAt.Heard...)
+	}
+	if at >= depthOrder[DepthFamiliar] {
+		out = append(out, p.LinksAt.Knows...)
+	}
+	if at >= depthOrder[DepthIntimate] {
+		out = append(out, p.LinksAt.Close...)
+	}
+	// Fallback when a page has links but no tiered breakdown (e.g. legacy synthetic tests).
+	if len(out) == 0 && len(p.LinksAt.Heard) == 0 && len(p.LinksAt.Knows) == 0 && len(p.LinksAt.Close) == 0 && at >= depthOrder[DepthHeardOf] {
+		out = append(out, p.Links...)
+	}
+	return out
+}
+
 func normText(s string) string {
 	return strings.TrimSpace(reNonAlnumSp.ReplaceAllString(strings.ToLower(s), " "))
 }
@@ -468,11 +489,18 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 
 	lists := map[RetrievalSignal][]string{}
 	reached := map[string]map[string]bool{}
-	reach := func(pageID, txt string) {
+	passageScore := map[string]map[string]float64{}
+	reach := func(pageID, txt string, sc float64) {
 		if reached[pageID] == nil {
 			reached[pageID] = map[string]bool{}
 		}
 		reached[pageID][txt] = true
+		if passageScore[pageID] == nil {
+			passageScore[pageID] = map[string]float64{}
+		}
+		if sc > passageScore[pageID][txt] {
+			passageScore[pageID][txt] = sc
+		}
 	}
 
 	var seeds []string
@@ -591,7 +619,11 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		}
 		for _, h := range hits {
 			if keptSet[h.PageID] && h.Score >= best*KeywordFloor {
-				reach(h.PageID, h.Text)
+				normSc := 0.5
+				if best > 0 {
+					normSc = 0.45 + 0.55*(h.Score/best)
+				}
+				reach(h.PageID, h.Text, normSc)
 			}
 		}
 		kwGroups = append(kwGroups, kept)
@@ -613,7 +645,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			if h.Score < SemanticFloor {
 				break
 			}
-			reach(h.PageID, h.Text)
+			reach(h.PageID, h.Text, h.Score)
 			if !seen[h.PageID] {
 				seen[h.PageID] = true
 				ids = append(ids, h.PageID)
@@ -654,34 +686,66 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		lists[SigFamiliarity] = famIDs
 	}
 
-	// 7. Salience signal (`memory/retrieve.ts`): personal pages with open threads or recent notes.
+	// 7. Salience signal (`memory/retrieve.ts`): unanswered senders + personal pages with open threads or recent notes.
 	{
 		type salPair struct {
-			id    string
-			score int
+			id     string
+			unans  bool
+			latest string
+			score  int
+		}
+		unansSet := make(map[string]bool, len(req.Unanswered))
+		for _, u := range req.Unanswered {
+			if u != "" {
+				unansSet[u] = true
+			}
 		}
 		cutoffDay := ""
 		if req.Now > 0 {
 			cutoffDay = time.UnixMilli(req.Now - RecentMS).UTC().Format("2006-01-02")
 		}
+		seenSal := make(map[string]bool)
 		var sp []salPair
 		for id, pg := range personal {
 			if pg.Kind == "day" || !eligible(id) {
 				continue
 			}
 			sc := len(pg.OpenThreads) * 2
+			latest := pg.Frontmatter.Seen
 			if cutoffDay != "" {
 				for _, nt := range pg.Notes {
+					if nt.Date > latest {
+						latest = nt.Date
+					}
 					if nt.Date >= cutoffDay {
 						sc++
 					}
 				}
 			}
+			isUnans := unansSet[id]
+			if isUnans {
+				sc += 4
+			}
 			if sc > 0 {
-				sp = append(sp, salPair{id: id, score: sc})
+				seenSal[id] = true
+				sp = append(sp, salPair{id: id, unans: isUnans, latest: latest, score: sc})
+			}
+		}
+		for id := range unansSet {
+			if seenSal[id] || !eligible(id) {
+				continue
+			}
+			if _, ok := pageOf(id); ok {
+				sp = append(sp, salPair{id: id, unans: true, score: 4})
 			}
 		}
 		sort.Slice(sp, func(i, j int) bool {
+			if sp[i].unans != sp[j].unans {
+				return sp[i].unans
+			}
+			if sp[i].latest != sp[j].latest {
+				return sp[i].latest > sp[j].latest
+			}
 			if sp[i].score != sp[j].score {
 				return sp[i].score > sp[j].score
 			}
@@ -732,10 +796,9 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		lists[SigNews] = newsIDs
 	}
 
-	// 9. Graph / associations signal (`memory/retrieve.ts`): 1-hop links from top direct cues.
+	// 9. Graph / associations signal (`memory/retrieve.ts`): 1-hop depth-gated links, parent, touched, & personal backlinks.
 	if req.Associations == nil || *req.Associations {
-		graphSeen := map[string]bool{}
-		var graphIDs []string
+		hits := map[string]int{}
 		directCueSources := append(append([]string(nil), seeds...), mentions...)
 		if len(lists[SigKeyword]) > 0 {
 			capK := len(lists[SigKeyword])
@@ -744,24 +807,54 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			}
 			directCueSources = append(directCueSources, lists[SigKeyword][:capK]...)
 		}
+		cueSet := make(map[string]bool, len(directCueSources))
+		for _, id := range directCueSources {
+			cueSet[id] = true
+		}
 		for _, srcID := range directCueSources {
 			var links []string
 			if o, ok := personal[srcID]; ok {
 				links = append(links, o.Links...)
+				links = append(links, o.Touched...)
+				links = append(links, o.Frontmatter.Touched...)
 			}
 			if c, ok := world.Pages[srcID]; ok {
-				links = append(links, c.Links...)
+				links = append(links, visibleLinks(c, knowledgeOf(srcID).Depth)...)
+				if c.Frontmatter.Parent != "" {
+					links = append(links, c.Frontmatter.Parent)
+				}
 			}
 			for _, target := range links {
-				if target == "" || target == srcID || graphSeen[target] || !eligible(target) {
+				if target == "" || target == srcID || !eligible(target) {
 					continue
 				}
 				if _, ok := pageOf(target); ok {
-					graphSeen[target] = true
-					graphIDs = append(graphIDs, target)
+					hits[target]++
 				}
 			}
 		}
+		// Reverse personal backlinks: personal pages that link to one of the direct cues.
+		for pid, op := range personal {
+			if cueSet[pid] || !eligible(pid) {
+				continue
+			}
+			for _, lk := range op.Links {
+				if cueSet[lk] {
+					hits[pid]++
+					break
+				}
+			}
+		}
+		graphIDs := make([]string, 0, len(hits))
+		for id := range hits {
+			graphIDs = append(graphIDs, id)
+		}
+		sort.Slice(graphIDs, func(i, j int) bool {
+			if hits[graphIDs[i]] != hits[graphIDs[j]] {
+				return hits[graphIDs[i]] > hits[graphIDs[j]]
+			}
+			return graphIDs[i] < graphIDs[j]
+		})
 		lists[SigGraph] = graphIDs
 	}
 
@@ -812,8 +905,13 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		var passages []ScoredPassage
 		for txt := range reached[id] {
 			reachedList = append(reachedList, txt)
-			passages = append(passages, ScoredPassage{Text: txt, Score: scores[id]})
+			sc := passageScore[id][txt]
+			if sc <= 0 {
+				sc = scores[id]
+			}
+			passages = append(passages, ScoredPassage{Text: txt, Score: sc})
 		}
+		sort.SliceStable(passages, func(i, j int) bool { return passages[i].Score > passages[j].Score })
 		var groups []string
 		if canonPtr != nil && canonPtr.Kind == "person" {
 			for _, gr := range canonPtr.Frontmatter.In {
@@ -846,6 +944,119 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			History:   hist,
 			Reached:   reachedList,
 			Passages:  passages,
+		})
+	}
+	return out
+}
+
+// PageLink mirrors `PageLink` returned by `linkedPages` in kazusa-ref `memory/retrieve.ts:463-485`.
+type PageLink struct {
+	ID      string
+	Names   []string
+	Words   string
+	Vectors [][]float32
+}
+
+// LinkedPages returns pages named in `text` that `req.AgentID` can see (excluding self, days, and `skip`),
+// carrying their display names/aliases and depth-visible passage words for episode retrieval (`memory/retrieve.ts:463`).
+func LinkedPages(mi *MemoryIndex, req FullRetrievalRequest, text string, skip map[string]bool) []PageLink {
+	if mi == nil || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	world := mi.World()
+	personal := mi.Personal(req.AgentID)
+	contactSet := make(map[string]bool, len(req.Contact))
+	for _, c := range req.Contact {
+		contactSet[c] = true
+	}
+	cands := make([]markdown.Page, 0, len(world.Pages)+len(personal))
+	byID := make(map[string]markdown.Page, len(world.Pages)+len(personal))
+	for id, p := range world.Pages {
+		cands = append(cands, p)
+		byID[id] = p
+	}
+	for id, p := range personal {
+		if p.Kind == "day" {
+			continue
+		}
+		if _, exists := byID[id]; !exists {
+			cands = append(cands, p)
+		}
+		byID[id] = p
+	}
+	ids := MentionsIn(text, cands, "recall")
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]PageLink, 0, len(ids))
+	for _, id := range ids {
+		if id == "" || id == req.AgentID || skip[id] {
+			continue
+		}
+		p, ok := byID[id]
+		if !ok || p.Kind == "day" {
+			continue
+		}
+		var ownPtr, canonPtr *markdown.Page
+		if o, ok := personal[id]; ok {
+			cp := o
+			ownPtr = &cp
+		}
+		if c, ok := world.Pages[id]; ok {
+			cp := c
+			canonPtr = &cp
+		}
+		k := world.Depth(req.AgentID, id, ownPtr != nil)
+		if contactSet[id] && depthOrder[k.Depth] < 2 {
+			k = Knowledge{Depth: DepthFamiliar, Why: "it is right in front of them"}
+		}
+		if k.Depth == DepthNone && ownPtr == nil {
+			continue
+		}
+		names := []string{}
+		seenN := map[string]bool{}
+		addName := func(s string) {
+			s = strings.TrimSpace(s)
+			if s != "" && !seenN[s] {
+				seenN[s] = true
+				names = append(names, s)
+			}
+		}
+		addName(p.Name)
+		addName(p.ShortName)
+		for _, al := range p.Aliases {
+			addName(al)
+		}
+		if canonPtr != nil {
+			addName(canonPtr.Name)
+			addName(canonPtr.ShortName)
+			for _, al := range canonPtr.Aliases {
+				addName(al)
+			}
+		}
+		var wordParts []string
+		if ownPtr != nil {
+			if ownPtr.Summary != "" {
+				wordParts = append(wordParts, ownPtr.Summary)
+			}
+			for _, nt := range ownPtr.Notes {
+				if nt.Text != "" {
+					wordParts = append(wordParts, nt.Text)
+				}
+			}
+		}
+		if canonPtr != nil && k.Depth != DepthNone {
+			if canonPtr.Summary != "" {
+				wordParts = append(wordParts, canonPtr.Summary)
+			}
+			if canonPtr.Lead != "" && depthOrder[k.Depth] >= depthOrder[DepthFamiliar] {
+				wordParts = append(wordParts, canonPtr.Lead)
+			}
+		}
+		out = append(out, PageLink{
+			ID:    id,
+			Names: names,
+			Words: strings.Join(wordParts, " "),
 		})
 	}
 	return out

@@ -26,9 +26,10 @@ type WorldKazusaManifest struct {
 	DefaultGroups        []string `json:"defaultGroups,omitempty"`
 	DefaultCharacters    []string `json:"defaultCharacters,omitempty"`
 	DefaultUserCharacter string   `json:"defaultUserCharacter,omitempty"`
-	DefaultStartDate     string   `json:"defaultStartDate,omitempty"`
-	Accent               string   `json:"accent,omitempty"`
-	VisitorNote          string   `json:"visitorNote,omitempty"`
+	DefaultStartDate     string            `json:"defaultStartDate,omitempty"`
+	Accent               string            `json:"accent,omitempty"`
+	VisitorNote          string            `json:"visitorNote,omitempty"`
+	Renames              map[string]string `json:"renames,omitempty"`
 }
 
 // WorldPackageManifest mirrors `WorldPackage` in kazusa-ref `world/package.ts`.
@@ -96,20 +97,21 @@ func CreditOf(dir string) (WorldCredit, bool) {
 // --- world/language.ts ---
 
 var commonLanguages = map[string]string{
-	"en":      "English",
-	"ja":      "Japanese",
-	"id":      "Indonesian",
-	"ko":      "Korean",
-	"zh":      "Chinese",
-	"zh-hans": "Simplified Chinese",
-	"zh-hant": "Traditional Chinese",
-	"zh-cn":   "Simplified Chinese",
-	"zh-tw":   "Traditional Chinese",
-	"fr":      "French",
-	"de":      "German",
-	"es":      "Spanish",
-	"pt":      "Portuguese",
-	"ru":      "Russian",
+	"ar": "Arabic", "bg": "Bulgarian", "bn": "Bengali", "ca": "Catalan",
+	"cs": "Czech", "da": "Danish", "de": "German", "el": "Greek",
+	"en": "English", "es": "Spanish", "et": "Estonian", "fa": "Persian",
+	"fi": "Finnish", "fil": "Filipino", "fr": "French", "he": "Hebrew",
+	"hi": "Hindi", "hr": "Croatian", "hu": "Hungarian", "id": "Indonesian",
+	"it": "Italian", "ja": "Japanese", "jv": "Javanese", "ko": "Korean",
+	"lt": "Lithuanian", "lv": "Latvian", "ms": "Malay", "nb": "Norwegian",
+	"nl": "Dutch", "no": "Norwegian", "pl": "Polish", "pt": "Portuguese",
+	"ro": "Romanian", "ru": "Russian", "sk": "Slovak", "sl": "Slovenian",
+	"sr": "Serbian", "sv": "Swedish", "sw": "Swahili", "ta": "Tamil",
+	"te": "Telugu", "th": "Thai", "tl": "Tagalog", "tr": "Turkish",
+	"uk": "Ukrainian", "ur": "Urdu", "vi": "Vietnamese", "zh": "Chinese",
+	"zh-hans": "Simplified Chinese", "zh-hant": "Traditional Chinese",
+	"zh-cn": "Simplified Chinese", "zh-tw": "Traditional Chinese",
+	"zh-hk": "Traditional Chinese", "pt-br": "Portuguese", "es-419": "Spanish",
 }
 
 // SpokenByCharacters mirrors `spokenByCharacters` in kazusa-ref `world/language.ts`.
@@ -118,9 +120,15 @@ func SpokenByCharacters(dir string) string {
 	if !ok || wp.Kazusa.Language == "" {
 		return ""
 	}
-	code := wp.Kazusa.Language
-	if name, ok := commonLanguages[strings.ToLower(code)]; ok {
+	code := strings.TrimSpace(wp.Kazusa.Language)
+	low := strings.ToLower(strings.ReplaceAll(code, "_", "-"))
+	if name, ok := commonLanguages[low]; ok {
 		return name
+	}
+	if base, _, hasSub := strings.Cut(low, "-"); hasSub {
+		if name, ok := commonLanguages[base]; ok {
+			return name
+		}
 	}
 	return code
 }
@@ -372,14 +380,90 @@ func ApplyGeneral(raw map[string]any, change GeneralChange, cast []string, playi
 	return next, nil
 }
 
+// AvailableUpdateInfo mirrors `WorldMeta["update"]` in kazusa-ref `world/package.ts`.
+type AvailableUpdateInfo struct {
+	Commit   string   `json:"commit"`
+	Date     string   `json:"date"`
+	Version  string   `json:"version,omitempty"`
+	Notes    string   `json:"notes,omitempty"`
+	URL      string   `json:"url,omitempty"`
+	MadeWith string   `json:"madeWith,omitempty"`
+	Changes  []string `json:"changes"`
+}
+
 // AvailableUpdateCache caches repo signature checks up to 5 minutes (`world/package.ts`).
 type AvailableUpdateCache struct {
 	mu      sync.Mutex
 	entries map[string]struct {
 		sig string
 		at  time.Time
-		val any
+		val *AvailableUpdateInfo
 	}
+}
+
+var defaultUpdateCache = &AvailableUpdateCache{}
+
+// AvailableUpdate returns the newest downloaded-but-unapplied release for `live`, cached up to 5m
+// (`availableUpdate` in kazusa-ref `world/package.ts:55-64`).
+func AvailableUpdate(live string) *AvailableUpdateInfo {
+	return defaultUpdateCache.Get(live)
+}
+
+func (c *AvailableUpdateCache) Get(live string) *AvailableUpdateInfo {
+	if live == "" {
+		return nil
+	}
+	sig := RepoSignature(live)
+	now := time.Now()
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[string]struct {
+			sig string
+			at  time.Time
+			val *AvailableUpdateInfo
+		})
+	}
+	if hit, ok := c.entries[live]; ok && hit.sig == sig && now.Sub(hit.at) < 5*time.Minute {
+		c.mu.Unlock()
+		return hit.val
+	}
+	c.mu.Unlock()
+
+	var upd *AvailableUpdateInfo
+	if g, ok := FindGit(live); ok {
+		if rel := DownloadedRelease(g, live); rel != nil {
+			upd = &AvailableUpdateInfo{
+				Commit:  rel.Commit,
+				Date:    rel.Date,
+				Version: rel.Version,
+				Notes:   rel.Notes,
+				URL:     rel.URL,
+			}
+			if raw, err := g.RunRepoGit(live, "show", rel.Commit+":"+WorldPackageFile); err == nil {
+				var wp WorldPackageManifest
+				if json.Unmarshal(raw, &wp) == nil && wp.Kazusa.MadeWith != "" {
+					upd.MadeWith = wp.Kazusa.MadeWith
+				}
+			}
+			if head := CommitOf(g, live, PlayBranch); head != "" {
+				ch := IncludesChanged(g, live, head, rel.Commit)
+				if ch == nil {
+					ch = []string{}
+				}
+				upd.Changes = ch
+			} else {
+				upd.Changes = []string{}
+			}
+		}
+	}
+	c.mu.Lock()
+	c.entries[live] = struct {
+		sig string
+		at  time.Time
+		val *AvailableUpdateInfo
+	}{sig: sig, at: now, val: upd}
+	c.mu.Unlock()
+	return upd
 }
 
 func RepoSignature(live string) string {

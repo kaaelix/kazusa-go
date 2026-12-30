@@ -3,6 +3,8 @@ package messaging
 import (
 	"sort"
 	"strings"
+
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 )
 
 type Company struct {
@@ -89,8 +91,8 @@ func FormatCompany(list []Company) string {
 	parts := make([]string, 0, len(list))
 	for _, p := range list {
 		who := p.ID
-		if strings.HasPrefix(p.ID, "guest:") && p.Name != "" {
-			who = p.Name
+		if strings.HasPrefix(p.ID, "guest:") {
+			who = core.PersonLabel(p.Name, p.ID)
 		}
 		how := "by text"
 		if p.InPerson && p.ByText {

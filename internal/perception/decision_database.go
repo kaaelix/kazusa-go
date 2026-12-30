@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -66,8 +67,30 @@ type VoiceMomentRecord struct {
 
 // DecisionDatabase is a full 1:1 Go port of `openDecisionDatabase` in kazusa-ref `perception/decision-database.ts`.
 type DecisionDatabase struct {
-	db *sql.DB
+	mu   sync.RWMutex
+	path string
+	db   *sql.DB
 }
+
+const decisionDatabaseSchema = `
+CREATE TABLE IF NOT EXISTS decisions (
+	n INTEGER PRIMARY KEY AUTOINCREMENT,
+	agent_id TEXT NOT NULL,
+	sim_time INTEGER NOT NULL,
+	wall_time INTEGER NOT NULL,
+	record TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions (sim_time);
+CREATE INDEX IF NOT EXISTS decisions_by_agent ON decisions (agent_id, sim_time);
+CREATE TABLE IF NOT EXISTS voice_moments (
+	n INTEGER PRIMARY KEY AUTOINCREMENT,
+	agent_id TEXT NOT NULL,
+	sim_time INTEGER NOT NULL,
+	wall_time INTEGER NOT NULL,
+	record TEXT NOT NULL
+);
+PRAGMA user_version = 1;
+`
 
 func OpenDecisionDatabase(dbPath string) (*DecisionDatabase, error) {
 	if dbPath != ":memory:" {
@@ -88,33 +111,63 @@ func OpenDecisionDatabase(dbPath string) (*DecisionDatabase, error) {
 	if dbPath == ":memory:" {
 		db.SetConnMaxIdleTime(0)
 	}
-	schema := `
-CREATE TABLE IF NOT EXISTS decisions (
-	n INTEGER PRIMARY KEY AUTOINCREMENT,
-	agent_id TEXT NOT NULL,
-	sim_time INTEGER NOT NULL,
-	wall_time INTEGER NOT NULL,
-	record TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions (sim_time);
-CREATE INDEX IF NOT EXISTS decisions_by_agent ON decisions (agent_id, sim_time);
-CREATE TABLE IF NOT EXISTS voice_moments (
-	n INTEGER PRIMARY KEY AUTOINCREMENT,
-	agent_id TEXT NOT NULL,
-	sim_time INTEGER NOT NULL,
-	wall_time INTEGER NOT NULL,
-	record TEXT NOT NULL
-);
-PRAGMA user_version = 1;
-`
-	if _, err := db.Exec(schema); err != nil {
+	if _, err := db.Exec(decisionDatabaseSchema); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return &DecisionDatabase{db: db}, nil
+	return &DecisionDatabase{path: dbPath, db: db}, nil
+}
+
+// ReplaceOnDisk atomically checkpoints & closes decisions.sqlite under an exclusive write lock,
+// runs `fn` to swap the file on disk (e.g. save load), and reopens it before releasing the lock.
+func (d *DecisionDatabase) ReplaceOnDisk(fn func() error) error {
+	if d == nil {
+		if fn != nil {
+			return fn()
+		}
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.db != nil {
+		_, _ = d.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = d.db.Close()
+	}
+	var fnErr error
+	if fn != nil {
+		fnErr = fn()
+	}
+	if d.path != "" {
+		dsn := d.path
+		if d.path != ":memory:" {
+			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", d.path)
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			if fnErr != nil {
+				return fnErr
+			}
+			return err
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if d.path == ":memory:" {
+			db.SetConnMaxIdleTime(0)
+		}
+		d.db = db
+		if _, err := d.db.Exec(decisionDatabaseSchema); err != nil && fnErr == nil {
+			return err
+		}
+	}
+	return fnErr
 }
 
 func (d *DecisionDatabase) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.db == nil {
+		return nil
+	}
 	return d.db.Close()
 }
 
@@ -122,6 +175,11 @@ func (d *DecisionDatabase) Record(agentID string, rec DecisionRecord) error {
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.db == nil {
+		return sql.ErrConnDone
 	}
 	_, err = d.db.Exec(
 		`INSERT INTO decisions (agent_id, sim_time, wall_time, record) VALUES (?, ?, ?, ?)`,
@@ -135,6 +193,11 @@ func (d *DecisionDatabase) RecordVoice(agentID string, m VoiceMomentRecord) erro
 	if err != nil {
 		return err
 	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err = d.db.Exec(
 		`INSERT INTO voice_moments (agent_id, sim_time, wall_time, record) VALUES (?, ?, ?, ?)`,
 		agentID, m.SimTime, m.WallTime, string(b),
@@ -146,6 +209,11 @@ func (d *DecisionDatabase) RecordVoice(agentID string, m VoiceMomentRecord) erro
 func (d *DecisionDatabase) Window(w DecisionWindow) ([]RecordedDecision, error) {
 	if w.Limit <= 0 {
 		w.Limit = 20
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.db == nil {
+		return nil, sql.ErrConnDone
 	}
 	where := "WHERE 1=1"
 	var args []any

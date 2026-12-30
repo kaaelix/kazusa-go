@@ -28,6 +28,8 @@ const (
 	MaxBridgePictures = 4
 	MaxBridgeText     = 2_000
 	MaxPostedDedup    = 5_000
+	TypingEvery       = 8 * time.Second
+	DefaultTypingTTL  = 30 * time.Second
 )
 
 var (
@@ -36,7 +38,13 @@ var (
 	reKeptAsIs           = regexp.MustCompile("(?i)(```[\\s\\S]*?```|`[^`]*`|\\b[a-z][\\w+.-]*://\\S+|<[^>]*>)")
 	reGuestStrip         = regexp.MustCompile("[`\\[\\]<>]")
 	reWhitespace         = regexp.MustCompile(`\s+`)
+	reDiscordSnowflake   = regexp.MustCompile(`^[0-9]{17,20}$`)
 )
+
+// ValidChannelID validates a Discord channel snowflake (`bridges/register.ts`).
+func ValidChannelID(id string) bool {
+	return reDiscordSnowflake.MatchString(strings.TrimSpace(id))
+}
 
 type NotDeliveredError struct{ Reason string }
 
@@ -339,6 +347,27 @@ type linkCode struct {
 	until  time.Time
 }
 
+// TypingTransport is an optional extension of BridgeTransport that supports typing indicators.
+type TypingTransport interface {
+	SendTyping(channelID string)
+}
+
+type chatTypists struct {
+	channelID string
+	who       map[string]time.Time // actorID -> expiry (zero = until explicit StopTyping)
+	stop      chan struct{}
+}
+
+type cachedCheck struct {
+	res ChannelCheck
+	at  time.Time
+}
+
+type channelQueue struct {
+	ch chan func()
+	wg sync.WaitGroup
+}
+
 // CoreBridge mirrors the platform-agnostic state machine in `bridges/bridge.ts`.
 type CoreBridge struct {
 	mu        sync.Mutex
@@ -349,15 +378,21 @@ type CoreBridge struct {
 	posted    map[string]bool
 	postedOrd []string
 	notes     map[string]string
+	checks    map[string]cachedCheck
+	queues    map[string]*channelQueue
+	typists   map[string]*chatTypists
 }
 
 func NewCoreBridge(deps BridgeDeps) *CoreBridge {
 	return &CoreBridge{
-		deps:   deps,
-		links:  make(map[string]BridgeLink),
-		codes:  make(map[string]linkCode),
-		posted: make(map[string]bool),
-		notes:  make(map[string]string),
+		deps:    deps,
+		links:   make(map[string]BridgeLink),
+		codes:   make(map[string]linkCode),
+		posted:  make(map[string]bool),
+		notes:   make(map[string]string),
+		checks:  make(map[string]cachedCheck),
+		queues:  make(map[string]*channelQueue),
+		typists: make(map[string]*chatTypists),
 	}
 }
 
@@ -375,9 +410,162 @@ func (b *CoreBridge) SetLinks(links map[string]BridgeLink) {
 			delete(b.notes, cid)
 		}
 	}
+	for cid := range b.checks {
+		if links[cid].ChannelID != b.links[cid].ChannelID {
+			delete(b.checks, cid)
+		}
+	}
+	for cid, ct := range b.typists {
+		if links[cid].ChannelID != ct.channelID {
+			close(ct.stop)
+			delete(b.typists, cid)
+		}
+	}
 	b.links = make(map[string]BridgeLink, len(links))
 	for k, v := range links {
 		b.links[k] = v
+	}
+}
+
+// CheckCached returns a cached ChannelCheck within maxAge (`checkLinks(maxAgeMs)` in `bridges/bridge.ts`).
+func (b *CoreBridge) CheckCached(chatID, channelID string, maxAge time.Duration) ChannelCheck {
+	b.mu.Lock()
+	tr := b.transport
+	if maxAge > 0 {
+		if c, ok := b.checks[chatID]; ok && time.Since(c.at) < maxAge {
+			b.mu.Unlock()
+			return c.res
+		}
+	}
+	b.mu.Unlock()
+	if tr == nil {
+		return ChannelCheck{Problem: "Bot is not connected."}
+	}
+	res := tr.Check(channelID)
+	b.mu.Lock()
+	b.checks[chatID] = cachedCheck{res: res, at: time.Now()}
+	b.mu.Unlock()
+	return res
+}
+
+// Typing starts or refreshes an 8-second typing keep-alive loop for a linked chat (`bridges/bridge.ts:795-830`).
+func (b *CoreBridge) Typing(chatID, actorID string, ttl time.Duration) {
+	if chatID == "" || actorID == "" {
+		return
+	}
+	b.mu.Lock()
+	lk, linked := b.links[chatID]
+	tr := b.transport
+	if !linked || lk.ChannelID == "" || tr == nil {
+		b.mu.Unlock()
+		return
+	}
+	tt, ok := tr.(TypingTransport)
+	if !ok {
+		b.mu.Unlock()
+		return
+	}
+	exp := time.Time{}
+	if ttl > 0 {
+		exp = time.Now().Add(ttl)
+	}
+	if ct, exists := b.typists[chatID]; exists {
+		ct.who[actorID] = exp
+		b.mu.Unlock()
+		return
+	}
+	ct := &chatTypists{
+		channelID: lk.ChannelID,
+		who:       map[string]time.Time{actorID: exp},
+		stop:      make(chan struct{}),
+	}
+	b.typists[chatID] = ct
+	b.mu.Unlock()
+
+	go func() {
+		tt.SendTyping(ct.channelID)
+		tk := time.NewTicker(TypingEvery)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ct.stop:
+				return
+			case <-tk.C:
+				now := time.Now()
+				b.mu.Lock()
+				for id, until := range ct.who {
+					if !until.IsZero() && now.After(until) {
+						delete(ct.who, id)
+					}
+				}
+				empty := len(ct.who) == 0
+				if empty && b.typists[chatID] == ct {
+					delete(b.typists, chatID)
+				}
+				curTr := b.transport
+				b.mu.Unlock()
+				if empty {
+					return
+				}
+				if curTT, ok := curTr.(TypingTransport); ok {
+					curTT.SendTyping(ct.channelID)
+				}
+			}
+		}
+	}()
+}
+
+// StopTyping removes actorID from a linked chat's typing indicator loop, stopping it when empty.
+func (b *CoreBridge) StopTyping(chatID, actorID string) {
+	if chatID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ct, exists := b.typists[chatID]
+	if !exists {
+		return
+	}
+	if actorID == "" {
+		close(ct.stop)
+		delete(b.typists, chatID)
+		return
+	}
+	delete(ct.who, actorID)
+	if len(ct.who) == 0 {
+		close(ct.stop)
+		delete(b.typists, chatID)
+	}
+}
+
+func (b *CoreBridge) enqueue(channelID string, fn func()) {
+	b.mu.Lock()
+	q, ok := b.queues[channelID]
+	if !ok {
+		q = &channelQueue{ch: make(chan func(), 128)}
+		b.queues[channelID] = q
+		go func(cq *channelQueue) {
+			for job := range cq.ch {
+				job()
+				cq.wg.Done()
+			}
+		}(q)
+	}
+	q.wg.Add(1)
+	b.mu.Unlock()
+	q.ch <- fn
+}
+
+// Settled waits for all queued outgoing posts across all channels to finish (`bridges/bridge.ts:833`).
+func (b *CoreBridge) Settled() {
+	b.mu.Lock()
+	qs := make([]*channelQueue, 0, len(b.queues))
+	for _, q := range b.queues {
+		qs = append(qs, q)
+	}
+	b.mu.Unlock()
+	for _, q := range qs {
+		q.wg.Wait()
 	}
 }
 
@@ -467,24 +655,32 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 			return
 		}
 		if b.deps.PostAsCharacter != nil {
+			postedParts := 0
 			if len(pics) > 0 {
 				for i := range pics {
-					capText := ""
-					if len(pics) == 1 {
-						capText = text
-					}
 					reqID := fmt.Sprintf("discord:%s:p%d", line.MessageID, i)
-					if _, err := b.deps.PostAsCharacter(chatID, *linked, capText, reqID, &pics[i]); err != nil {
+					if _, err := b.deps.PostAsCharacter(chatID, *linked, "", reqID, &pics[i]); err != nil {
 						if tr != nil {
-							tr.MarkUndelivered(line, err.Error())
+							msg := PictureUnseenMsg
+							if postedParts > 0 {
+								msg = PartlySaidMsg
+							} else if strings.TrimSpace(err.Error()) != "" {
+								msg = err.Error()
+							}
+							tr.MarkUndelivered(line, msg)
 						}
 						return
 					}
+					postedParts++
 				}
-				if len(pics) > 1 && text != "" {
+				if text != "" {
 					if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
 						if tr != nil {
-							tr.MarkUndelivered(line, err.Error())
+							msg := err.Error()
+							if postedParts > 0 {
+								msg = PartlySaidMsg
+							}
+							tr.MarkUndelivered(line, msg)
 						}
 						return
 					}
@@ -498,10 +694,17 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 				}
 			}
 		}
+		// Wait for queued outbound posts to settle before removing the original user message (`bridges/bridge.ts`).
+		b.Settled()
 		if tr != nil {
-			if err := tr.Remove(line.ChannelID, line.MessageID); errors.Is(err, ErrMissingPermission) {
+			err := tr.Remove(line.ChannelID, line.MessageID)
+			if errors.Is(err, ErrMissingPermission) {
 				b.mu.Lock()
 				b.notes[chatID] = NoManageMessages
+				b.mu.Unlock()
+			} else if err == nil {
+				b.mu.Lock()
+				delete(b.notes, chatID)
 				b.mu.Unlock()
 			}
 		}
@@ -518,18 +721,27 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 		gID := GuestID("discord", line.AuthorID)
 		gName := GuestName(line.Author)
 		if len(pics) > 0 {
+			postedParts := 0
 			for i := range pics {
-				capText := ""
-				if len(pics) == 1 {
-					capText = oneLine
+				if err := b.deps.PostAsGuest(chatID, gID, gName, "", fmt.Sprintf("discord:%s:p%d", line.MessageID, i), &pics[i]); err != nil {
+					if tr != nil {
+						msg := PictureUnseenMsg
+						if postedParts > 0 {
+							msg = PartlySaidMsg
+						}
+						tr.MarkUndelivered(line, msg)
+					}
+					return
 				}
-				_ = b.deps.PostAsGuest(chatID, gID, gName, capText, fmt.Sprintf("discord:%s:p%d", line.MessageID, i), &pics[i])
+				postedParts++
 			}
-			if len(pics) > 1 && oneLine != "" {
-				_ = b.deps.PostAsGuest(chatID, gID, gName, oneLine, "discord:"+line.MessageID, nil)
+			if oneLine != "" {
+				if err := b.deps.PostAsGuest(chatID, gID, gName, oneLine, "discord:"+line.MessageID, nil); err != nil && tr != nil {
+					tr.MarkUndelivered(line, PartlySaidMsg)
+				}
 			}
-		} else {
-			_ = b.deps.PostAsGuest(chatID, gID, gName, oneLine, "discord:"+line.MessageID, nil)
+		} else if err := b.deps.PostAsGuest(chatID, gID, gName, oneLine, "discord:"+line.MessageID, nil); err != nil && tr != nil {
+			tr.MarkUndelivered(line, err.Error())
 		}
 	}
 }
@@ -551,7 +763,7 @@ func (b *CoreBridge) MarkOutgoingDedup(deliveryID string) bool {
 	return true
 }
 
-// Outgoing forwards an in-world message to its linked external bridge channel if linked and not already posted.
+// Outgoing forwards an in-world message to its linked external bridge channel in per-channel FIFO order.
 func (b *CoreBridge) Outgoing(chatID, deliveryID string, line OutgoingLine) {
 	if chatID == "" || (strings.TrimSpace(line.Text) == "" && line.File == nil) {
 		return
@@ -562,11 +774,15 @@ func (b *CoreBridge) Outgoing(chatID, deliveryID string, line OutgoingLine) {
 	b.mu.Lock()
 	lk, ok := b.links[chatID]
 	tr := b.transport
+	warn := b.deps.Warn
 	b.mu.Unlock()
 	if !ok || lk.ChannelID == "" || tr == nil {
 		return
 	}
-	if err := tr.Post(lk.ChannelID, line); err != nil && b.deps.Warn != nil {
-		b.deps.Warn(fmt.Sprintf("bridge post to %s failed: %v", lk.ChannelID, err))
-	}
+	chID := lk.ChannelID
+	b.enqueue(chID, func() {
+		if err := tr.Post(chID, line); err != nil && warn != nil {
+			warn(fmt.Sprintf("bridge post to %s failed: %v", chID, err))
+		}
+	})
 }

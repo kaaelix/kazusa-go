@@ -65,7 +65,7 @@ func RegisterHTTP(mux *http.ServeMux, isOwner func(*http.Request) bool, src Sour
 		}
 		if raw := qs.Get("kinds"); raw != "" {
 			for _, p := range strings.Split(raw, ",") {
-				if t := strings.TrimSpace(p); t != "" {
+				if t := strings.TrimSpace(p); t != "" && ValidJournalKinds[t] {
 					kinds = append(kinds, t)
 				}
 			}

@@ -206,33 +206,73 @@ func (ft *FailureTracker) Clear() {
 	}
 }
 
-// CircuitBreaker mirrors `sharedHealth` / `trip` in `decisions/direct.ts`.
-type CircuitBreaker struct {
-	mu        sync.Mutex
+// CircuitBreaker mirrors `sharedHealth` / `trip` / `resetDecisionHealth` in `decisions/direct.ts`.
+// Reset swaps the health generation so stale in-flight calls from a previously selected model
+// cannot trip or reset the newly selected model's breaker (`past()` guard).
+type healthGen struct {
 	failures  int
 	openUntil time.Time
+}
+
+type CircuitBreaker struct {
+	mu  sync.Mutex
+	gen *healthGen
+}
+
+func (cb *CircuitBreaker) currentLocked() *healthGen {
+	if cb.gen == nil {
+		cb.gen = &healthGen{}
+	}
+	return cb.gen
+}
+
+func (cb *CircuitBreaker) Snapshot() *healthGen {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	return cb.currentLocked()
 }
 
 func (cb *CircuitBreaker) Allow(now time.Time) bool {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	return !cb.openUntil.After(now)
+	return !cb.currentLocked().openUntil.After(now)
 }
 
 func (cb *CircuitBreaker) Success() {
 	cb.mu.Lock()
-	cb.failures = 0
+	cb.currentLocked().failures = 0
+	cb.mu.Unlock()
+}
+
+func (cb *CircuitBreaker) SuccessIf(snap *healthGen) {
+	cb.mu.Lock()
+	if cb.currentLocked() == snap {
+		snap.failures = 0
+	}
 	cb.mu.Unlock()
 }
 
 func (cb *CircuitBreaker) Trip(now time.Time, retryAfterMS int64) {
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	cb.failures++
-	if cb.failures < FailuresToOpen && retryAfterMS <= 0 {
+	cb.tripGenLocked(cb.currentLocked(), now, retryAfterMS)
+}
+
+func (cb *CircuitBreaker) TripIf(snap *healthGen, now time.Time, retryAfterMS int64) {
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if cb.currentLocked() != snap {
 		return
 	}
-	cb.failures = 0
+	cb.tripGenLocked(snap, now, retryAfterMS)
+}
+
+func (cb *CircuitBreaker) tripGenLocked(g *healthGen, now time.Time, retryAfterMS int64) {
+	g.failures++
+	if g.failures < FailuresToOpen && retryAfterMS <= 0 {
+		return
+	}
+	g.failures = 0
 	wait := int64(CooldownMS)
 	if retryAfterMS > wait {
 		wait = retryAfterMS
@@ -240,13 +280,12 @@ func (cb *CircuitBreaker) Trip(now time.Time, retryAfterMS int64) {
 	if wait > MaxCooldownMS {
 		wait = MaxCooldownMS
 	}
-	cb.openUntil = now.Add(time.Duration(wait) * time.Millisecond)
+	g.openUntil = now.Add(time.Duration(wait) * time.Millisecond)
 }
 
 func (cb *CircuitBreaker) Reset() {
 	cb.mu.Lock()
-	cb.failures = 0
-	cb.openUntil = time.Time{}
+	cb.gen = &healthGen{}
 	cb.mu.Unlock()
 }
 
@@ -284,14 +323,38 @@ func AnswersAll(batch Batch, answers map[string]Answer) bool {
 
 // Call executes one decision batch against a JevRoute with circuit breaking and normalization.
 func Call(ctx context.Context, client *http.Client, route JevRoute, apiKey string, batch Batch, cb *CircuitBreaker) Outcome {
-	if cb != nil && !cb.Allow(time.Now()) {
-		return Outcome{Reason: "circuit-open"}
+	var snap *healthGen
+	if cb != nil {
+		snap = cb.Snapshot()
+		if !cb.Allow(time.Now()) {
+			return Outcome{Reason: "circuit-open"}
+		}
 	}
 	if apiKey == "" {
 		return Outcome{Reason: "credentials-unavailable"}
 	}
+	// Cap total budget to MaxBudgetMS (30s) matching `decisions/direct.ts:24`.
+	budgetDeadline := time.Now().Add(MaxBudgetMS * time.Millisecond)
+	if dl, has := ctx.Deadline(); !has || dl.After(budgetDeadline) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, budgetDeadline)
+		defer cancel()
+	}
 	if client == nil {
-		client = &http.Client{Timeout: MaxBudgetMS * time.Millisecond}
+		client = &http.Client{
+			Timeout: MaxBudgetMS * time.Millisecond,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	// SSRF/transport guard (`decisions/jev.ts`): hosted remote providers require HTTPS (allow own/loopback endpoints).
+	lowURL := strings.ToLower(route.URL)
+	if route.Own == "" && !strings.HasPrefix(lowURL, "https://") &&
+		!strings.HasPrefix(lowURL, "http://127.0.0.1") &&
+		!strings.HasPrefix(lowURL, "http://localhost") &&
+		!strings.HasPrefix(lowURL, "http://[::1]") {
+		return Outcome{Reason: "unsupported-input", Why: "non_https"}
 	}
 	bodyBytes, err := json.Marshal(RequestBody(route.Format, route.Model, batch, !takesObjects(route)))
 	if err != nil {
@@ -314,7 +377,7 @@ func Call(ctx context.Context, client *http.Client, route JevRoute, apiKey strin
 			return Outcome{Reason: "deadline", Why: "timeout"}
 		}
 		if cb != nil {
-			cb.Trip(time.Now(), 0)
+			cb.TripIf(snap, time.Now(), 0)
 		}
 		return Outcome{Reason: "transport", Why: "unreachable"}
 	}
@@ -322,22 +385,22 @@ func Call(ctx context.Context, client *http.Client, route JevRoute, apiKey strin
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		out := classifyHTTPFailure(resp.StatusCode, string(raw), resp.Header.Get("Retry-After"))
-		if cb != nil && out.Reason != "unsupported-input" {
-			cb.Trip(time.Now(), out.RetryAfterMS)
+		if cb != nil && out.Reason != "unsupported-input" && out.Reason != "credentials-unavailable" {
+			cb.TripIf(snap, time.Now(), out.RetryAfterMS)
 		}
 		return out
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		if cb != nil {
-			cb.Trip(time.Now(), 0)
+			cb.TripIf(snap, time.Now(), 0)
 		}
 		return Outcome{Reason: "invalid-response", Why: "bad_answer"}
 	}
 	outModel, answers, usage, ok := ToSystemOne(route.Format, route.Model, parsed)
 	if !ok {
 		if cb != nil {
-			cb.Trip(time.Now(), 0)
+			cb.TripIf(snap, time.Now(), 0)
 		}
 		return Outcome{Reason: "invalid-response", Why: "bad_answer", Usage: usage}
 	}
@@ -362,12 +425,12 @@ func Call(ctx context.Context, client *http.Client, route JevRoute, apiKey strin
 	}
 	if !AnswersAll(batch, answers) {
 		if cb != nil {
-			cb.Trip(time.Now(), 0)
+			cb.TripIf(snap, time.Now(), 0)
 		}
 		return Outcome{Reason: "invalid-response", Why: "bad_answer", Usage: usage}
 	}
 	if cb != nil {
-		cb.Success()
+		cb.SuccessIf(snap)
 	}
 	return Outcome{OK: true, Model: outModel, Answers: answers, Usage: usage}
 }
@@ -391,6 +454,8 @@ type HTTPDeps struct {
 	KeyConfigured func(provider string) bool
 	GetPicked     func() string
 	SetPicked     func(ref string) error
+	Wanted        []string
+	Providers     []string
 	Breaker       *CircuitBreaker
 	Failures      *FailureTracker
 }
@@ -428,7 +493,7 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 		}
 		out := map[string]any{"options": opts}
 		if picked != ModelOff {
-			cur := PickRoute(picked, keyFn, nil, nil, routes)
+			cur := PickRoute(picked, keyFn, deps.Wanted, deps.Providers, routes)
 			out["current"] = cur.Ref()
 		}
 		return out
@@ -445,7 +510,11 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if body.Ref == "" || body.Ref == ModelOff {
+		if strings.TrimSpace(body.Ref) == "" {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "ref is required"})
+			return
+		}
+		if body.Ref == ModelOff {
 			if deps.SetPicked != nil {
 				_ = deps.SetPicked(body.Ref)
 			}

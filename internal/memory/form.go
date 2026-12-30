@@ -157,9 +157,9 @@ func parseFormLevel(v any) markdown.Level {
 	if s, ok := v.(string); ok {
 		l := strings.ToLower(strings.TrimSpace(s))
 		switch l {
-		case "heard of":
+		case "heard of", "associate":
 			return markdown.LevelHeardOf
-		case "knows", "member", "associate":
+		case "knows", "member":
 			return markdown.LevelKnows
 		case "close", "close member", "know well":
 			return markdown.LevelClose

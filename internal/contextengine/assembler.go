@@ -19,7 +19,8 @@ func FormatSimTime(ms int64) string {
 }
 
 func FormatAgo(tsMS, nowMS int64) string {
-	mins := (nowMS - tsMS) / 60_000
+	// Match `formatAgo` in kazusa-ref `context-engine/format.ts:27-42` 1:1.
+	mins := floorDiv64(nowMS-tsMS, 60_000)
 	if mins < 2 {
 		return "just now"
 	}
@@ -27,19 +28,29 @@ func FormatAgo(tsMS, nowMS int64) string {
 		return fmt.Sprintf("%d min ago", mins)
 	}
 	hrs := mins / 60
-	tNow := time.UnixMilli(nowMS).UTC()
-	tThen := time.UnixMilli(tsMS).UTC()
-	if hrs < 24 && tNow.Year() == tThen.Year() && tNow.YearDay() == tThen.YearDay() {
-		return fmt.Sprintf("%d h ago", hrs)
-	}
 	if hrs < 12 {
 		return fmt.Sprintf("%d h ago", hrs)
 	}
-	yest := tNow.AddDate(0, 0, -1)
-	if yest.Year() == tThen.Year() && yest.YearDay() == tThen.YearDay() {
-		return "yesterday " + tThen.Format("15:04")
+	days := floorDiv64(nowMS, 86_400_000) - floorDiv64(tsMS, 86_400_000)
+	if days <= 0 {
+		return fmt.Sprintf("%d h ago", hrs)
 	}
-	return FormatSimTime(tsMS)
+	if days == 1 {
+		return "yesterday"
+	}
+	s := FormatSimTime(tsMS)
+	if len(s) >= 14 {
+		return s[:14]
+	}
+	return s
+}
+
+func floorDiv64(a, b int64) int64 {
+	q := a / b
+	if (a%b != 0) && ((a < 0) != (b < 0)) {
+		q--
+	}
+	return q
 }
 
 type TurnInput struct {

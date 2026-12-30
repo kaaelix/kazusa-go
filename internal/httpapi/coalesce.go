@@ -479,7 +479,7 @@ func (s *Server) scheduleHandoffSettle(d perception.Delivery) {
 	if s.perception == nil {
 		return
 	}
-	retryMS := perception.DefaultConfig().HandoffRetryMS
+	retryMS := s.pluginPerceptionConfig().HandoffRetryMS
 	if retryMS <= 0 {
 		retryMS = 30_000
 	}
@@ -489,7 +489,7 @@ func (s *Server) scheduleHandoffSettle(d perception.Delivery) {
 }
 
 func (s *Server) coalesceDelayFor(charID string, item perception.PendingItem) time.Duration {
-	cfgWin := perception.DefaultConfig().CoalesceWindowMS
+	cfgWin := s.pluginPerceptionConfig().CoalesceWindowMS
 	if cfgWin <= 0 {
 		cfgWin = 2_500
 	}
@@ -571,6 +571,9 @@ func (s *Server) evaluateMidSpeechSteer(q queuedStimulus) {
 			Message: msg,
 			AtPause: false,
 		}) {
+			if s.turns != nil {
+				s.turns.ReopenActivityChoice(q.charID)
+			}
 			removeFromMidTurn()
 		}
 	case "IGNORE":

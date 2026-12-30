@@ -41,6 +41,11 @@ CREATE TABLE IF NOT EXISTS chunk_index_state (
 }
 
 func (m *MessageDB) ChunkBefore(chatID string, beforeN int64) (*Chunk, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	var c Chunk
 	var idsRaw, audRaw string
 	err := m.db.QueryRow(
@@ -60,6 +65,11 @@ func (m *MessageDB) ChunkBefore(chatID string, beforeN int64) (*Chunk, error) {
 }
 
 func (m *MessageDB) ListChatsForUser(userID string) ([]string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := m.db.Query(
 		`SELECT DISTINCT chat_id FROM messages WHERE audience LIKE ? ORDER BY chat_id`,
 		`%"`+userID+`"%`,
@@ -80,6 +90,11 @@ func (m *MessageDB) ListChatsForUser(userID string) ([]string, error) {
 
 // CloseQuiet closes any open chunk whose silence threshold has elapsed by `nowSimMS`.
 func (m *MessageDB) CloseQuiet(nowSimMS int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := m.db.Exec(
 		`UPDATE chunks SET closed = 'silence'
 		 WHERE closed = '' AND (
@@ -92,6 +107,15 @@ func (m *MessageDB) CloseQuiet(nowSimMS int64) error {
 }
 
 func (m *MessageDB) ChunkIndexState(model string) (ChunkIndexInfo, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return ChunkIndexInfo{}, sql.ErrConnDone
+	}
+	return m.chunkIndexStateLocked(model)
+}
+
+func (m *MessageDB) chunkIndexStateLocked(model string) (ChunkIndexInfo, error) {
 	m.ensureVectorTables()
 	var info ChunkIndexInfo
 	_ = m.db.QueryRow(`SELECT COUNT(*) FROM chunks WHERE closed != ''`).Scan(&info.Closed)
@@ -100,8 +124,13 @@ func (m *MessageDB) ChunkIndexState(model string) (ChunkIndexInfo, error) {
 }
 
 func (m *MessageDB) PendingChunks(model string, limit int) ([]PendingChunkItem, int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return nil, 0, sql.ErrConnDone
+	}
 	m.ensureVectorTables()
-	state, err := m.ChunkIndexState(model)
+	state, err := m.chunkIndexStateLocked(model)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -160,6 +189,11 @@ func encodeVec(v []float32) []byte {
 }
 
 func (m *MessageDB) AddChunkVectors(model string, entries []ChunkVectorEntry, through int64) error {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return sql.ErrConnDone
+	}
 	m.ensureVectorTables()
 	tx, err := m.db.Begin()
 	if err != nil {
@@ -188,6 +222,11 @@ func (m *MessageDB) AddChunkVectors(model string, entries []ChunkVectorEntry, th
 func (m *MessageDB) SearchMessages(query string, limit int) ([]StoredMessage, error) {
 	if limit <= 0 {
 		limit = 20
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return nil, sql.ErrConnDone
 	}
 	clean := `"` + strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`) + `"`
 	rows, err := m.db.Query(

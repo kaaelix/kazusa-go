@@ -108,23 +108,80 @@ func (s *SelectionStore) Read(agentID string) ModelSelection {
 	return mergeSelections(world, s.all[scopeKey(agentID)])
 }
 
-func (s *SelectionStore) UpdateWithClears(agentID string, patch ModelSelection, clearModel, clearThinking bool) (ModelSelection, error) {
+// ClearFields names optional selection fields to clear during UpdateWithClearFields.
+type ClearFields struct {
+	Model         bool
+	Thinking      bool
+	Decision      bool
+	Embedding     bool
+	Picture       bool
+	Voice         bool
+	Translation   bool
+	VoiceWhen     bool
+	VoiceLanguage bool
+	Addresses     bool
+}
+
+func (s *SelectionStore) UpdateWithClearFields(agentID string, patch ModelSelection, clears ClearFields) (ModelSelection, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := scopeKey(agentID)
 	next := mergeSelections(s.all[key], patch)
-	if clearModel {
+	if clears.Model {
 		next.Model = ""
 	}
-	if clearThinking {
+	if clears.Thinking {
 		next.Thinking = ""
+	}
+	if clears.Decision {
+		next.Decision = ""
+	}
+	if clears.Embedding {
+		next.Embedding = ""
+	}
+	if clears.Picture {
+		next.Picture = ""
+	}
+	if clears.Voice {
+		next.Voice = ""
+	}
+	if clears.Translation {
+		next.Translation = ""
+	}
+	if clears.VoiceWhen {
+		next.VoiceWhen = ""
+	}
+	if clears.VoiceLanguage {
+		next.VoiceLanguage = ""
+	}
+	if clears.Addresses {
+		next.Addresses = nil
 	}
 	s.all[key] = next
 	return next, s.store.SetWorldJSON("models", s.all)
 }
 
+func (s *SelectionStore) UpdateWithClears(agentID string, patch ModelSelection, clearModel, clearThinking bool) (ModelSelection, error) {
+	return s.UpdateWithClearFields(agentID, patch, ClearFields{Model: clearModel, Thinking: clearThinking})
+}
+
 func (s *SelectionStore) Update(agentID string, patch ModelSelection) (ModelSelection, error) {
 	return s.UpdateWithClears(agentID, patch, false, false)
+}
+
+// DeleteScope removes a character's model override scope (`state.ts` forget).
+func (s *SelectionStore) DeleteScope(agentID string) error {
+	if agentID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := scopeKey(agentID)
+	if _, ok := s.all[key]; !ok {
+		return nil
+	}
+	delete(s.all, key)
+	return s.store.SetWorldJSON("models", s.all)
 }
 
 func (s *SelectionStore) PickedProviders() []string {

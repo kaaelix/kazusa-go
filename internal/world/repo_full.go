@@ -216,7 +216,11 @@ func DownloadedRelease(git GitBinary, repoDir string) *DownloadedReleaseInfo {
 			info.Notes = strings.TrimSpace(string(out))
 		}
 	}
-	if out, err := git.RunRepoGit(repoDir, "log", "-1", "--format=%cI", newest.Commit); err == nil {
+	if out, err := git.RunRepoGit(repoDir, "for-each-ref", "--format=%(creatordate:iso-strict)", RefReleased+newest.Tag); err == nil && strings.TrimSpace(string(out)) != "" {
+		info.Date = strings.TrimSpace(string(out))
+	} else if out, err := git.RunRepoGit(repoDir, "for-each-ref", "--format=%(creatordate:iso-strict)", "refs/tags/"+newest.Tag); err == nil && strings.TrimSpace(string(out)) != "" {
+		info.Date = strings.TrimSpace(string(out))
+	} else if out, err := git.RunRepoGit(repoDir, "log", "-1", "--format=%cI", newest.Commit); err == nil {
 		info.Date = strings.TrimSpace(string(out))
 	}
 	if origin := OriginOf(git, repoDir); origin != "" {
@@ -237,4 +241,117 @@ func VersionOf(git GitBinary, repoDir string) string {
 		}
 	}
 	return ""
+}
+
+// InitWorld initializes a git repository on PlayBranch if not already initialized (`initWorld` in `world/repo.ts`).
+func InitWorld(git GitBinary, worldDir string) error {
+	return EnsureWorldGitBase(git, worldDir)
+}
+
+// CloneRelease clones `origin` into `targetDir` at a release tag/branch (`cloneRelease` in `world/repo.ts`).
+func CloneRelease(git GitBinary, origin, targetDir, tag string) error {
+	args := []string{"clone", "--no-tags", "--depth=1"}
+	if tag != "" {
+		args = append(args, "--branch", tag)
+	}
+	args = append(args, origin, targetDir)
+	_, err := git.RunRepoGit(filepath.Dir(targetDir), args...)
+	if err != nil {
+		return err
+	}
+	if err := CheckReleased(git, targetDir, "HEAD"); err != nil {
+		return err
+	}
+	head := CommitOf(git, targetDir, "HEAD")
+	if head != "" {
+		return StandOn(git, targetDir, head)
+	}
+	return nil
+}
+
+// FetchInto fetches a refspec from `remote` into `repoDir` (`fetchInto` in `world/repo.ts`).
+func FetchInto(git GitBinary, repoDir, remote, refspec string) error {
+	if remote == "" {
+		remote = "origin"
+	}
+	_, err := git.RunRepoGit(repoDir, "fetch", "--no-tags", "--prune", remote, refspec)
+	return err
+}
+
+// NewestRemoteRelease lists release tags on `remote` (default `origin`) and returns the newest (`newestRemoteRelease`).
+func NewestRemoteRelease(git GitBinary, repoDir, remote string) *RepoRelease {
+	if remote == "" {
+		remote = "origin"
+	}
+	raw, err := git.RunRepoGit(repoDir, "ls-remote", "--tags", remote)
+	if err != nil {
+		return nil
+	}
+	byTag := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.HasPrefix(fields[1], "refs/tags/") {
+			continue
+		}
+		ref := strings.TrimPrefix(fields[1], "refs/tags/")
+		peeled := strings.HasSuffix(ref, "^{}")
+		tag := strings.TrimSuffix(ref, "^{}")
+		if !ReleaseTagRe.MatchString(tag) {
+			continue
+		}
+		if peeled || byTag[tag] == "" {
+			byTag[tag] = fields[0]
+		}
+	}
+	if len(byTag) == 0 {
+		return nil
+	}
+	rels := make([]RepoRelease, 0, len(byTag))
+	for tag, commit := range byTag {
+		rels = append(rels, RepoRelease{Tag: tag, Version: strings.TrimPrefix(tag, "v"), Commit: commit})
+	}
+	sort.Slice(rels, func(i, j int) bool {
+		return CompareVersions(rels[j].Tag, rels[i].Tag) < 0
+	})
+	return &rels[0]
+}
+
+// FetchReleased fetches the newest release tag from `origin`, validates it with `CheckReleased`,
+// and stores it under `refs/kazusa/released/<tag>` (`fetchReleased` in `world/repo.ts`).
+func FetchReleased(git GitBinary, repoDir string) (*DownloadedReleaseInfo, error) {
+	newest := NewestRemoteRelease(git, repoDir, "origin")
+	if newest == nil {
+		return nil, nil
+	}
+	if err := FetchInto(git, repoDir, "origin", "+refs/tags/"+newest.Tag+":"+RefIncoming); err != nil {
+		return nil, err
+	}
+	defer func() { _, _ = git.RunRepoGit(repoDir, "update-ref", "-d", RefIncoming) }()
+	if err := CheckReleased(git, repoDir, RefIncoming); err != nil {
+		return nil, err
+	}
+	commit := CommitOf(git, repoDir, RefIncoming)
+	if commit == "" {
+		return nil, nil
+	}
+	if _, err := git.RunRepoGit(repoDir, "update-ref", RefReleased+newest.Tag, commit); err != nil {
+		return nil, err
+	}
+	return DownloadedRelease(git, repoDir), nil
+}
+
+// ReleasedAt returns the commit SHA of a downloaded release tag (`releasedAt` in `world/repo.ts`).
+func ReleasedAt(git GitBinary, repoDir, tag string) string {
+	if c := CommitOf(git, repoDir, RefReleased+tag); c != "" {
+		return c
+	}
+	return CommitOf(git, repoDir, "refs/tags/"+tag)
+}
+
+// MoveTo advances PlayBranch to a validated release commit (`moveTo` in `world/repo.ts`).
+func MoveTo(git GitBinary, repoDir, commit string) error {
+	if err := CheckReleased(git, repoDir, commit); err != nil {
+		return err
+	}
+	return StandOn(git, repoDir, commit)
 }

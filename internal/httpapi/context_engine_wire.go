@@ -152,11 +152,24 @@ func (s *Server) assembleKazusaContext(
 		}
 	}
 	if !hasCard && !outsideWorld {
-		cardFallback := "# " + s.actorName(cardID)
-		if strings.TrimSpace(charFallbackPrompt) != "" {
-			cardFallback += "\n\n" + strings.TrimSpace(charFallbackPrompt)
+		// Unmigrated-world fallback (`characters/card.ts`): use workspace IDENTITY.md / SOUL.md when present.
+		var legacyParts []string
+		if ws := s.safeWorkspaceDir(cardID); ws != "" {
+			for _, fn := range []string{"IDENTITY.md", "SOUL.md"} {
+				if raw, err := os.ReadFile(filepath.Join(ws, fn)); err == nil && strings.TrimSpace(string(raw)) != "" {
+					legacyParts = append(legacyParts, strings.TrimSpace(string(raw)))
+				}
+			}
 		}
-		sysParts = append(sysParts, characters.RenderAuthoredPage(cardFallback, nameOf))
+		if len(legacyParts) > 0 {
+			sysParts = append(sysParts, characters.RenderAuthoredPage(strings.Join(legacyParts, "\n\n"), nameOf))
+		} else {
+			cardFallback := "# " + s.actorName(cardID)
+			if strings.TrimSpace(charFallbackPrompt) != "" {
+				cardFallback += "\n\n" + strings.TrimSpace(charFallbackPrompt)
+			}
+			sysParts = append(sysParts, characters.RenderAuthoredPage(cardFallback, nameOf))
+		}
 	}
 	if innerVoiceName == "" {
 		innerVoiceName = s.actorName(selfID)
@@ -312,11 +325,44 @@ func (s *Server) assembleKazusaContext(
 	var renderedEpisodes []string
 	if !outsideWorld && s.msgSvc != nil && strings.TrimSpace(userText) != "" {
 		maxEp := d.EpisodeCount
-		eps := s.msgSvc.Episodes(selfID, messaging.EpisodeSearchQuery{
-			Texts:   []string{userText},
-			Recency: &messaging.EpisodeRecency{Now: curSimMS, Since: curSimMS - int64(d.EpisodeHours)*3_600_000},
-			Limits:  &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
-		}, d.EpisodeTokens)
+		// Build full EpisodeSearchQuery (`messaging/episodes.ts`: Context, Speakers, ChatID, Vectors, Diversity).
+		tailCtx := make([]string, 0, d.EpisodeContextLines)
+		spkSet := make(map[string]bool)
+		var speakers []string
+		startTail := len(tailLines) - d.EpisodeContextLines
+		if startTail < 0 {
+			startTail = 0
+		}
+		for _, tl := range tailLines[startTail:] {
+			if strings.TrimSpace(tl.Text) != "" {
+				tailCtx = append(tailCtx, tl.Text)
+			}
+			if tl.Sender != "" && tl.Sender != selfID && !spkSet[tl.Sender] {
+				spkSet[tl.Sender] = true
+				speakers = append(speakers, tl.Sender)
+			}
+		}
+		var cidPtr *string
+		if cid != "" {
+			cp := cid
+			cidPtr = &cp
+		}
+		epQ := messaging.EpisodeSearchQuery{
+			Texts:    []string{userText},
+			Context:  strings.Join(tailCtx, "\n"),
+			Speakers: speakers,
+			ChatID:   cidPtr,
+			Recency:  &messaging.EpisodeRecency{Now: curSimMS, Since: curSimMS - int64(d.EpisodeHours)*3_600_000},
+			Limits:   &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
+		}
+		if qv := s.embedQueryVector(userText); len(qv) > 0 {
+			vecModel := ""
+			if emb := s.activeBatchEmbedder(); emb != nil {
+				vecModel = emb.Vectors
+			}
+			epQ.Vectors = &messaging.EpisodeVectors{Model: vecModel, ByText: [][]float32{qv}}
+		}
+		eps := s.msgSvc.Episodes(selfID, epQ, d.EpisodeTokens)
 		// Sort oldest episode first (`context-engine.ts:428-433`).
 		sort.SliceStable(eps, func(i, j int) bool {
 			var ti, tj int64
@@ -427,11 +473,11 @@ func (s *Server) assembleKazusaContext(
 		}
 	}
 
-	// Resolve ContextSettings (`context-engine/settings.ts:30-45`) before assembling situation & mind.
-	base := contextengine.DefaultContextSettings(s.cfg.MaxConcurrent)
+	// Resolve ContextSettings via shared SettingsStore + plugin-config base (`context-engine/settings.ts:30-45`).
+	base := s.contextBaseSettings()
 	eff := base
 	if s.store != nil {
-		_, eff, _ = contextengine.NewSettingsStore(s.store).Resolve(base, selfID)
+		_, eff, _ = s.contextSettingsStore().Resolve(base, selfID)
 	}
 	unlimitedBudget := isOp || eff.MaxContextTokens == contextengine.UnlimitedContextTokens
 	maxContextToks = eff.MaxContextTokens
@@ -528,7 +574,7 @@ func (s *Server) assembleKazusaContext(
 			if s.store.GetAgentJSON(charID, "desires", &desRec) {
 				desPtr = &desRec
 			}
-			dCfg := desires.DefaultConfig()
+			dCfg := s.pluginDesiresConfig()
 			dLevels := desires.LevelsAt(dCfg, desPtr, curSimMS)
 			if fl := desires.FeelingsLine(dCfg, dLevels); fl != "" {
 				sitLines = append(sitLines, "", "### How you feel", fl)

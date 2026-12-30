@@ -221,18 +221,27 @@ func (cf *CatalogFile) loadLocked() {
 		return
 	}
 	var out []StatDef
+	seen := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		var d StatDef
 		if err := json.Unmarshal(e, &d); err != nil {
-			continue
+			cf.failed = true
+			cf.loaded = nil
+			cf.warn(fmt.Sprintf("States: invalid stat entry in %s: %v", cf.path, err))
+			return
 		}
 		if d.On == "player" {
 			cf.warn(fmt.Sprintf(`States: "%s" is a state of the player; it is left out, as the person plays characters now.`, d.Name))
 			continue
 		}
-		if d.Name != "" {
-			out = append(out, d)
+		if strings.TrimSpace(d.Name) == "" || (d.On != "character" && d.On != "pair" && d.On != "world") || (d.Kind != "number" && d.Kind != "choice") || seen[d.Name] {
+			cf.failed = true
+			cf.loaded = nil
+			cf.warn(fmt.Sprintf("States: malformed or duplicate stat %q in %s", d.Name, cf.path))
+			return
 		}
+		seen[d.Name] = true
+		out = append(out, d)
 	}
 	cf.failed = false
 	cf.loaded = out
@@ -533,6 +542,55 @@ func Reviewed(catalog []StatDef) []StatDef {
 		}
 	}
 	return out
+}
+
+// ReviewText formats reviewed character & pair states for night reflection (`reviewText` in `stats/stats.ts:242-279`).
+func ReviewText(catalog []StatDef, rec *FullRecord, people []LabelledPerson) string {
+	reviewed := Reviewed(catalog)
+	var own, pair []StatDef
+	for _, d := range reviewed {
+		if d.On == "character" {
+			own = append(own, d)
+		} else if d.On == "pair" && len(people) > 0 {
+			pair = append(pair, d)
+		}
+	}
+	if len(own) == 0 && len(pair) == 0 {
+		return ""
+	}
+	stands := func(d StatDef, towardID string) string {
+		var ep *StatEntry
+		if e, ok := EntryOf(rec, StatTarget{Name: d.Name, Toward: towardID}); ok {
+			ep = &e
+		}
+		return d.Name + ": " + StatStanding(d, StatValue(d, ep))
+	}
+	var out []string
+	var defs []string
+	for _, d := range own {
+		defs = append(defs, DescribeStat(d))
+	}
+	for _, d := range pair {
+		defs = append(defs, DescribeStat(d))
+	}
+	out = append(out, strings.Join(defs, "\n"))
+	if len(own) > 0 {
+		parts := make([]string, len(own))
+		for i, d := range own {
+			parts[i] = stands(d, "")
+		}
+		out = append(out, "Yours now: "+strings.Join(parts, "; "))
+	}
+	if len(pair) > 0 {
+		for _, p := range people {
+			parts := make([]string, len(pair))
+			for i, d := range pair {
+				parts[i] = stands(d, p.ID)
+			}
+			out = append(out, fmt.Sprintf("Toward %s: %s", p.Label, strings.Join(parts, "; ")))
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func DescribeStat(d StatDef) string {

@@ -265,22 +265,238 @@ func ValidateSettingsJSON(relPath, raw string) (map[string]any, bool) {
 		}
 		return m, true
 	case strings.HasSuffix(relPath, "/voice.json"):
+		clean := map[string]any{}
+		if v, ok := m["style"].(string); ok {
+			clean["style"] = v
+		}
+		if rec, ok := m["recording"].(map[string]any); ok {
+			src, _ := rec["source"].(string)
+			if src == "recording" || src == "description" {
+				rc := map[string]any{"source": src}
+				if d, ok := rec["description"].(string); ok {
+					rc["description"] = d
+				}
+				clean["recording"] = rc
+			} else {
+				return nil, false
+			}
+		}
+		filtered := map[string]any{}
 		if voices, ok := m["voices"].(map[string]any); ok {
-			filtered := map[string]any{}
 			for k, v := range voices {
 				if vm, ok := v.(map[string]any); ok && vm["source"] == "preset" {
-					if _, hasID := vm["id"].(string); hasID {
-						filtered[k] = vm
+					if id, hasID := vm["id"].(string); hasID {
+						p := map[string]any{"id": id, "source": "preset"}
+						if nm, ok := vm["name"].(string); ok {
+							p["name"] = nm
+						}
+						if desc, ok := vm["description"].(string); ok {
+							p["description"] = desc
+						}
+						filtered[k] = p
 					}
 				}
 			}
-			m["voices"] = filtered
 		}
-		return m, true
-	case strings.HasSuffix(relPath, "/stickers.json"), strings.HasSuffix(relPath, "/portraits.json"), strings.HasSuffix(relPath, "/backdrops.json"):
-		return m, true
+		clean["voices"] = filtered
+		return clean, true
+	case strings.HasSuffix(relPath, "/stickers.json"):
+		clean := map[string]any{}
+		if outfitsRaw, exists := m["outfits"]; exists {
+			om, ok := outfitsRaw.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			outfits := map[string]any{}
+			for k, v := range om {
+				s, ok := v.(string)
+				if !ok {
+					return nil, false
+				}
+				outfits[k] = s
+			}
+			clean["outfits"] = outfits
+		}
+		if stRaw, exists := m["stickers"]; exists {
+			sm, ok := stRaw.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			stickers := map[string]any{}
+			for k, v := range sm {
+				vm, ok := v.(map[string]any)
+				if !ok {
+					return nil, false
+				}
+				entry := map[string]any{}
+				if lk, ok := vm["look"]; ok {
+					s, ok := lk.(string)
+					if !ok {
+						return nil, false
+					}
+					entry["look"] = s
+				}
+				if hid, ok := vm["hidden"]; ok {
+					b, ok := hid.(bool)
+					if !ok {
+						return nil, false
+					}
+					entry["hidden"] = b
+				}
+				if cutRaw, ok := vm["cut"]; ok {
+					cm, ok := cutRaw.(map[string]any)
+					if !ok {
+						return nil, false
+					}
+					port, ok := cm["portrait"].(string)
+					sq, okSq := numTuple(cm["square"], 3)
+					if !ok || !okSq {
+						return nil, false
+					}
+					entry["cut"] = map[string]any{"portrait": port, "square": sq}
+				}
+				stickers[k] = entry
+			}
+			clean["stickers"] = stickers
+		}
+		return clean, true
+	case strings.HasSuffix(relPath, "/portraits.json"):
+		clean := map[string]any{}
+		if szRaw, exists := m["size"]; exists {
+			sz, ok := numTuple(szRaw, 2)
+			if !ok {
+				return nil, false
+			}
+			clean["size"] = sz
+		}
+		if eyeRaw, exists := m["eyeline"]; exists {
+			f, ok := eyeRaw.(float64)
+			if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+				return nil, false
+			}
+			clean["eyeline"] = f
+		}
+		if plRaw, exists := m["placement"]; exists {
+			pm, ok := plRaw.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			placement := map[string]any{}
+			for k, v := range pm {
+				vm, ok := v.(map[string]any)
+				if !ok {
+					return nil, false
+				}
+				entry := map[string]any{}
+				for _, nk := range []string{"centre", "floor", "eyes", "scale"} {
+					if nv, has := vm[nk]; has {
+						f, ok := nv.(float64)
+						if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+							return nil, false
+						}
+						entry[nk] = f
+					}
+				}
+				if off, has := vm["offset"]; has {
+					t, ok := numTuple(off, 2)
+					if !ok {
+						return nil, false
+					}
+					entry["offset"] = t
+				}
+				if stk, has := vm["sticker"]; has {
+					t, ok := numTuple(stk, 3)
+					if !ok {
+						return nil, false
+					}
+					entry["sticker"] = t
+				}
+				placement[k] = entry
+			}
+			clean["placement"] = placement
+		}
+		if paRaw, exists := m["patches"]; exists {
+			pm, ok := paRaw.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			patches := map[string]any{}
+			for k, v := range pm {
+				vm, ok := v.(map[string]any)
+				if !ok {
+					return nil, false
+				}
+				on, ok := vm["on"].(string)
+				if !ok {
+					return nil, false
+				}
+				entry := map[string]any{"on": on}
+				if at, has := vm["at"]; has {
+					t, ok := numTuple(at, 2)
+					if !ok {
+						return nil, false
+					}
+					entry["at"] = t
+				}
+				patches[k] = entry
+			}
+			clean["patches"] = patches
+		}
+		return clean, true
+	case strings.HasSuffix(relPath, "/backdrops.json"):
+		clean := map[string]any{}
+		if stRaw, exists := m["states"]; exists {
+			sm, ok := stRaw.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			states := map[string]any{}
+			for k, v := range sm {
+				s, ok := v.(string)
+				if !ok {
+					return nil, false
+				}
+				states[k] = s
+			}
+			clean["states"] = states
+		}
+		return clean, true
 	}
 	return nil, false
+}
+
+func numTuple(v any, n int) ([]float64, bool) {
+	arr, ok := v.([]any)
+	if !ok || len(arr) != n {
+		return nil, false
+	}
+	out := make([]float64, n)
+	for i, item := range arr {
+		f, ok := item.(float64)
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		out[i] = f
+	}
+	return out, true
+}
+
+// ReleasedSettings mirrors `releasedSettings` in kazusa-ref `world/release-files.ts`:
+// returns the canonical settings JSON published for `relPath` (stripping unsent/unknown keys).
+func ReleasedSettings(relPath, raw string) (string, bool) {
+	rule, ok := LookupReleaseRule(relPath)
+	if !ok || rule.Kind != "settings" {
+		return "", false
+	}
+	clean, ok := ValidateSettingsJSON(relPath, raw)
+	if !ok {
+		return "", false
+	}
+	b, err := json.MarshalIndent(clean, "", "  ")
+	if err != nil {
+		return "", false
+	}
+	return string(b) + "\n", true
 }
 
 // CheckReleased mirrors `checkReleased` in `world/release-files.ts`.

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"strings"
 
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 )
@@ -15,30 +16,30 @@ func (s *Server) simulationSettings() *perception.SimulationSettingsStore {
 	s.simSettingsMu.Lock()
 	defer s.simSettingsMu.Unlock()
 	if s.simSettings == nil {
-		s.simSettings = perception.NewSimulationSettingsStore(s.store)
+		s.simSettings = perception.NewSimulationSettingsStoreWithBase(s.store, s.pluginSimulationConfig())
 	}
 	return s.simSettings
 }
 
 func (s *Server) notePlayerContact(agentID string, simMS int64) {
-	if s.store == nil || agentID == "" || simMS <= 0 {
+	if s.store == nil || agentID == "" || simMS == clock.NEVER {
 		return
 	}
 	var pace perception.PaceRecord
-	_ = s.store.GetAgentJSON(agentID, "pace", &pace)
-	if simMS > pace.PlayerAt {
+	has := s.store.GetAgentJSON(agentID, "pace", &pace)
+	if !has || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 || simMS > pace.PlayerAt {
 		pace.PlayerAt = simMS
 		_ = s.store.SetAgentJSON(agentID, "pace", pace)
 	}
 }
 
 func (s *Server) noteTurnStarted(agentID string, simMS int64) {
-	if s.store == nil || agentID == "" || simMS <= 0 {
+	if s.store == nil || agentID == "" || simMS == clock.NEVER {
 		return
 	}
 	var pace perception.PaceRecord
-	_ = s.store.GetAgentJSON(agentID, "pace", &pace)
-	if pace.PlayerAt == 0 {
+	has := s.store.GetAgentJSON(agentID, "pace", &pace)
+	if !has || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 {
 		pace.PlayerAt = simMS
 	}
 	pace.TurnAt = simMS
@@ -50,17 +51,17 @@ func (s *Server) clearTurnAt(agentID string) {
 		return
 	}
 	var pace perception.PaceRecord
-	if !s.store.GetAgentJSON(agentID, "pace", &pace) || pace.TurnAt == 0 {
+	if !s.store.GetAgentJSON(agentID, "pace", &pace) || pace.TurnAt == clock.NEVER || pace.TurnAt == 0 {
 		return
 	}
-	pace.TurnAt = 0
+	pace.TurnAt = clock.NEVER
 	_ = s.store.SetAgentJSON(agentID, "pace", pace)
 }
 
 // slowedUntil returns (notBeforeMS, true) when agentID is slowed per #280 (`perception/pace.ts`),
 // or (0, false) when running at full pace.
 func (s *Server) slowedUntil(agentID string, nowMS int64) (int64, bool) {
-	if s.store == nil || agentID == "" || nowMS <= 0 {
+	if s.store == nil || agentID == "" || nowMS == clock.NEVER {
 		return 0, false
 	}
 	meta := s.loadWorldMeta()
@@ -72,7 +73,7 @@ func (s *Server) slowedUntil(agentID string, nowMS int64) (int64, bool) {
 	}
 	var pace perception.PaceRecord
 	has := s.store.GetAgentJSON(agentID, "pace", &pace)
-	if !has || pace.PlayerAt == 0 {
+	if !has || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 {
 		// Fresh character starts at full pace (`perception/perception.ts:1974`).
 		pace.PlayerAt = nowMS
 		_ = s.store.SetAgentJSON(agentID, "pace", pace)

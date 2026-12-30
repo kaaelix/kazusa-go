@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,45 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/draw"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 )
+
+var stickerPictureNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// StickersProblem validates a raw `stickers.json` manifest object (`stickersProblem` in `stickers/stickers.ts`).
+func StickersProblem(val any) string {
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return "stickers.json must be a JSON object."
+	}
+	if outfits, has := obj["outfits"]; has && outfits != nil {
+		om, ok := outfits.(map[string]any)
+		if !ok {
+			return "outfits must be an object mapping outfit name to description."
+		}
+		for k, v := range om {
+			if !stickerPictureNameRe.MatchString(k) {
+				return fmt.Sprintf("invalid outfit name %q.", k)
+			}
+			if sv, ok := v.(string); !ok || strings.TrimSpace(sv) == "" {
+				return fmt.Sprintf("outfit %q needs a non-empty description.", k)
+			}
+		}
+	}
+	if st, has := obj["stickers"]; has && st != nil {
+		sm, ok := st.(map[string]any)
+		if !ok {
+			return "stickers must be an object."
+		}
+		for k, v := range sm {
+			if !stickerPictureNameRe.MatchString(k) {
+				return fmt.Sprintf("invalid sticker name %q.", k)
+			}
+			if _, ok := v.(map[string]any); !ok {
+				return fmt.Sprintf("sticker %q must be an object.", k)
+			}
+		}
+	}
+	return ""
+}
 
 type CutSpec struct {
 	Portrait string `json:"portrait"`
@@ -119,6 +159,9 @@ func ReadStickers(workspace string) StickerSet {
 			continue
 		}
 		name := strings.TrimSuffix(e.Name(), ext)
+		if !stickerPictureNameRe.MatchString(name) {
+			continue
+		}
 		full := filepath.Join(dir, e.Name())
 		fi, err := e.Info()
 		if err != nil {

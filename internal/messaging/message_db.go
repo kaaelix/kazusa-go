@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -61,29 +62,12 @@ type FoundChunk struct {
 
 // MessageDB is a full pure-Go SQLite + FTS5 port of kazusa-ref `messaging/message-database.ts`.
 type MessageDB struct {
-	db *sql.DB
+	mu   sync.RWMutex
+	path string
+	db   *sql.DB
 }
 
-func OpenMessageDB(dbPath string) (*MessageDB, error) {
-	if dbPath != ":memory:" {
-		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
-			return nil, err
-		}
-	}
-	dsn := dbPath
-	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", dbPath)
-	}
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	if dbPath == ":memory:" {
-		db.SetConnMaxIdleTime(0)
-	}
-	schema := `
+const messageDBSchema = `
 CREATE TABLE IF NOT EXISTS messages (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	id TEXT NOT NULL UNIQUE,
@@ -129,14 +113,83 @@ CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text ON chunks BEGIN
 	INSERT INTO chunks_fts(rowid, text) VALUES (new.n, new.text);
 END;
 `
-	if _, err := db.Exec(schema); err != nil {
+
+func OpenMessageDB(dbPath string) (*MessageDB, error) {
+	if dbPath != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+			return nil, err
+		}
+	}
+	dsn := dbPath
+	if dbPath != ":memory:" {
+		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", dbPath)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	if dbPath == ":memory:" {
+		db.SetConnMaxIdleTime(0)
+	}
+	if _, err := db.Exec(messageDBSchema); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	return &MessageDB{db: db}, nil
+	return &MessageDB{path: dbPath, db: db}, nil
+}
+
+// ReplaceOnDisk atomically checkpoints & closes messages.sqlite under an exclusive write lock,
+// runs `fn` to swap the file on disk (e.g. save load), and reopens it before releasing the lock.
+func (m *MessageDB) ReplaceOnDisk(fn func() error) error {
+	if m == nil {
+		if fn != nil {
+			return fn()
+		}
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db != nil {
+		_, _ = m.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = m.db.Close()
+	}
+	var fnErr error
+	if fn != nil {
+		fnErr = fn()
+	}
+	if m.path != "" {
+		dsn := m.path
+		if m.path != ":memory:" {
+			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", m.path)
+		}
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			if fnErr != nil {
+				return fnErr
+			}
+			return err
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		if m.path == ":memory:" {
+			db.SetConnMaxIdleTime(0)
+		}
+		m.db = db
+		if _, err := m.db.Exec(messageDBSchema); err != nil && fnErr == nil {
+			return err
+		}
+	}
+	return fnErr
 }
 
 func (m *MessageDB) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.db == nil {
+		return nil
+	}
 	return m.db.Close()
 }
 
@@ -170,6 +223,11 @@ func (m *MessageDB) Append(msg StoredMessage) (int64, error) {
 		msg.SenderName = msg.Sender
 	}
 	audJSON, _ := json.Marshal(msg.Audience)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return 0, sql.ErrConnDone
+	}
 	res, err := m.db.Exec(
 		`INSERT INTO messages (id, chat_id, sender, sender_name, text, msg_type, sim_time, created_at, audience, place)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -255,6 +313,11 @@ func (m *MessageDB) insertChunk(chatID string, firstSeq, lastSeq, firstAt, lastA
 }
 
 func (m *MessageDB) LastClosed(chatID string) (*Chunk, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	var c Chunk
 	var idsRaw, audRaw string
 	err := m.db.QueryRow(
@@ -276,6 +339,11 @@ func (m *MessageDB) LastClosed(chatID string) (*Chunk, error) {
 func (m *MessageDB) History(chatID string, beforeSeq int64, limit int) (HistoryPage, error) {
 	if limit <= 0 {
 		limit = 30
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return HistoryPage{}, sql.ErrConnDone
 	}
 	var rows *sql.Rows
 	var err error
@@ -319,6 +387,11 @@ func (m *MessageDB) History(chatID string, beforeSeq int64, limit int) (HistoryP
 func (m *MessageDB) SearchChunks(query, readerID string, limit int) ([]FoundChunk, error) {
 	if limit <= 0 {
 		limit = 10
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return nil, sql.ErrConnDone
 	}
 	cleanQ := `"` + strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`) + `"`
 	rows, err := m.db.Query(
@@ -367,6 +440,11 @@ func (m *MessageDB) SearchChunks(query, readerID string, limit int) ([]FoundChun
 // ConversationStatsFor computes unanswered counts & waitingSince for `agentID` in `chatID`.
 func (m *MessageDB) ConversationStatsFor(chatID, agentID string) (ConversationStats, error) {
 	stats := ConversationStats{UnansweredBy: make(map[string]int)}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.db == nil {
+		return stats, sql.ErrConnDone
+	}
 	rows, err := m.db.Query(
 		`SELECT sender, sim_time FROM messages WHERE chat_id = ? ORDER BY seq ASC`, chatID,
 	)

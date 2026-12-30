@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 const TextBodyBytes = 8_000_000
@@ -38,6 +40,14 @@ func ReadJSONBody(r *http.Request, out any, maxBytes int64) error {
 	return json.Unmarshal(data, out)
 }
 
+// ReadJSONBodyWithTimeout applies a 10s read deadline (`http/helpers.ts`) before reading JSON.
+func ReadJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request, out any, maxBytes int64) error {
+	if rc := http.NewResponseController(w); rc != nil {
+		_ = rc.SetReadDeadline(time.Now().Add(10 * time.Second))
+	}
+	return ReadJSONBody(r, out, maxBytes)
+}
+
 func SendJSON(w http.ResponseWriter, status int, data any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -59,18 +69,22 @@ func CheckAuth(r *http.Request, expectedToken string) bool {
 
 // SendPicture streams a local raster picture with immutable cache and nosniff (`http/picture.ts`).
 func SendPicture(w http.ResponseWriter, filePath, contentType string) bool {
-	fi, err := os.Stat(filePath)
-	if err != nil || fi.IsDir() {
+	resolved, err := filepath.EvalSymlinks(filePath)
+	if err != nil {
 		return false
 	}
-	f, err := os.Open(filePath)
+	fi, err := os.Stat(resolved)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(resolved)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(200)
 	_, _ = io.Copy(w, f)
@@ -84,7 +98,7 @@ func SendPictureBytes(w http.ResponseWriter, data []byte, contentType string) bo
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
-	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(200)
 	_, _ = w.Write(data)

@@ -123,23 +123,57 @@ func TidyBubbles(lines []string, aloud bool) []string {
 }
 
 func isVoiceEmoji(r rune) bool {
+	// Match EMOJIS in kazusa-ref `messaging/conversations.ts`: strip Extended_Pictographic emojis
+	// while preserving musical/heart text symbols (`♪`, `♫`, `♡`, `♥`, `☆`, `★`).
+	switch r {
+	case 0x266A, 0x266B, 0x266C, 0x2669, 0x2661, 0x2665, 0x2605, 0x2606:
+		return false
+	}
 	return (r >= 0x1F300 && r <= 0x1FAFF) ||
 		(r >= 0x2600 && r <= 0x27BF) ||
 		r == 0xFE0F || r == 0x200D || r == 0x20E3
 }
 
-// SpokenWords mirrors `spokenWords` in kazusa-ref `messaging/conversations.ts:253-315`:
-// strips stage directions (`*...*`), CJK sound cues, and emoji that TTS should not read aloud.
+func endsWithWordChar(s string) bool {
+	s = strings.TrimRightFunc(s, unicode.IsSpace)
+	if s == "" {
+		return false
+	}
+	runes := []rune(s)
+	last := runes[len(runes)-1]
+	return unicode.IsLetter(last) || unicode.IsNumber(last)
+}
+
+func startsWithLowerOrDigit(s string) bool {
+	s = strings.TrimLeftFunc(s, unicode.IsSpace)
+	if s == "" {
+		return false
+	}
+	first := []rune(s)[0]
+	return unicode.IsLower(first) || unicode.Is(unicode.Lo, first) || unicode.IsNumber(first)
+}
+
+// SpokenWords mirrors `spokenWords` in kazusa-ref `messaging/conversations.ts:280-299`:
+// strips standalone stage directions (`*...*`), CJK sound cues, and emoji that TTS should not read aloud,
+// while keeping short inline emphasis `*word*` / `**word**`.
 func SpokenWords(text string) string {
-	res := reAsterisked.ReplaceAllStringFunc(text, func(all string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	lastIdx := 0
+	for _, loc := range reAsterisked.FindAllStringIndex(text, -1) {
+		b.WriteString(text[lastIdx:loc[0]])
+		all := text[loc[0]:loc[1]]
 		inner := strings.Trim(all, "*")
-		// Single-asterisk `*...*` stage directions or sound words are stripped; bold `**emphasis**` keeps non-sound words.
-		isBold := strings.HasPrefix(all, "**") && strings.HasSuffix(all, "**")
-		if reSoundMade.MatchString(inner) || len(strings.Fields(inner)) > 2 || !isBold {
-			return ""
+		before := text[:loc[0]]
+		after := text[loc[1]:]
+		alone := !endsWithWordChar(before) && !startsWithLowerOrDigit(after)
+		if !alone && !reSoundMade.MatchString(inner) && len(strings.Fields(inner)) <= 2 {
+			b.WriteString(inner)
 		}
-		return inner
-	})
+		lastIdx = loc[1]
+	}
+	b.WriteString(text[lastIdx:])
+	res := b.String()
 	var cleaned strings.Builder
 	cleaned.Grow(len(res))
 	for _, r := range res {

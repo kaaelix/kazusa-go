@@ -8,19 +8,22 @@ import (
 
 // RetrievalCase mirrors `RetrievalCase` in kazusa-ref `memory/eval.ts`.
 type RetrievalCase struct {
-	Agent    string
-	Prompt   string
-	From     [2]string // [name, id]
-	Text     string
-	Here     []string
-	Awaiting []string
-	Expect   []string
-	Forbid   []string
-	First    string
-	Depth    map[string]Depth
-	Shows    []string
-	Hides    []string
-	MaxFull  *int
+	Agent       string
+	Prompt      string
+	Task        string
+	Now         int64
+	QueryVector []float32
+	From        [2]string // [name, id]
+	Text        string
+	Here        []string
+	Awaiting    []string
+	Expect      []string
+	Forbid      []string
+	First       string
+	Depth       map[string]Depth
+	Shows       []string
+	Hides       []string
+	MaxFull     *int
 }
 
 // CaseResult mirrors `CaseResult` in kazusa-ref `memory/eval.ts`.
@@ -48,6 +51,70 @@ func PromptOf(tc RetrievalCase) string {
 		id = "someone"
 	}
 	return fmt.Sprintf("[Tue 16:00]\n- [%s `%s` Tue 16:00] (chat:direct:%s): %s", name, id, id, tc.Text)
+}
+
+// RunCaseFull runs `tc` against the live `MemoryIndex` + `RetrieveFull` (`memory/eval.ts`).
+func RunCaseFull(mi *MemoryIndex, tc RetrievalCase) CaseResult {
+	req := BrainRequest(tc.Agent, PromptOf(tc), tc.Task, tc.Here, tc.Awaiting, tc.Now)
+	if len(tc.QueryVector) > 0 {
+		req.QueryVector = tc.QueryVector
+	}
+	inputs := RetrieveFull(mi, req)
+	wm := mi.World()
+	nameOf := func(id string) string {
+		if p, ok := wm.Pages[id]; ok {
+			return p.Name
+		}
+		return id
+	}
+	text, ids := RenderOnYourMind(inputs, RenderOptions{
+		MaxTokens: DefaultMemoryConfig().MaxTokens,
+		Estimate:  estimateEvalTokens,
+		NameOf:    nameOf,
+		Focus:     &Focus{Now: tc.Now},
+	})
+	var failures []string
+	hasID := func(target string) bool {
+		for _, id := range ids {
+			if id == target {
+				return true
+			}
+		}
+		return false
+	}
+	for _, want := range tc.Expect {
+		if !hasID(want) {
+			failures = append(failures, fmt.Sprintf("missing expected page %q", want))
+		}
+	}
+	for _, ban := range tc.Forbid {
+		if hasID(ban) {
+			failures = append(failures, fmt.Sprintf("included forbidden page %q", ban))
+		}
+	}
+	if tc.First != "" && (len(ids) == 0 || ids[0] != tc.First) {
+		got := ""
+		if len(ids) > 0 {
+			got = ids[0]
+		}
+		failures = append(failures, fmt.Sprintf("first page %q != expected %q", got, tc.First))
+	}
+	for _, s := range tc.Shows {
+		if !strings.Contains(text, s) {
+			failures = append(failures, fmt.Sprintf("rendered text missing %q", s))
+		}
+	}
+	for _, h := range tc.Hides {
+		if strings.Contains(text, h) {
+			failures = append(failures, fmt.Sprintf("rendered text leaked %q", h))
+		}
+	}
+	return CaseResult{
+		Failures: failures,
+		IDs:      ids,
+		Text:     text,
+		Tokens:   estimateEvalTokens(text),
+	}
 }
 
 // RunCase mirrors `runCase` in kazusa-ref `memory/eval.ts`.

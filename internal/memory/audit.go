@@ -59,7 +59,7 @@ func AuditWorld(
 					edges[p.ID][id] = true
 				}
 			}
-			if p.Frontmatter.PlaceID != "" {
+			if p.Place || p.Frontmatter.PlaceID != "" {
 				placesCount++
 			}
 		}
@@ -101,7 +101,7 @@ func AuditWorld(
 
 	mapRoots := make(map[string]int)
 	for _, p := range wm.Pages {
-		if p.Frontmatter.PlaceID == "" {
+		if !p.Place && p.Frontmatter.PlaceID == "" {
 			continue
 		}
 		root := p

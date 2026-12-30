@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"time"
 )
@@ -42,6 +43,12 @@ type UsageBucket struct {
 }
 
 func (s *Store) MigrateSimTables() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.migrateSimTablesLocked()
+}
+
+func (s *Store) migrateSimTablesLocked() error {
 	schema := `
 CREATE TABLE IF NOT EXISTS agent_state (
 	agent_id TEXT NOT NULL,
@@ -94,6 +101,11 @@ func (s *Store) SetAgentJSON(agentID, kind string, v any) error {
 	if err != nil {
 		return err
 	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err = s.db.Exec(
 		`INSERT INTO agent_state(agent_id, kind, value) VALUES(?,?,?)
 		 ON CONFLICT(agent_id, kind) DO UPDATE SET value=excluded.value`,
@@ -103,18 +115,52 @@ func (s *Store) SetAgentJSON(agentID, kind string, v any) error {
 }
 
 func (s *Store) GetAgentJSON(agentID, kind string, dst any) bool {
+	s.mu.RLock()
+	if s.db == nil {
+		s.mu.RUnlock()
+		return false
+	}
 	var raw string
-	if err := s.db.QueryRow(
+	err := s.db.QueryRow(
 		`SELECT value FROM agent_state WHERE agent_id = ? AND kind = ?`,
 		agentID, kind,
-	).Scan(&raw); err != nil {
+	).Scan(&raw)
+	s.mu.RUnlock()
+	if err != nil {
 		return false
 	}
 	return json.Unmarshal([]byte(raw), dst) == nil
 }
 
+// DeleteAgentState deletes one persisted agent_state row (`state.ts` forget).
+func (s *Store) DeleteAgentState(agentID, kind string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
+	_, err := s.db.Exec(`DELETE FROM agent_state WHERE agent_id = ? AND kind = ?`, agentID, kind)
+	return err
+}
+
+// DeleteAllAgentState deletes all persisted agent_state rows for an agent.
+func (s *Store) DeleteAllAgentState(agentID string) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
+	_, err := s.db.Exec(`DELETE FROM agent_state WHERE agent_id = ?`, agentID)
+	return err
+}
+
 // ListAgentIDs returns every agent_id that has persisted state of the given kind.
 func (s *Store) ListAgentIDs(kind string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil
+	}
 	rows, err := s.db.Query(
 		`SELECT agent_id FROM agent_state WHERE kind = ? ORDER BY agent_id`,
 		kind,
@@ -134,6 +180,11 @@ func (s *Store) ListAgentIDs(kind string) []string {
 }
 
 func (s *Store) AppendMemory(agentID, topic, content string, simTimeMS int64) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO memories(agent_id, topic, content, sim_time_ms, created_at) VALUES(?,?,?,?,?)`,
 		agentID, topic, content, simTimeMS, time.Now().Unix(),
@@ -146,6 +197,11 @@ func (s *Store) SearchMemories(agentID, query string, limit int) ([]MemoryNote, 
 		limit = 8
 	}
 	pattern := "%" + query + "%"
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := s.db.Query(
 		`SELECT id, agent_id, topic, content, sim_time_ms
 		 FROM memories
@@ -168,6 +224,11 @@ func (s *Store) SearchMemories(agentID, query string, limit int) ([]MemoryNote, 
 }
 
 func (s *Store) RecordUsage(provider, model string, promptTokens, completionTokens int) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return sql.ErrConnDone
+	}
 	_, err := s.db.Exec(
 		`INSERT INTO usage_stats(provider, model, prompt_tokens, completion_tokens, calls)
 		 VALUES(?,?,?,?,1)
@@ -181,6 +242,11 @@ func (s *Store) RecordUsage(provider, model string, promptTokens, completionToke
 }
 
 func (s *Store) ListUsage() ([]UsageRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
+		return nil, sql.ErrConnDone
+	}
 	rows, err := s.db.Query(`SELECT provider, model, prompt_tokens, completion_tokens, calls FROM usage_stats ORDER BY calls DESC`)
 	if err != nil {
 		return nil, err
@@ -197,7 +263,12 @@ func (s *Store) ListUsage() ([]UsageRecord, error) {
 }
 
 func (s *Store) RecordUsageBucket(b UsageBucket) error {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
 		return nil
 	}
 	if b.Date == "" {
@@ -227,7 +298,12 @@ func (s *Store) RecordUsageBucket(b UsageBucket) error {
 }
 
 func (s *Store) ListUsageBuckets(startDate, endDate string) ([]UsageBucket, error) {
-	if s == nil || s.db == nil {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.db == nil {
 		return nil, nil
 	}
 	rows, err := s.db.Query(

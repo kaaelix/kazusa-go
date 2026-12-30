@@ -62,6 +62,8 @@ type BrainRun struct {
 	Slept      bool
 	Aborted    bool
 	AbortWhy   string
+	MovedAt    int64
+	Model      string
 	cancel     context.CancelCauseFunc
 	timer      *time.Timer
 }
@@ -262,7 +264,56 @@ func (rl *RunLimiter) NoteContextUse(runID string, tokens, room int) {
 	}
 }
 
+// BrainRunBegan records real wall time when the run actually began (`run-limits.ts:274`).
+func (rl *RunLimiter) BrainRunBegan(runID string) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if run := rl.runs[runCallingID(runID)]; run != nil {
+		run.MovedAt = time.Now().UnixMilli()
+	}
+}
+
+// CurrentBrainRun returns the active runId for an agent's brain session, if any.
+func (rl *RunLimiter) CurrentBrainRun(agentID string) string {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return rl.owners["agent:"+agentID+":brain"]
+}
+
+// BrainRunNow mirrors `brainRunNow` in kazusa-ref `perception/run-limits.ts:280-290`.
+func (rl *RunLimiter) BrainRunNow(agentID, state string) BrainRunView {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	run := rl.runs[rl.owners["agent:"+agentID+":brain"]]
+	if state == "waiting" {
+		v := BrainRunView{Phase: "waiting"}
+		if run != nil {
+			v.Since = run.MovedAt
+		}
+		return v
+	}
+	if run != nil && len(run.Thinking) > 0 {
+		var oldest int64
+		for _, started := range run.Thinking {
+			ms := started.UnixMilli()
+			if oldest == 0 || ms < oldest {
+				oldest = ms
+			}
+		}
+		return BrainRunView{Phase: "thinking", Since: oldest, Model: run.Model}
+	}
+	v := BrainRunView{Phase: "working"}
+	if run != nil {
+		v.Since = run.MovedAt
+	}
+	return v
+}
+
 func (rl *RunLimiter) OnModelStart(runID, callID string) {
+	rl.OnModelStartWithModel(runID, callID, "")
+}
+
+func (rl *RunLimiter) OnModelStartWithModel(runID, callID, model string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	run := rl.runs[runCallingID(runID)]
@@ -270,13 +321,16 @@ func (rl *RunLimiter) OnModelStart(runID, callID string) {
 		return
 	}
 	run.Models[callID] = true
+	if model != "" {
+		run.Model = model
+	}
 	if run.ThoughtMS >= int64(run.Limits.MaxThinkingSeconds)*1000 {
 		rl.expireLocked(run, itoa64(int64(run.Limits.MaxThinkingSeconds))+"s of thinking")
 		return
 	}
 	run.Thinking[callID] = time.Now()
 	rl.armExpiryLocked(run)
-	if len(run.Models) > run.Limits.MaxModelCalls {
+	if len(run.Models) >= run.Limits.MaxModelCalls {
 		rl.expireLocked(run, itoa64(int64(run.Limits.MaxModelCalls))+" model calls")
 	}
 }
@@ -293,7 +347,11 @@ func (rl *RunLimiter) OnModelEnd(runID, callID string, durationMS int64) {
 	}
 	delete(run.Thinking, callID)
 	run.ThoughtMS += durationMS
+	run.MovedAt = time.Now().UnixMilli()
 	rl.armExpiryLocked(run)
+	if run.ThoughtMS >= int64(run.Limits.MaxThinkingSeconds)*1000 {
+		rl.expireLocked(run, itoa64(int64(run.Limits.MaxThinkingSeconds))+"s of thinking")
+	}
 }
 
 // CheckToolCall mirrors `before_tool_call` in kazusa-ref `perception/run-limits.ts`.

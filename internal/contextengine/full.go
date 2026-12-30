@@ -36,6 +36,30 @@ type Config struct {
 	RoleplaySkill             string `json:"roleplaySkill"`
 }
 
+// UnmarshalJSON accepts `"maxContextTokens": "unlimited"` (`UnlimitedContextTokens`) as well as numeric values.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type alias Config
+	aux := struct {
+		MaxContextTokens json.RawMessage `json:"maxContextTokens"`
+		*alias
+	}{alias: (*alias)(c)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if len(aux.MaxContextTokens) > 0 {
+		var s string
+		if json.Unmarshal(aux.MaxContextTokens, &s) == nil && s == "unlimited" {
+			c.MaxContextTokens = UnlimitedContextTokens
+		} else {
+			var n int
+			if err := json.Unmarshal(aux.MaxContextTokens, &n); err == nil {
+				c.MaxContextTokens = n
+			}
+		}
+	}
+	return nil
+}
+
 func DefaultConfig() Config {
 	return Config{
 		MaxContextTokens:          64_000,
@@ -653,19 +677,49 @@ func (o ContextOverrides) apply(base ContextSettings, isWorld bool) ContextSetti
 	return out
 }
 
-// SettingsStore persists world + per-agent sparse overrides in SQLite (`context-engine/settings.ts`).
+// ValidateContextOverrides checks bounds matching ContextOverridesSchema (`context-engine/settings.ts`).
+func ValidateContextOverrides(ov ContextOverrides) error {
+	if ov.MaxContextTokens != nil && *ov.MaxContextTokens != UnlimitedContextTokens && (*ov.MaxContextTokens < 4000 || *ov.MaxContextTokens > 2_000_000) {
+		return fmt.Errorf("maxContextTokens must be \"unlimited\" or between 4000 and 2000000")
+	}
+	if ov.OnYourMindTokens != nil && (*ov.OnYourMindTokens < 0 || *ov.OnYourMindTokens > 32_000) {
+		return fmt.Errorf("onYourMindTokens must be between 0 and 32000")
+	}
+	if ov.PeopleLimit != nil && (*ov.PeopleLimit < 0 || *ov.PeopleLimit > 200) {
+		return fmt.Errorf("peopleLimit must be between 0 and 200")
+	}
+	if ov.PlacesLimit != nil && (*ov.PlacesLimit < 0 || *ov.PlacesLimit > 200) {
+		return fmt.Errorf("placesLimit must be between 0 and 200")
+	}
+	if ov.MaxConcurrentBrains != nil && (*ov.MaxConcurrentBrains < 1 || *ov.MaxConcurrentBrains > 100) {
+		return fmt.Errorf("maxConcurrentBrains must be between 1 and 100")
+	}
+	return nil
+}
+
+// SettingsStore persists world + per-agent sparse overrides in SQLite with write-through caching (`context-engine/settings.ts`).
 type SettingsStore struct {
 	mu    sync.Mutex
 	store *store.Store
+	cache map[string]ContextOverrides
 }
 
 func NewSettingsStore(st *store.Store) *SettingsStore {
-	return &SettingsStore{store: st}
+	return &SettingsStore{store: st, cache: make(map[string]ContextOverrides)}
 }
 
 func (ss *SettingsStore) load(scope string) ContextOverrides {
+	if cached, ok := ss.cache[scope]; ok {
+		return cached
+	}
 	var ov ContextOverrides
-	ss.store.GetAgentJSON(scope, "contextSettings", &ov)
+	if ss.store != nil {
+		ss.store.GetAgentJSON(scope, "contextSettings", &ov)
+	}
+	if ss.cache == nil {
+		ss.cache = make(map[string]ContextOverrides)
+	}
+	ss.cache[scope] = ov
 	return ov
 }
 
@@ -684,6 +738,9 @@ func (ss *SettingsStore) Resolve(base ContextSettings, agentID string) (inherite
 }
 
 func (ss *SettingsStore) Save(ov ContextOverrides, agentID string) (ContextOverrides, error) {
+	if err := ValidateContextOverrides(ov); err != nil {
+		return ContextOverrides{}, err
+	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	scope := "world"
@@ -692,24 +749,41 @@ func (ss *SettingsStore) Save(ov ContextOverrides, agentID string) (ContextOverr
 		ov.MaxConcurrentBrains = nil
 		ov.AnswerPlayersFirst = nil
 	}
-	if err := ss.store.SetAgentJSON(scope, "contextSettings", ov); err != nil {
-		return ContextOverrides{}, err
+	if ss.store != nil {
+		if err := ss.store.SetAgentJSON(scope, "contextSettings", ov); err != nil {
+			return ContextOverrides{}, err
+		}
 	}
+	if ss.cache == nil {
+		ss.cache = make(map[string]ContextOverrides)
+	}
+	ss.cache[scope] = ov
 	return ov, nil
 }
 
 // RegisterSettingsHTTP wires `GET /kazusa/context/settings` and `POST /kazusa/context/settings/save`.
 func RegisterSettingsHTTP(mux *http.ServeMux, ss *SettingsStore, base ContextSettings, slots *perception.BrainSlots, hasAgent func(string) bool) {
+	RegisterSettingsHTTPWithModels(mux, ss, base, slots, hasAgent, nil)
+}
+
+// RegisterSettingsHTTPWithModels resolves per-agent modelContextTokens when `modelWindow` is supplied.
+func RegisterSettingsHTTPWithModels(mux *http.ServeMux, ss *SettingsStore, base ContextSettings, slots *perception.BrainSlots, hasAgent func(string) bool, modelWindow func(agentID string) int) {
 	read := func(agentID string) map[string]any {
 		inh, eff, ov := ss.Resolve(base, agentID)
 		resp := map[string]any{
-			"inherited":          inh,
-			"overrides":          ov,
-			"effective":          eff,
-			"modelContextTokens": base.MaxContextTokens,
+			"inherited": inh,
+			"overrides": ov,
+			"effective": eff,
 		}
 		if agentID != "" {
 			resp["agentId"] = agentID
+			win := base.MaxContextTokens
+			if modelWindow != nil {
+				if w := modelWindow(agentID); w > 0 {
+					win = w
+				}
+			}
+			resp["modelContextTokens"] = win
 		}
 		return resp
 	}
@@ -736,7 +810,11 @@ func RegisterSettingsHTTP(mux *http.ServeMux, ss *SettingsStore, base ContextSet
 		}
 		saved, err := ss.Save(body.Overrides, body.AgentID)
 		if err != nil {
-			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+			status := http.StatusInternalServerError
+			if strings.Contains(err.Error(), "must be between") {
+				status = http.StatusBadRequest
+			}
+			httphelper.SendJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		if body.AgentID == "" && slots != nil {

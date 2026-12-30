@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/google/uuid"
 )
@@ -460,6 +461,10 @@ func (p *PerceptionEngine) Ended(agentID, runID string, stopped bool) {
 }
 
 func (p *PerceptionEngine) NoteRunOutcome(agentID, runID string, success bool, errMsg, provider string) {
+	p.NoteRunOutcomeWithProfiles(agentID, runID, success, errMsg, provider, nil, 0)
+}
+
+func (p *PerceptionEngine) NoteRunOutcomeWithProfiles(agentID, runID string, success bool, errMsg, provider string, profiles map[string]*providers.ProfileStats, nowMS int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ps := LoadPerceptionState(p.store, agentID)
@@ -468,8 +473,11 @@ func (p *PerceptionEngine) NoteRunOutcome(agentID, runID string, success bool, e
 		ps.LastFailure = nil
 	} else {
 		nowWall := p.wallNowMS()
+		if nowMS <= 0 {
+			nowMS = nowWall
+		}
 		ps.Outage = ps.Outage.RecordFailure(nowWall)
-		cause := ClassifyFailureCause(errMsg, provider)
+		cause := ClassifyFailureCauseWithProfiles(errMsg, provider, "", profiles, nowMS)
 		ps.LastFailure = &BrainFailure{
 			RunID:    runID,
 			Error:    errMsg,
@@ -562,6 +570,37 @@ func (p *PerceptionEngine) BrainState(agentID string) string {
 		return s
 	}
 	return "idle"
+}
+
+// RunInput returns the active turn's stimulus keys and session keys (`Perception.runInput`).
+func (p *PerceptionEngine) RunInput(agentID string) (keys []string, sessionKeys []string) {
+	if p == nil || p.store == nil || agentID == "" {
+		return nil, nil
+	}
+	ps := LoadPerceptionState(p.store, agentID)
+	seenK := make(map[string]bool)
+	seenS := make(map[string]bool)
+	add := func(ks, sks []string) {
+		for _, k := range ks {
+			if k != "" && !seenK[k] {
+				seenK[k] = true
+				keys = append(keys, k)
+			}
+		}
+		for _, sk := range sks {
+			if sk != "" && !seenS[sk] {
+				seenS[sk] = true
+				sessionKeys = append(sessionKeys, sk)
+			}
+		}
+	}
+	if ps.Active != nil {
+		add(ps.Active.Keys, ps.Active.SessionKeys)
+	}
+	for _, d := range ps.Deliveries {
+		add(d.Keys, d.SessionKeys)
+	}
+	return keys, sessionKeys
 }
 
 func (p *PerceptionEngine) Decisions(w DecisionWindow) ([]RecordedDecision, error) {

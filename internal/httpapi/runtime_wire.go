@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
@@ -20,7 +21,6 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
-	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/recorder"
@@ -32,6 +32,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/world"
 )
 
 func (s *Server) AttachDecisionDB(db *perception.DecisionDatabase) {
@@ -51,6 +52,35 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 
 	// --- Wire all 15 OpenClaw lifecycle hook subscribers (zero NO-OP hooks) ---
 	ms := s.milestonesMgr()
+	var recPurposeMu sync.Mutex
+	recPurposes := make(map[string]string)
+	purposeForRun := func(agentID, runID string) string {
+		if runID != "" {
+			recPurposeMu.Lock()
+			p, ok := recPurposes[runID]
+			recPurposeMu.Unlock()
+			if ok {
+				return p
+			}
+		}
+		isNight := false
+		if agentID != "" {
+			if _, ok := s.ensureSleepService().Day(agentID); ok {
+				isNight = true
+			}
+		}
+		var sks []string
+		if s.perception != nil && agentID != "" {
+			_, sks = s.perception.RunInput(agentID)
+		}
+		p := recorder.PurposeOf(sks, isNight)
+		if runID != "" {
+			recPurposeMu.Lock()
+			recPurposes[runID] = p
+			recPurposeMu.Unlock()
+		}
+		return p
+	}
 	rt.Bus.On(runtime.HookBeforeAgentRun, func(_ context.Context, ev *runtime.HookEvent) error {
 		if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" && !strings.HasSuffix(sk, ":brain") {
 			ev.Cancel = true
@@ -73,15 +103,15 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		}
 		return nil
 	})
-	rt.Bus.On(runtime.HookBeforeModelResolve, func(_ context.Context, ev *runtime.HookEvent) error {
-		// Matches models/register.ts:123-130: resolve BOTH providerOverride and modelOverride.
-		eff := models.NewSelectionStore(s.store).Read(ev.AgentID)
-		if m := strings.TrimSpace(eff.Model); m != "" {
-			if prov, after, ok := strings.Cut(m, "/"); ok && prov != "" && after != "" {
+	rt.Bus.On(runtime.HookBeforeModelResolve, func(ctx context.Context, ev *runtime.HookEvent) error {
+		// Matches models/register.ts:79-130 + own-catalog.ts + starting.ts:
+		// resolve override -> fallback world/console/starting model + ensure in own catalog.
+		if prov, mdl := s.resolveCharacterModel(ctx, ev.AgentID); prov != "" || mdl != "" {
+			if prov != "" {
 				ev.Provider = prov
-				ev.Model = after
-			} else {
-				ev.Model = m
+			}
+			if mdl != "" {
+				ev.Model = mdl
 			}
 		}
 		return nil
@@ -96,22 +126,71 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if v, ok := ev.Meta["callId"].(string); ok && v != "" {
 				callID = v
 			}
-			s.limiter.OnModelStart(ev.RunID, callID)
+			s.limiter.BrainRunBegan(ev.RunID)
+			s.limiter.OnModelStartWithModel(ev.RunID, callID, ev.Model)
 		}
 		return nil
 	})
 	rt.Bus.On(runtime.HookLLMInput, func(_ context.Context, ev *runtime.HookEvent) error {
-		if s.rec != nil {
-			s.rec.RecordPrompt(ev.SimTimeMS, ev.AgentID, ev.RunID, "chat", ev.System, ev.Prompt)
+		if s.rec != nil && s.rec.Enabled() {
+			sessionKey := ""
+			if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" {
+				sessionKey = sk
+			} else if ev.AgentID != "" {
+				sessionKey = "agent:" + ev.AgentID + ":brain"
+			}
+			var toolNames []string
+			if tn, ok := ev.Meta["tools"].([]string); ok {
+				toolNames = tn
+			}
+			s.rec.RecordPromptFull(recorder.PromptRecord{
+				SimTime:      ev.SimTimeMS,
+				AgentID:      ev.AgentID,
+				RunID:        ev.RunID,
+				SessionKey:   sessionKey,
+				Purpose:      purposeForRun(ev.AgentID, ev.RunID),
+				Provider:     ev.Provider,
+				Model:        ev.Model,
+				SystemPrompt: ev.System,
+				Prompt:       ev.Prompt,
+				Tools:        toolNames,
+			})
 		}
 		return nil
 	})
 	rt.Bus.On(runtime.HookBeforeToolCall, func(_ context.Context, ev *runtime.HookEvent) error {
-		// Matches repo-search/register.ts: block path traversal in grep/read tools.
-		if (ev.ToolName == "grep" || ev.ToolName == "grep_wiki" || ev.ToolName == "read_wiki") && strings.Contains(ev.ToolArgs, "..") {
-			ev.Cancel = true
-			ev.Reason = "path outside wiki sandbox is not allowed"
-			return nil
+		// Matches repo-search/register.ts: enforce reposearch.Refusal across all 6 FILE_TOOLS plus wiki search tools.
+		fileTools := map[string]bool{
+			"read": true, "write": true, "edit": true, "ls": true, "view_image": true, "apply_patch": true,
+			"grep": true, "grep_wiki": true, "read_wiki": true,
+		}
+		if fileTools[ev.ToolName] {
+			var parsedArgs map[string]any
+			_ = json.Unmarshal([]byte(ev.ToolArgs), &parsedArgs)
+			root := s.worldRootDir()
+			if root == "" {
+				root = s.wikiDir
+			}
+			cwd := s.safeWorkspaceDir(ev.AgentID)
+			if cwd == "" {
+				cwd = root
+			}
+			if root != "" && len(parsedArgs) > 0 {
+				if ref := reposearch.Refusal(ev.ToolName, parsedArgs, cwd, root); ref != nil {
+					reason := ref.Result
+					if txt, ok, err := s.skillTextLoader(ev.AgentID).Maybe("kazusa-results#"+ref.Result, nil); err == nil && ok && strings.TrimSpace(txt) != "" {
+						reason = strings.TrimSpace(txt)
+					}
+					ev.Cancel = true
+					ev.Reason = reason
+					return nil
+				}
+			}
+			if strings.Contains(ev.ToolArgs, "..") {
+				ev.Cancel = true
+				ev.Reason = "path outside wiki sandbox is not allowed"
+				return nil
+			}
 		}
 		callID := ""
 		if v, ok := ev.Meta["toolCallId"].(string); ok {
@@ -159,11 +238,20 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			s.turns.RejectActivityChoice(ev.AgentID, callID)
 		}
-		if s.rec != nil {
-			s.rec.RecordCall(map[string]any{
-				"simTime": ev.SimTimeMS, "agentId": ev.AgentID, "runId": ev.RunID,
-				"tool": ev.ToolName, "args": ev.ToolArgs, "result": ev.ToolOut, "error": fmt.Sprint(ev.Err),
-			})
+		// Matches recorder/register.ts:248-284: only speech deliveries (`speak`/`send_message`) go to replies.jsonl.
+		if s.rec != nil && s.rec.Enabled() && ev.Err == nil && (ev.ToolName == "speak" || ev.ToolName == "send_message") {
+			replyEntry := map[string]any{
+				"simTime":    ev.SimTimeMS,
+				"agentId":    ev.AgentID,
+				"runId":      ev.RunID,
+				"sessionKey": ev.ChatID,
+				"tool":       ev.ToolName,
+			}
+			if s.perception != nil && ev.AgentID != "" {
+				keys, _ := s.perception.RunInput(ev.AgentID)
+				replyEntry["replyTo"] = keys
+			}
+			s.rec.RecordReply(replyEntry)
 		}
 		if s.traces != nil {
 			s.traces.Add(perception.BrainTrace{
@@ -174,10 +262,33 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return nil
 	})
 	rt.Bus.On(runtime.HookLLMOutput, func(_ context.Context, ev *runtime.HookEvent) error {
-		if s.rec != nil {
-			s.rec.RecordReply(map[string]any{
-				"simTime": ev.SimTimeMS, "agentId": ev.AgentID, "runId": ev.RunID,
-				"model": ev.Model, "reply": ev.Reply,
+		// Matches recorder/register.ts:220-245: llm_output records `kind: "run"` into calls.jsonl.
+		if s.rec != nil && s.rec.Enabled() {
+			purpose := purposeForRun(ev.AgentID, ev.RunID)
+			if ev.RunID != "" {
+				recPurposeMu.Lock()
+				delete(recPurposes, ev.RunID)
+				recPurposeMu.Unlock()
+			}
+			sessionKey := ""
+			if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" {
+				sessionKey = sk
+			} else if ev.AgentID != "" {
+				sessionKey = "agent:" + ev.AgentID + ":brain"
+			}
+			s.rec.RecordCall(map[string]any{
+				"kind":       "run",
+				"simTime":    ev.SimTimeMS,
+				"purpose":    purpose,
+				"agentId":    ev.AgentID,
+				"runId":      ev.RunID,
+				"sessionKey": sessionKey,
+				"provider":   ev.Provider,
+				"model":      ev.Model,
+				"usage": map[string]any{
+					"input":  ev.PromptTok,
+					"output": ev.CompTok,
+				},
 			})
 		}
 		if ev.PromptTok > 0 || ev.CompTok > 0 {
@@ -210,15 +321,40 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return nil
 	})
 	rt.Bus.On(runtime.HookModelCallEnded, func(_ context.Context, ev *runtime.HookEvent) error {
+		callID := ev.RunID
+		if v, ok := ev.Meta["callId"].(string); ok && v != "" {
+			callID = v
+		}
+		var durMS int64
+		if v, ok := ev.Meta["durationMs"].(int64); ok {
+			durMS = v
+		}
+		if s.rec != nil && s.rec.Enabled() {
+			outcome := "ok"
+			if ev.Err != nil {
+				outcome = "error"
+			}
+			sessionKey := ""
+			if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" {
+				sessionKey = sk
+			} else if ev.AgentID != "" {
+				sessionKey = "agent:" + ev.AgentID + ":brain"
+			}
+			s.rec.RecordCall(map[string]any{
+				"kind":       "call",
+				"simTime":    ev.SimTimeMS,
+				"purpose":    purposeForRun(ev.AgentID, ev.RunID),
+				"agentId":    ev.AgentID,
+				"runId":      ev.RunID,
+				"callId":     callID,
+				"sessionKey": sessionKey,
+				"provider":   ev.Provider,
+				"model":      ev.Model,
+				"outcome":    outcome,
+				"durationMs": durMS,
+			})
+		}
 		if s.limiter != nil && ev.RunID != "" {
-			callID := ev.RunID
-			if v, ok := ev.Meta["callId"].(string); ok && v != "" {
-				callID = v
-			}
-			var durMS int64
-			if v, ok := ev.Meta["durationMs"].(int64); ok {
-				durMS = v
-			}
 			s.limiter.OnModelEnd(ev.RunID, callID, durMS)
 		}
 		if s.perception != nil {
@@ -229,7 +365,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if ev.Err != nil {
 				errMsg = ev.Err.Error()
 			}
-			s.perception.NoteRunOutcome(ev.AgentID, ev.RunID, ev.Err == nil, errMsg, ev.Provider)
+			s.perception.NoteRunOutcomeWithProfiles(ev.AgentID, ev.RunID, ev.Err == nil, errMsg, ev.Provider, s.providerPause().Snapshot(), time.Now().UnixMilli())
 		}
 		// Match providers/pause.ts + ClockHoldSchema (`packages/client/src/index.ts:534-540`):
 		// auto-pause the world when credit is exhausted or key is rejected, respecting `provider_pause_on_problem`.
@@ -246,9 +382,11 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						prov = "custom"
 					}
 					nowWall := time.Now().UnixMilli()
-					if snap, err := s.clk.SetHold(clock.Hold{Provider: prov, Problem: reason, At: nowWall}); err == nil && snap != nil {
-						s.world.SyncFromClock(false, 0, float64(snap.SimTime)/1000.0)
-						s.world.Broadcast("clock.hold", nil, map[string]any{"provider": prov, "problem": reason, "at": nowWall, "message": msg})
+					if prob := s.providerPause().RecordFailure(prov, reason, nowWall); prob != "" {
+						if snap, err := s.clk.SetHold(clock.Hold{Provider: prov, Problem: prob, At: nowWall}); err == nil && snap != nil {
+							s.world.SyncFromClock(false, 0, float64(snap.SimTime)/1000.0)
+							s.world.Broadcast("clock.hold", nil, map[string]any{"provider": prov, "problem": prob, "at": nowWall, "message": msg})
+						}
 					}
 				}
 			}
@@ -278,8 +416,42 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			// Match perception/register.ts: failed/errored turns must NOT mark stimuli as read.
 			s.perception.Ended(ev.AgentID, ev.RunID, ev.Cancel || ev.Err != nil)
 		}
+		steps, _ := ev.Meta["brainSteps"].([]perception.BrainStep)
+		thinking, _ := ev.Meta["thinking"].(string)
 		if ev.AgentID != "" {
 			s.ensureSleepService().RunEnded(ev.AgentID)
+			// Persist or clear closing call with real toolResult rows so `acted` matches (`perception/closings.ts`).
+			if ev.RunID != "" {
+				if ev.Err == nil && (strings.TrimSpace(ev.Reply) != "" || len(steps) > 0) {
+					nowWall := time.Now().UnixMilli()
+					rows := make([]perception.TranscriptRow, 0, 2+len(steps)*2)
+					rows = append(rows, perception.TranscriptRow{
+						EntryID: ev.RunID + ":u", Role: "user", Content: ev.Prompt, TS: ev.SimTimeMS, RunID: ev.RunID,
+					})
+					if len(steps) > 0 {
+						blocks := make([]map[string]any, 0, len(steps))
+						for _, stp := range steps {
+							blocks = append(blocks, map[string]any{"type": "toolCall", "id": stp.ID, "name": stp.Name, "arguments": stp.Input})
+						}
+						rows = append(rows, perception.TranscriptRow{
+							EntryID: ev.RunID + ":a0", Role: "assistant", Content: blocks, TS: nowWall, RunID: ev.RunID, Prov: ev.Provider, Model: ev.Model,
+						})
+						for _, stp := range steps {
+							rows = append(rows, perception.TranscriptRow{
+								EntryID: ev.RunID + ":tr:" + stp.ID, Role: "toolResult", Content: stp.Result, IsError: stp.IsError, TS: nowWall, RunID: ev.RunID,
+							})
+						}
+					}
+					if strings.TrimSpace(ev.Reply) != "" {
+						rows = append(rows, perception.TranscriptRow{
+							EntryID: ev.RunID + ":a", Role: "assistant", Content: ev.Reply, TS: nowWall, RunID: ev.RunID, Prov: ev.Provider, Model: ev.Model,
+						})
+					}
+					s.closingsStore().Record(ev.AgentID, ev.RunID, perception.ClosingCall(ev.RunID, rows))
+				} else if ev.Err != nil {
+					s.closingsStore().Record(ev.AgentID, ev.RunID, nil)
+				}
+			}
 			s.world.Broadcast("status", []string{ev.AgentID}, map[string]any{"id": ev.AgentID})
 		}
 		if ev.Err == nil && strings.TrimSpace(ev.Reply) != "" {
@@ -294,7 +466,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				reason = ev.Err.Error()
 				errMsg = ev.Err.Error()
 			}
-			if reason != "" || ev.PromptTok > 0 || ev.CompTok > 0 {
+			if reason != "" || len(steps) > 0 || ev.PromptTok > 0 || ev.CompTok > 0 {
 				s.traces.Add(perception.BrainTrace{
 					AgentID:   ev.AgentID,
 					RunID:     ev.RunID,
@@ -302,6 +474,8 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					Choice:    choice,
 					Reason:    reason,
 					Prompt:    ev.Prompt,
+					Thinking:  thinking,
+					ToolCalls: steps,
 					Provider:  ev.Provider,
 					Model:     ev.Model,
 					InputTok:  ev.PromptTok,
@@ -360,37 +534,50 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		}
 		return nil
 	})
-	rt.Bus.On(runtime.HookGatewayStart, func(_ context.Context, _ *runtime.HookEvent) error {
-		// Matches gateway_start listeners across perception, taskman, location, and context settings.
+	rt.Bus.On(runtime.HookGatewayStart, func(ctx context.Context, _ *runtime.HookEvent) error {
+		// Matches gateway_start listeners across perception, taskman, location, models, and context settings.
+		s.startSharedWorldWatcher()
 		s.ensureFullMap()
 		s.syncAllTaskWakes()
+		go s.ensureStartingModels(ctx)
+		go func() {
+			if wd := s.worldRootDir(); wd != "" {
+				if git, ok := world.FindGit(""); ok {
+					if _, err := os.Stat(filepath.Join(wd, ".git")); err == nil {
+						_, _ = world.AutosaveStart(git, wd, "kazusa-go")
+					}
+				}
+			}
+		}()
 		if s.slots != nil {
-			var cs struct {
-				MaxConcurrentBrains int  `json:"maxConcurrentBrains"`
-				AnswerPlayersFirst  *bool `json:"answerPlayersFirst"`
-			}
-			if s.store.GetWorldJSON("context_settings", &cs) {
-				if cs.MaxConcurrentBrains > 0 {
-					s.slots.ChooseLimit(&cs.MaxConcurrentBrains, perception.DefaultConfig().MaxConcurrentBrains)
-				}
-				if cs.AnswerPlayersFirst != nil {
-					s.slots.ChoosePlayersFirst(cs.AnswerPlayersFirst)
-				}
-			}
+			baseCtx := s.contextBaseSettings()
+			_, _, ov := s.contextSettingsStore().Resolve(baseCtx, "")
+			s.slots.ChooseLimit(ov.MaxConcurrentBrains, baseCtx.MaxConcurrentBrains)
+			s.slots.ChoosePlayersFirst(ov.AnswerPlayersFirst)
 		}
 		return nil
 	})
 	rt.Bus.On(runtime.HookGatewayStop, func(_ context.Context, _ *runtime.HookEvent) error {
-		// Matches clock/register.ts gateway_stop: flush clock anchor & stop wake schedule.
+		// Matches clock/register.ts + recorder/recorder.ts gateway_stop: flush clock anchor, recorder & wake schedule.
+		if s.rec != nil {
+			s.rec.Close()
+		}
 		if s.taskWakes != nil {
 			s.taskWakes.Close()
 		}
 		if s.arrivalWakes != nil {
 			s.arrivalWakes.Close()
 		}
+		s.stopSharedWorldWatcher()
 		if s.clk != nil {
 			_ = s.clk.Close()
 		}
+		s.machStopMu.Lock()
+		if s.machStop != nil {
+			close(s.machStop)
+			s.machStop = nil
+		}
+		s.machStopMu.Unlock()
 		return nil
 	})
 
@@ -412,10 +599,11 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 	rt.RegisterService("kazusa-machine", func(ctx context.Context) error {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
-		// Match `taskman/supervisor.ts:125-130`: initial supervisor tick after 2s settle, then every 60s.
+		// Match `taskman/supervisor.ts:125-130`: initial supervisor tick after 2s settle, then configured interval.
 		initSup := time.NewTimer(2 * time.Second)
 		defer initSup.Stop()
-		supTicker := time.NewTicker(60 * time.Second)
+		supEvery := time.Duration(s.pluginTaskmanConfig().Supervisor.IntervalMS) * time.Millisecond
+		supTicker := time.NewTicker(supEvery)
 		defer supTicker.Stop()
 		for {
 			select {
@@ -437,8 +625,21 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return nil
 	})
 	rt.RegisterService("kazusa-messaging", func(ctx context.Context) error {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
+		var backoff time.Duration
+		var nextEmbedAt time.Time
+		validChunkVec := func(v []float32, expectDim int) bool {
+			if len(v) == 0 || (expectDim > 0 && len(v) != expectDim) {
+				return false
+			}
+			for _, f := range v {
+				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+					return false
+				}
+			}
+			return true
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -450,6 +651,56 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				}
 				if s.msgStore != nil {
 					s.msgStore.CloseQuiet(nowMS)
+					// Drain closed conversation chunks into chunk_vectors with finite/dim check & backoff (`messaging/chunk-index.ts`).
+					if emb := s.activeBatchEmbedder(); emb != nil && time.Now().After(nextEmbedAt) {
+						for drained := 0; drained < 8; drained++ {
+							if ctx.Err() != nil {
+								break
+							}
+							pending := s.msgStore.PendingChunks(emb.Vectors, 32)
+							if len(pending.Texts) == 0 {
+								if pending.Through > 0 {
+									_ = s.msgStore.AddChunkVectors(emb.Vectors, nil, pending.Through)
+								}
+								break
+							}
+							texts := make([]string, len(pending.Texts))
+							for i, it := range pending.Texts {
+								texts[i] = it.Text
+							}
+							vecs, err := emb.Embed(ctx, texts, 30*time.Second)
+							if err != nil || len(vecs) != len(pending.Texts) {
+								if backoff == 0 {
+									backoff = 15 * time.Second
+								} else if backoff < 10*time.Minute {
+									backoff *= 2
+									if backoff > 10*time.Minute {
+										backoff = 10 * time.Minute
+									}
+								}
+								nextEmbedAt = time.Now().Add(backoff)
+								break
+							}
+							dim := 0
+							entries := make([]messaging.ChunkVectorEntry, 0, len(pending.Texts))
+							allValid := true
+							for i, it := range pending.Texts {
+								if dim == 0 {
+									dim = len(vecs[i])
+								}
+								if !validChunkVec(vecs[i], dim) {
+									allValid = false
+									break
+								}
+								entries = append(entries, messaging.ChunkVectorEntry{Hash: it.Hash, Vector: vecs[i]})
+							}
+							if !allValid {
+								break
+							}
+							backoff = 0
+							_ = s.msgStore.AddChunkVectors(emb.Vectors, entries, pending.Through)
+						}
+					}
 				}
 			}
 		}
@@ -553,7 +804,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if !isCastCharacter(id) {
 			return nil, fmt.Errorf("agentId must name a configured character")
 		}
-		cfg := desires.DefaultConfig()
+		cfg := s.pluginDesiresConfig()
 		if s.desiresSvc != nil {
 			cfg = s.desiresSvc.Config
 		}
@@ -570,7 +821,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if !isCastCharacter(id) {
 			return nil, fmt.Errorf("agentId must name a configured character")
 		}
-		cfg := desires.DefaultConfig()
+		cfg := s.pluginDesiresConfig()
 		if s.desiresSvc != nil {
 			cfg = s.desiresSvc.Config
 		}
@@ -991,14 +1242,20 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if s.cont == nil {
 				s.cont = perception.NewContinuations()
 			}
-			limit := perception.DefaultConfig().SystemAgent.MaxContinuations
+			limit := s.pluginPerceptionConfig().SystemAgent.MaxContinuations
 			accepted := s.cont.Request(tc.AgentID, note, limit)
 			if accepted {
 				return "A fresh run starts when this one ends. Finish your turn now.", nil
 			}
 			return "No more runs without the user. Tell them where things stand and that they can say continue.", nil
 		},
-		DelayTask: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+		DelayTask: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			// Match taskman/register.ts: block while clock is paused until running or ctx cancelled.
+			if s.clk != nil && s.clk.Now().Speed <= 0 {
+				if err := clock.UntilRunning(ctx, s.clk, 0); err != nil {
+					return "", err
+				}
+			}
 			mins, hasEst := args["minutesLeft"].(float64)
 			if !hasEst {
 				mins, hasEst = args["minutes"].(float64)
@@ -1012,7 +1269,11 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				Monologue:   monologue,
 				Extra:       args,
 			}, s.taskExecContext(tc.AgentID, tc.SimTimeMS, func(tr taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error) {
-				desireTargets, err := desires.ParseAfterwards(desires.DefaultConfig(), args["afterwards"])
+				dCfg := s.pluginDesiresConfig()
+				if s.desiresSvc != nil {
+					dCfg = s.desiresSvc.Config
+				}
+				desireTargets, err := desires.ParseAfterwards(dCfg, args["afterwards"])
 				if err != nil {
 					return nil, err
 				}
@@ -1101,8 +1362,18 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if err != nil {
 				return "", err
 			}
-			b, _ := json.Marshal(res)
-			return string(b), nil
+			// Match repo-search/register.ts: compact `file:line: text` output with truncation summary.
+			if len(res.Matches) == 0 {
+				return "No matches.", nil
+			}
+			lines := make([]string, 0, len(res.Matches)+1)
+			for _, m := range res.Matches {
+				lines = append(lines, fmt.Sprintf("%s:%d: %s", m.File, m.Line, m.Text))
+			}
+			if res.Total > len(res.Matches) {
+				lines = append(lines, fmt.Sprintf("…and %d more", res.Total-len(res.Matches)))
+			}
+			return strings.Join(lines, "\n"), nil
 		},
 		KnowledgeExplain: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
 			pageID, _ := args["page"].(string)
@@ -1349,8 +1620,30 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if stimulus == "" {
 				stimulus, _ = args["query"].(string)
 			}
-			oym := s.recollectOnYourMind(id, stimulus, "", "", nil, tc.SimTimeMS, 2000)
-			b, _ := json.Marshal(map[string]any{"onYourMind": oym, "ids": []string{}})
+			var here, awaiting []string
+			if rawHere, ok := args["here"].([]any); ok {
+				for _, x := range rawHere {
+					if sx, ok := x.(string); ok && sx != "" {
+						here = append(here, sx)
+					}
+				}
+			}
+			if rawAw, ok := args["awaiting"].([]any); ok {
+				for _, x := range rawAw {
+					if sx, ok := x.(string); ok && sx != "" {
+						awaiting = append(awaiting, sx)
+					}
+				}
+			}
+			maxTok := s.pluginMemoryConfig().MaxTokens
+			if mt, ok := args["maxTokens"].(float64); ok && mt > 0 {
+				maxTok = int(mt)
+			}
+			oym, ids := s.recollectOnYourMindWithIDs(id, stimulus, "", "", here, awaiting, tc.SimTimeMS, maxTok)
+			if ids == nil {
+				ids = []string{}
+			}
+			b, _ := json.Marshal(map[string]any{"onYourMind": oym, "ids": ids})
 			return string(b), nil
 		},
 		MemoryRestore: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
@@ -1374,6 +1667,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			return `{"restored":0}`, nil
 		},
 		RefreshSkills: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
+			core.ClearSkillCaches()
 			var extra []string
 			if s.wikiDir != "" {
 				ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")
@@ -1413,11 +1707,20 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					changedNames = append(changedNames, name)
 				}
 			}
+			goneNames := []string{}
+			for oldName := range prevRevs {
+				if _, still := nextRevs[oldName]; !still {
+					goneNames = append(goneNames, oldName)
+				}
+			}
 			_ = s.store.SetWorldJSON("skills_revisions", nextRevs)
 			sort.Strings(allNames)
 			sort.Strings(sharedNames)
 			sort.Strings(changedNames)
-			b, _ := json.Marshal(map[string]any{"shared": sharedNames, "own": ownNames, "changed": changedNames, "skills": allNames})
+			sort.Strings(goneNames)
+			b, _ := json.Marshal(map[string]any{
+				"shared": sharedNames, "own": ownNames, "changed": changedNames, "gone": goneNames, "skills": allNames,
+			})
 			return string(b), nil
 		},
 		SetState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
@@ -1445,7 +1748,12 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			s.world.Broadcast("stats", []string{targetID}, map[string]any{"characterId": targetID, "record": updated})
 			return fmt.Sprintf("stat %s set for %s", name, targetID), nil
 		},
-		StartTask: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+		StartTask: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+			if s.clk != nil && s.clk.Now().Speed <= 0 {
+				if err := clock.UntilRunning(ctx, s.clk, 0); err != nil {
+					return "", err
+				}
+			}
 			rawKind, _ := args["type"].(string)
 			if strings.TrimSpace(rawKind) == "" {
 				return "", fmt.Errorf("missing required parameter \"type\"")
@@ -1528,7 +1836,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					}
 				}
 				// Extension 2: Desires (`ParseAfterwards` validation in prepare + `AnchorAt`/`StartEffects` commit).
-				desireTargets, err := desires.ParseAfterwards(desires.DefaultConfig(), args["afterwards"])
+				desireTargets, err := desires.ParseAfterwards(s.pluginDesiresConfig(), args["afterwards"])
 				if err != nil {
 					return nil, err
 				}
@@ -1787,7 +2095,7 @@ func normalizeTaskCategory(raw string) taskman.TaskCategory {
 }
 
 func (s *Server) applyTaskDesireEffects(agentID, taskID string, endAtMS, simMS int64, raw any) {
-	cfg := desires.DefaultConfig()
+	cfg := s.pluginDesiresConfig()
 	targets, err := desires.ParseAfterwards(cfg, raw)
 	if err != nil {
 		targets = map[string]string{}
@@ -1799,7 +2107,7 @@ func (s *Server) applyTaskDesireTargets(agentID, taskID string, endAtMS, simMS i
 	if s.store == nil || agentID == "" {
 		return
 	}
-	cfg := desires.DefaultConfig()
+	cfg := s.pluginDesiresConfig()
 	var existing desires.DesireRecord
 	var ptr *desires.DesireRecord
 	if s.store.GetAgentJSON(agentID, "desires", &existing) && existing.AnchorAt > 0 {

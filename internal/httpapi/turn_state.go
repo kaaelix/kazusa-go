@@ -52,7 +52,7 @@ func (s *Server) consoleIDs() core.ConsoleIDs {
 	}
 	member := agent
 	if wr := s.worldRootDir(); wr != "" {
-		if face := core.ReadFace(wr); face != "" {
+		if face := core.ReadFace(wr); face != "" && (face == agent || s.castRosterMap()[face]) {
 			member = face
 		}
 	}
@@ -347,7 +347,7 @@ func (s *Server) onTaskWakeFired(agentID string) {
 		// can call `delay_task` (extending it) or `start_task` (recording priorTask + notes + company).
 		var drec desires.DesireRecord
 		if s.store.GetAgentJSON(agentID, "desires", &drec) && drec.AnchorAt > 0 {
-			settled := desires.AnchorAt(desires.DefaultConfig(), &drec, nowMS)
+			settled := desires.AnchorAt(s.pluginDesiresConfig(), &drec, nowMS)
 			settled.Effects = nil
 			_ = s.store.SetAgentJSON(agentID, "desires", settled)
 		}
@@ -412,11 +412,15 @@ func (s *Server) runIdleSupervisorTick() []string {
 	if s.perception == nil {
 		return nil
 	}
+	tmCfg := s.pluginTaskmanConfig()
+	if !tmCfg.Supervisor.Enabled {
+		return nil
+	}
 	meta := s.loadWorldMeta()
 	chars, _ := s.store.ListCharacters()
 	cast := make([]string, 0, len(chars))
 	for _, c := range chars {
-		if c.ID == meta.SystemAgent || c.Location == "" {
+		if c.ID == meta.SystemAgent {
 			continue
 		}
 		cast = append(cast, c.ID)
@@ -483,7 +487,7 @@ func (s *Server) runIdleSupervisorTick() []string {
 			// Drain dispatches once through perception_wire's deliver callback; never spawn a second concurrent turn.
 			_ = s.perception.Drain(agentID)
 		},
-		MaxAgentsPerTick: 2,
+		MaxAgentsPerTick: tmCfg.Supervisor.MaxAgentsPerTick,
 	})
 }
 
@@ -717,7 +721,7 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 	if cur := s.currentSimMS(); cur > from {
 		from = cur
 	}
-	windowMS := int64(location.DefaultLocationConfig("").PassWindowMinutes * 60_000)
+	windowMS := int64(s.pluginLocationConfig().PassWindowMinutes * 60_000)
 	for _, id := range onstageOrder {
 		if id == who {
 			continue
@@ -815,7 +819,7 @@ func (s *Server) settlePlayerTakeover(id string, atMS int64) {
 	if s.store.GetAgentJSON(id, "desires", &desRec) {
 		desPtr = &desRec
 	}
-	settled := desires.AnchorAt(desires.DefaultConfig(), desPtr, atMS)
+	settled := desires.AnchorAt(s.pluginDesiresConfig(), desPtr, atMS)
 	settled.Effects = nil
 	_ = s.store.SetAgentJSON(id, "desires", settled)
 	if s.world != nil {
@@ -827,7 +831,7 @@ func (s *Server) settlePlayerTakeover(id string, atMS int64) {
 func (s *Server) handBackCharacter(id string, sinceMS, nowMS int64) {
 	var desRec desires.DesireRecord
 	if s.store.GetAgentJSON(id, "desires", &desRec) {
-		resumed := desires.ResumeAfter(desires.DefaultConfig(), desRec, sinceMS, nowMS)
+		resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, sinceMS, nowMS)
 		_ = s.store.SetAgentJSON(id, "desires", resumed)
 	}
 	stage.HandBack(stage.HandBackDeps{
@@ -846,11 +850,23 @@ func (s *Server) handBackCharacter(id string, sinceMS, nowMS int64) {
 						if lm.Timestamp <= afterMS {
 							continue
 						}
+						txt := lm.Text
+						if lm.Picture != nil && strings.TrimSpace(lm.Picture.URL) != "" {
+							if strings.TrimSpace(txt) != "" {
+								txt = "[picture] " + strings.TrimSpace(txt)
+							} else {
+								txt = "[picture]"
+							}
+						} else if lm.Sticker != nil && strings.TrimSpace(lm.Sticker.Name) != "" {
+							if strings.TrimSpace(txt) == "" {
+								txt = "[sticker: " + lm.Sticker.Name + "]"
+							}
+						}
 						out = append(out, stage.PlayedMessage{
 							Sender:    lm.SenderID,
 							ByPlayer:  lm.SenderID == id,
 							Timestamp: lm.Timestamp,
-							Text:      lm.Text,
+							Text:      txt,
 							Audience:  sum.Members,
 						})
 					}
@@ -1052,42 +1068,88 @@ func (s *Server) searchMemoryVectors(queryVec []float32, limit int) []memory.Vec
 	return hits
 }
 
-// judgeLocationFeasibility mirrors `location/judgment.ts`: uses the configured LLM +
-// deterministic `location.DecideJudgment` (`SeededRoll`) to judge ambiguous moves/encounters.
+// judgeLocationFeasibility mirrors `location/judgment.ts`: uses `s.callDecisionQuestions`
+// (or fallback decision LLM) + `pluginLocationConfig()` + deterministic `location.DecideJudgment`.
 func (s *Server) judgeLocationFeasibility(ctx context.Context, charID, from, to, purpose string, simMS int64) location.Judgment {
 	seed := []any{charID, from, to, simMS / 60_000}
-	bURL, key, mdl := s.loadLLMConfig("")
-	if s.llm == nil || bURL == "" || mdl == "" || !decisionCB.Allow(time.Now()) {
-		return location.DecideJudgment(location.LikelihoodUnlikely, location.DefaultLikelihoodProbabilities, seed, "fallback", "no direct route")
+	locCfg := s.pluginLocationConfig()
+	probs := make(map[location.Likelihood]float64, len(location.DefaultLikelihoodProbabilities))
+	for k, v := range location.DefaultLikelihoodProbabilities {
+		probs[k] = v
 	}
-	jctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	for k, v := range locCfg.Likelihood {
+		probs[location.Likelihood(k)] = v
+	}
+	fallbackWord := location.LikelihoodUnlikely
+	if fb := strings.TrimSpace(locCfg.FallbackLikelihood["move"]); fb != "" {
+		fallbackWord = location.Likelihood(fb)
+	} else if fb := strings.TrimSpace(locCfg.FallbackLikelihood["default"]); fb != "" {
+		fallbackWord = location.Likelihood(fb)
+	}
+	timeout := time.Duration(locCfg.JudgmentTimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	bURL, key, mdl := s.loadDecisionLLMConfig()
+	if !decisionCB.Allow(time.Now()) {
+		return location.DecideJudgment(fallbackWord, probs, seed, "fallback", "decision breaker open")
+	}
+	jctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	judgeSys := "Judge how likely this character can reach the destination on foot/transit in-world. Reply ONLY with one label: certain, likely, even, unlikely, or no chance."
 	if rubric := s.skillTextLoader(charID).RubricInstructions("location-judgment"); rubric != "" {
 		judgeSys = rubric + "\n\nReply ONLY with one likelihood label: certain, likely, even, unlikely, or no chance."
 	}
+	stateText := fmt.Sprintf("Character: %s\nFrom: %s\nTo: %s\nPurpose: %s", s.actorName(charID), from, to, purpose)
+	questions := map[string]any{
+		"likelihood": map[string]any{
+			"type":         "choice",
+			"instructions": judgeSys,
+			"criteria": map[string]string{
+				"CERTAIN":   "Easily reachable right now.",
+				"LIKELY":    "Very likely reachable.",
+				"EVEN":      "About even odds.",
+				"UNLIKELY":  "Difficult or restricted access.",
+				"NO_CHANCE": "Impossible right now.",
+			},
+		},
+	}
+	parseWord := func(raw string) location.Likelihood {
+		low := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case strings.Contains(low, "no chance") || strings.Contains(low, "no_chance"):
+			return location.LikelihoodNoChance
+		case strings.Contains(low, "unlikely"):
+			return location.LikelihoodUnlikely
+		case strings.Contains(low, "certain"):
+			return location.LikelihoodCertain
+		case strings.Contains(low, "likely"):
+			return location.LikelihoodLikely
+		case strings.Contains(low, "even"):
+			return location.LikelihoodEven
+		default:
+			return fallbackWord
+		}
+	}
+	if ans, ju, handled, err := s.callDecisionQuestions(jctx, charID, stateText, questions); handled {
+		s.recordDecisionUsage(charID, s.decisionProviderName(), mdl, ju, err != nil)
+		if err != nil {
+			return location.DecideJudgment(fallbackWord, probs, seed, "fallback", err.Error())
+		}
+		ch := jevAnswerChoice(ans, "likelihood")
+		return location.DecideJudgment(parseWord(ch), probs, seed, "model", strings.ToLower(ch))
+	}
+	if s.llm == nil || bURL == "" || mdl == "" {
+		return location.DecideJudgment(fallbackWord, probs, seed, "fallback", "no decision model")
+	}
 	raw, err := s.llm.ChatCompletion(jctx, bURL, key, mdl, []providers.ChatMessage{
 		{Role: "system", Content: judgeSys},
-		{Role: "user", Content: fmt.Sprintf("Character: %s\nFrom: %s\nTo: %s\nPurpose: %s", s.actorName(charID), from, to, purpose)},
+		{Role: "user", Content: stateText},
 	}, 24)
 	if err != nil {
-		return location.DecideJudgment(location.LikelihoodUnlikely, location.DefaultLikelihoodProbabilities, seed, "fallback", err.Error())
+		return location.DecideJudgment(fallbackWord, probs, seed, "fallback", err.Error())
 	}
-	low := strings.ToLower(strings.TrimSpace(raw))
-	word := location.LikelihoodUnlikely
-	switch {
-	case strings.Contains(low, "no chance"):
-		word = location.LikelihoodNoChance
-	case strings.Contains(low, "unlikely"):
-		word = location.LikelihoodUnlikely
-	case strings.Contains(low, "certain"):
-		word = location.LikelihoodCertain
-	case strings.Contains(low, "likely"):
-		word = location.LikelihoodLikely
-	case strings.Contains(low, "even"):
-		word = location.LikelihoodEven
-	}
-	return location.DecideJudgment(word, location.DefaultLikelihoodProbabilities, seed, "model", low)
+	return location.DecideJudgment(parseWord(raw), probs, seed, "model", strings.ToLower(strings.TrimSpace(raw)))
 }
 
 // characterOutfits lists a character's non-usual outfit portraits (sorted) for `stats.StatsOf`.
@@ -1121,7 +1183,7 @@ func (s *Server) characterOutfits(id string) []stats.ChoiceValue {
 // statsCatalogFor returns a character's effective stat catalog (world `shared/stats.json` + their outfits),
 // matching `statsOf(file.read(), { outfits })` in `kazusa-ref/src/stats/register.ts:200-201`.
 func (s *Server) statsCatalogFor(charID string) []stats.StatDef {
-	statsPath := filepath.Join(s.cfg.DataDir, "shared", "stats.json")
+	statsPath := core.SharedDir(s.cfg.DataDir, "stats.json")
 	if s.wikiDir != "" {
 		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
 	}

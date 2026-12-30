@@ -371,14 +371,16 @@ func ClearSkillCaches() {
 }
 
 func stripSkillFrontmatter(raw string) string {
-	body := raw
-	if strings.HasPrefix(body, "---\n") {
-		if idx := strings.Index(body[4:], "\n---"); idx >= 0 {
-			body = strings.TrimPrefix(body[4+idx+4:], "\n")
+	body := strings.TrimPrefix(raw, "\uFEFF")
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
+	if strings.HasPrefix(norm, "---\n") {
+		rest := norm[4:]
+		end := strings.Index(rest, "\n---")
+		if dot := strings.Index(rest, "\n..."); dot >= 0 && (end < 0 || dot < end) {
+			end = dot
 		}
-	} else if strings.HasPrefix(body, "---\r\n") {
-		if idx := strings.Index(body[5:], "\r\n---"); idx >= 0 {
-			body = strings.TrimPrefix(body[5+idx+5:], "\r\n")
+		if end >= 0 {
+			body = strings.TrimPrefix(rest[end+4:], "\n")
 		}
 	}
 	return strings.TrimSpace(body)
@@ -434,7 +436,8 @@ func (st SkillText) LoadBody(skill string) (string, bool) {
 	}
 	for _, root := range st.CandidateRoots() {
 		if e, ok := readCachedSkillFile(filepath.Join(root, skill, "SKILL.md")); ok {
-			return e.body, e.body != ""
+			body := UnwrapLines(e.body)
+			return body, body != ""
 		}
 	}
 	return "", false

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/f1yingbanana/kazusa-go/internal/editor"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 )
 
@@ -22,16 +23,19 @@ type LocPos struct {
 }
 
 type PlayAsDeps struct {
-	OperatorID  string
-	WorldWiki   string
-	OwnWikis    func() []string
-	IsAgent     func(id string) bool
-	Stats       map[string]StatToward
-	Locations   map[string]LocPos
-	Familiarity map[string]memory.FamiliarityRecord
-	OldChats    func() int
-	Playing     func() string
-	Play        func(id string) error
+	OperatorID      string
+	WorldWiki       string
+	OwnWikis        func() []string
+	IsAgent         func(id string) bool
+	Stats           map[string]StatToward
+	Locations       map[string]LocPos
+	Familiarity     map[string]memory.FamiliarityRecord
+	SaveStats       func(agentID string, toward StatToward) error
+	SaveLocation    func(agentID string, pos LocPos) error
+	SaveFamiliarity func(agentID string, rec memory.FamiliarityRecord) error
+	OldChats        func() int
+	Playing         func() string
+	Play            func(id string) error
 }
 
 // CharacterOf finds the character page corresponding to `operator` (user:<x>),
@@ -98,8 +102,9 @@ func rewriteWikis(roots []string, oldID, newID string) int {
 			next = claimRe.ReplaceAllString(next, "")
 			next = linkRe.ReplaceAllString(next, "[["+newID+"$1")
 			if next != orig {
-				_ = os.WriteFile(p, []byte(next), 0o644)
-				changed++
+				if err := editor.WriteWhole(p, []byte(next)); err == nil {
+					changed++
+				}
 			}
 			return nil
 		})
@@ -120,7 +125,7 @@ func PlayAsMigration(deps PlayAsDeps) Migration {
 			var done []string
 
 			held := 0
-			for _, toward := range deps.Stats {
+			for agentID, toward := range deps.Stats {
 				oldMap, ok := toward[old]
 				if !ok {
 					continue
@@ -134,6 +139,11 @@ func PlayAsMigration(deps PlayAsDeps) Migration {
 				}
 				delete(toward, old)
 				toward[id] = merged
+				if deps.SaveStats != nil {
+					if err := deps.SaveStats(agentID, toward); err != nil {
+						return "", err
+					}
+				}
 				held++
 			}
 			if held > 0 {
@@ -144,12 +154,17 @@ func PlayAsMigration(deps PlayAsDeps) Migration {
 			if hadWhere {
 				if _, exists := deps.Locations[id]; !exists {
 					deps.Locations[id] = where
+					if deps.SaveLocation != nil {
+						if err := deps.SaveLocation(id, where); err != nil {
+							return "", err
+						}
+					}
 					done = append(done, "where they were")
 				}
 			}
 
 			familiar := 0
-			for _, rec := range deps.Familiarity {
+			for agentID, rec := range deps.Familiarity {
 				uses, ok := rec[old]
 				if !ok {
 					continue
@@ -159,6 +174,11 @@ func PlayAsMigration(deps PlayAsDeps) Migration {
 					rec[id] = mergeUses(existing, uses)
 				} else {
 					rec[id] = uses
+				}
+				if deps.SaveFamiliarity != nil {
+					if err := deps.SaveFamiliarity(agentID, rec); err != nil {
+						return "", err
+					}
 				}
 				familiar++
 			}

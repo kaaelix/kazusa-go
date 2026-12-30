@@ -519,13 +519,18 @@ func (mi *MemoryIndex) Spell(text string) SpelledQuery {
 	return mi.speller.Spell(text, SearchWords(text))
 }
 
-// Search executes typo-tolerant weighted BM25 search over world + personal scope.
+// Search executes typo-tolerant weighted BM25 search over world + personal scope with generation-keyed memoization.
 func (mi *MemoryIndex) Search(agentID, text string, limit int) []SearchHit {
 	if limit <= 0 {
 		limit = 200
 	}
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
+	pScope := PersonalScope(agentID)
+	memoKey := fmt.Sprintf("S:%d:%d:%s:%d:%s", mi.scopeGen[WorldScope], mi.scopeGen[pScope], agentID, limit, text)
+	if hit, ok := mi.memo[memoKey].([]SearchHit); ok {
+		return append([]SearchHit(nil), hit...)
+	}
 	sq := mi.speller.Spell(text, SearchWords(text))
 	if len(sq.Tiers) == 0 {
 		return nil
@@ -541,7 +546,6 @@ func (mi *MemoryIndex) Search(agentID, text string, limit int) []SearchHit {
 		rank   float64
 	}
 	var weighted []WeightedRows[ftsRow]
-	pScope := PersonalScope(agentID)
 	for _, tier := range sq.Tiers {
 		rows, err := mi.db.Query(
 			`SELECT rowid, scope, page, layer, date, news, text, bm25(chunks) FROM chunks WHERE chunks MATCH ? AND scope IN (?, ?) ORDER BY bm25(chunks) LIMIT ?`,
@@ -576,6 +580,10 @@ func (mi *MemoryIndex) Search(agentID, text string, limit int) []SearchHit {
 			News:   m.Row.news == 1,
 		}
 	}
+	if len(mi.memo) >= MemoLimit {
+		mi.memo = map[string]any{}
+	}
+	mi.memo[memoKey] = append([]SearchHit(nil), out...)
 	return out
 }
 
@@ -590,6 +598,16 @@ func (mi *MemoryIndex) WordsMatched(agentID, text string, pageIDs []string) map[
 	}
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
+	pScope := PersonalScope(agentID)
+	sortedIDs := append([]string(nil), pageIDs...)
+	sort.Strings(sortedIDs)
+	memoKey := fmt.Sprintf("W:%d:%d:%s:%s:%s", mi.scopeGen[WorldScope], mi.scopeGen[pScope], agentID, text, strings.Join(sortedIDs, ","))
+	if cached, ok := mi.memo[memoKey].(map[string]int); ok {
+		for k, v := range cached {
+			counts[k] = v
+		}
+		return counts
+	}
 	sq := mi.speller.Spell(text, SearchWords(text))
 	ph := make([]string, len(pageIDs))
 	baseArgs := make([]any, 0, 3+len(pageIDs))
@@ -620,6 +638,14 @@ func (mi *MemoryIndex) WordsMatched(agentID, text string, pageIDs []string) map[
 		}
 		_ = rows.Close()
 	}
+	if len(mi.memo) >= MemoLimit {
+		mi.memo = map[string]any{}
+	}
+	cp := make(map[string]int, len(counts))
+	for k, v := range counts {
+		cp[k] = v
+	}
+	mi.memo[memoKey] = cp
 	return counts
 }
 
@@ -649,29 +675,40 @@ func (mi *MemoryIndex) UseVectors(model string) {
 	if model == "" {
 		return
 	}
-	load := func(db *sql.DB) {
+	load := func(db *sql.DB, strictUniform bool) {
 		rows, err := db.Query(`SELECT hash, vector FROM vectors WHERE model = ?`, model)
 		if err != nil {
 			return
 		}
 		defer rows.Close()
+		tmp := make(map[string][]float32)
+		dim := 0
 		for rows.Next() {
 			var h string
 			var blob []byte
 			if err := rows.Scan(&h, &blob); err == nil {
-				if v, ok := decodeFloat32s(blob); ok {
-					mi.vectorByHash[h] = Unit(v, false)
+				if v, ok := decodeFloat32s(blob); ok && len(v) > 0 {
+					if dim == 0 {
+						dim = len(v)
+					} else if strictUniform && len(v) != dim {
+						// Uniform-dimension all-or-none validation for shared shipped vector DBs (`memory/index.ts`).
+						return
+					}
+					tmp[h] = Unit(v, false)
 				}
 			}
+		}
+		for h, v := range tmp {
+			mi.vectorByHash[h] = v
 		}
 	}
 	if mi.opts.SharedVectorsPath != "" {
 		if sdb, err := sql.Open("sqlite", "file:"+mi.opts.SharedVectorsPath+"?mode=ro"); err == nil {
-			load(sdb)
+			load(sdb, true)
 			_ = sdb.Close()
 		}
 	}
-	load(mi.vectorsDB)
+	load(mi.vectorsDB, false)
 }
 
 func (mi *MemoryIndex) VectorsModel() string {
@@ -715,6 +752,11 @@ func (mi *MemoryIndex) EmbeddingProgress() EmbeddingProgress {
 
 // Unembedded returns chunk texts in `scopes` lacking vectors for the active model.
 func (mi *MemoryIndex) Unembedded(scopes []string) []string {
+	return mi.UnembeddedLimit(scopes, 0)
+}
+
+// UnembeddedLimit returns up to `limit` (<=0 means all) chunk texts lacking vectors.
+func (mi *MemoryIndex) UnembeddedLimit(scopes []string, limit int) []string {
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
 	seen := map[string]bool{}
@@ -725,6 +767,9 @@ func (mi *MemoryIndex) Unembedded(scopes []string) []string {
 				if _, ok := mi.vectorByHash[textHashHex(ch.Text)]; !ok && !seen[ch.Text] {
 					seen[ch.Text] = true
 					out = append(out, ch.Text)
+					if limit > 0 && len(out) >= limit {
+						return out
+					}
 				}
 			}
 		}

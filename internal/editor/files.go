@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/google/uuid"
 )
 
@@ -92,6 +93,7 @@ func WriteTextOver(file, text string, base *string) (EditedText, error) {
 	if err := WriteWhole(file, []byte(whole)); err != nil {
 		return EditedText{}, err
 	}
+	recorder.NoteWrite(file, whole)
 	return ReadText(file), nil
 }
 

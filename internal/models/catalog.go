@@ -43,7 +43,7 @@ type ModelOption struct {
 	UnavailableReason string           `json:"unavailableReason,omitempty"`
 	ContextWindow     int              `json:"contextWindow,omitempty"`
 	Reasoning         bool             `json:"reasoning,omitempty"`
-	ThinkingLevels    []ThinkingOption `json:"thinkingLevels,omitempty"`
+	ThinkingLevels    []ThinkingOption `json:"thinkingLevels"`
 	ThinkingDefault   string           `json:"thinkingDefault,omitempty"`
 }
 
@@ -61,7 +61,7 @@ var validThinkingLevels = map[string]bool{
 }
 
 func filterThinkingOptions(levels []ThinkingOption) []ThinkingOption {
-	var out []ThinkingOption
+	out := make([]ThinkingOption, 0, len(levels))
 	for _, l := range levels {
 		if validThinkingLevels[l.ID] {
 			out = append(out, l)

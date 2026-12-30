@@ -316,3 +316,45 @@ func RemovePlacePages(wikiDir string, workspaces []string, id, file, cwd string,
 	})
 	return parent, changed, err
 }
+
+// UnlinkPage scrubs incoming `[[id]]` links across world and personal wikis when a non-place page is deleted
+// (`unlinkPage` in kazusa-ref `location/pages.ts`).
+func UnlinkPage(wikiDir string, workspaces []string, id, name string, aliases []string, cwd string) ([]string, error) {
+	wikis := make([]string, 0, len(workspaces)+1)
+	if wikiDir != "" {
+		wikis = append(wikis, wikiDir)
+	}
+	for _, ws := range workspaces {
+		if ws != "" {
+			wikis = append(wikis, filepath.Join(ws, "wiki"))
+		}
+	}
+	seen := make(map[string]bool)
+	var changed []string
+	for _, wiki := range wikis {
+		files := markdownUnder(wiki)
+		hasSameID := false
+		for _, f := range files {
+			if filepath.Base(f) == id+".md" {
+				hasSameID = true
+				break
+			}
+		}
+		if hasSameID {
+			continue
+		}
+		edits, err := rewriteAllPages(files, cwd, func(s, _ string) string {
+			return WithoutLinks(s, id, name, aliases)
+		})
+		if err != nil {
+			return changed, err
+		}
+		for _, e := range edits {
+			if !seen[e.Path] {
+				seen[e.Path] = true
+				changed = append(changed, e.Path)
+			}
+		}
+	}
+	return changed, nil
+}

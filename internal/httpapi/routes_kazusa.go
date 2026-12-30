@@ -91,10 +91,24 @@ func (s *Server) handleStageSet(w http.ResponseWriter, r *http.Request) {
 		if s.perception != nil {
 			s.perception.ForgetForeseen(body.ID)
 		}
-	} else if !prev.Onstage && prev.SinceMS > 0 {
-		var desRec desires.DesireRecord
-		if s.store.GetAgentJSON(body.ID, "desires", &desRec) {
-			_ = s.store.SetAgentJSON(body.ID, "desires", desires.ResumeAfter(desires.DefaultConfig(), desRec, prev.SinceMS, simMS))
+	} else if !prev.Onstage {
+		if prev.SinceMS > 0 {
+			var desRec desires.DesireRecord
+			if s.store.GetAgentJSON(body.ID, "desires", &desRec) {
+				dCfg := s.pluginDesiresConfig()
+				if s.desiresSvc != nil {
+					dCfg = s.desiresSvc.Config
+				}
+				resumed := desires.ResumeAfter(dCfg, desRec, prev.SinceMS, simMS)
+				_ = s.store.SetAgentJSON(body.ID, "desires", resumed)
+				if s.desiresSvc != nil {
+					s.desiresSvc.Notify(body.ID, resumed)
+				}
+			}
+		}
+		var locRec location.LocationRecord
+		if s.store.GetAgentJSON(body.ID, "location", &locRec) && locRec.PlaceID != "" {
+			s.onLocationMoved(body.ID, locRec, "", simMS)
 		}
 		s.syncAllTaskWakes()
 		if s.perception != nil {

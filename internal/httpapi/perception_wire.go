@@ -58,6 +58,7 @@ func (a msgSpeechAdapter) PeerTyping(agentID, sessionKey string) bool {
 
 type msgConvAdapter struct {
 	svc *messaging.Service
+	srv *Server
 }
 
 func (a msgConvAdapter) TuneOut(agentID, conversation string) bool {
@@ -69,6 +70,12 @@ func (a msgConvAdapter) TuneOut(agentID, conversation string) bool {
 		sk = "agent:" + agentID + ":" + conversation
 	}
 	_, ok := a.svc.TuneOut(agentID, sk)
+	if ok && a.srv != nil && a.srv.ledger != nil {
+		_ = a.srv.ledger.Append(agentID, "tasks", "Tuned out of "+conversation, a.srv.currentSimMS(), "chat.members_changed", map[string]any{
+			"chatId":   conversation,
+			"tunedOut": conversation,
+		})
+	}
 	return ok
 }
 
@@ -82,7 +89,7 @@ func (s *Server) initPerceptionWiring() {
 	p := s.perception
 	if s.msgSvc != nil {
 		p.AttachSpeech(msgSpeechAdapter{svc: s.msgSvc})
-		p.AttachConversations(msgConvAdapter{svc: s.msgSvc})
+		p.AttachConversations(msgConvAdapter{svc: s.msgSvc, srv: s})
 		p.OnRead(func(agentID string, keys, sessionKeys []string) {
 			s.msgSvc.MarkRead(agentID, keys, sessionKeys)
 		})
@@ -403,11 +410,19 @@ func (s *Server) initPerceptionWiring() {
 
 // judgeSightingNotice mirrors `location/judgment.ts:62-138` (`location-judgment` `notice` rubric + `SeededRoll`).
 func (s *Server) judgeSightingNotice(observerID string, others []string, placeID, moment string, talkingTogether bool, simMS int64) bool {
+	seed := []any{observerID, placeID, moment, strings.Join(others, ","), simMS / 60_000}
+	cfg := s.pluginLocationConfig()
+	fbWord := location.Likelihood(cfg.FallbackLikelihood["notice"])
+	if fbWord == "" {
+		fbWord = location.LikelihoodUnlikely
+	}
+	fallbackRoll := func(note string) bool {
+		return location.DecideJudgment(fbWord, location.DefaultLikelihoodProbabilities, seed, "fallback", note).Happens
+	}
 	bURL, key, mdl := s.loadDecisionLLMConfig()
 	if bURL == "" || mdl == "" || !decisionCB.Allow(time.Now()) {
-		return true
+		return fallbackRoll("decision unavailable")
 	}
-	seed := []any{observerID, placeID, moment, strings.Join(others, ","), simMS / 60_000}
 	var wm *memory.WorldModel
 	var personal map[string]markdown.Page
 	if mi := s.ensureFullMemoryIndex(); mi != nil {
@@ -436,11 +451,8 @@ func (s *Server) judgeSightingNotice(observerID string, others []string, placeID
 	if rubric == "" {
 		rubric = "Judge how likely the observer notices the other person(s) here in this moment."
 	}
-	jctx, cancel := context.WithTimeout(context.Background(), time.Duration(location.DefaultLocationConfig("").JudgmentTimeoutMS)*time.Millisecond)
+	jctx, cancel := context.WithTimeout(context.Background(), time.Duration(cfg.JudgmentTimeoutMS)*time.Millisecond)
 	defer cancel()
-	fallbackRoll := func(note string) bool {
-		return location.DecideJudgment(location.LikelihoodUnlikely, location.DefaultLikelihoodProbabilities, seed, "fallback", note).Happens
-	}
 	word := location.LikelihoodUnlikely
 	if ans, ju, handled, err := s.callDecisionQuestions(jctx, observerID, string(stateBytes), map[string]any{
 		"notice": map[string]any{
@@ -523,8 +535,48 @@ func (s *Server) evaluatePerceptionDecision(ctx context.Context, req perception.
 	payload, counts, _ := s.buildFullDecisionContext(req.AgentID, chatID, firstSender, firstName, firstText, s.currentSimMS(), hasTask, curTask)
 	pb, _ := json.Marshal(payload)
 	asleep := req.ActiveTask != nil && req.ActiveTask.Type == string(taskman.CatSleeping)
-	dctx, cancel := context.WithTimeout(ctx, time.Duration(perception.DefaultConfig().DecisionTimeoutMS)*time.Millisecond)
+	dctx, cancel := context.WithTimeout(ctx, time.Duration(s.pluginPerceptionConfig().DecisionTimeoutMS)*time.Millisecond)
 	defer cancel()
+
+	habit := perception.HabitOrdinary
+	weights := perception.DefaultReplyWeights()
+	again := perception.DefaultAgainConfig()
+	pr := s.loadPerceptionRubric(req.AgentID)
+	if pr != nil {
+		habit, weights, again = pr.Habit, pr.Weights, pr.Again
+	}
+	counts.Asleep = asleep
+
+	// Prefer dedicated decision API route (`decisions.Call`) before chat-LLM JSON fallback.
+	evalQuestions := map[string]any{
+		"need":  map[string]any{"type": "choice", "instructions": "How much does the new text need from them?", "criteria": map[string]string{"NOTHING": "Closing/ack/repeat.", "TALK": "Casual remark.", "ASK": "Question/request.", "STUCK": "Urgent."}},
+		"pull":  map[string]any{"type": "choice", "instructions": "Who is the sender?", "criteria": map[string]string{"NONE": "Stranger.", "SOME": "Acquaintance.", "FRIEND": "Friend.", "COMPELS": "Someone they drop things for."}},
+		"free":  map[string]any{"type": "choice", "instructions": "Could they use a phone?", "criteria": map[string]string{"NO": "Busy/asleep.", "PEEK": "Can sneak a look.", "YES": "Free."}},
+		"spark": map[string]any{"type": "choice", "instructions": "Does it touch something they care about?", "criteria": map[string]string{"NO": "Nothing special.", "SOME": "Liked topic.", "STRONG": "Great love/fear/sore spot."}},
+	}
+	if ansMap, ju, handled, jerr := s.callDecisionQuestions(dctx, req.AgentID, string(pb), evalQuestions); handled {
+		s.recordDecisionUsage(req.AgentID, s.decisionProviderName(), mdl, ju, jerr != nil)
+		if jerr != nil {
+			return perception.DecisionResult{OK: false, Reason: jerr.Error()}
+		}
+		ans := make(map[string]perception.DecisionAnswer, len(ansMap))
+		for k := range ansMap {
+			if c := jevAnswerChoice(ansMap, k); c != "" {
+				ans[k] = perception.DecisionAnswer{Type: "choice", Choice: c}
+			}
+		}
+		return perception.DecisionResult{
+			OK:      true,
+			Answers: ans,
+			Reply: &perception.ReplyFacts{
+				Habit:   habit,
+				Weights: weights,
+				Again:   again,
+				Counts:  counts,
+			},
+		}
+	}
+
 	raw, err := s.llm.ChatCompletion(dctx, bURL, key, mdl, []providers.ChatMessage{
 		{
 			Role: "system",
@@ -547,13 +599,6 @@ func (s *Server) evaluatePerceptionDecision(ctx context.Context, req perception.
 	for k, v := range parsed {
 		ans[k] = perception.DecisionAnswer{Type: "choice", Choice: strings.ToUpper(strings.TrimSpace(v))}
 	}
-	habit := perception.HabitOrdinary
-	weights := perception.DefaultReplyWeights()
-	again := perception.DefaultAgainConfig()
-	if pr := s.loadPerceptionRubric(req.AgentID); pr != nil {
-		habit, weights, again = pr.Habit, pr.Weights, pr.Again
-	}
-	counts.Asleep = asleep
 	return perception.DecisionResult{
 		OK:      true,
 		Answers: ans,

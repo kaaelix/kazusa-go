@@ -110,6 +110,9 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 				worldObj["visitorNote"] = pkg.Kazusa.VisitorNote
 			}
 		}
+		if upd := world.AvailableUpdate(wr); upd != nil {
+			worldObj["update"] = upd
+		}
 	}
 	// Match clock/http.ts:105-134: owner receives `world.console`; both owner and playing collaborators receive `consoleFace`.
 	var player any

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/skills"
 	"github.com/f1yingbanana/kazusa-go/internal/world"
@@ -77,6 +79,7 @@ func (s *Server) executeSaveAction(op, name, ref string, beforeUpdate bool) (map
 		if err := world.DeleteSave(git, worldDir, ref); err != nil {
 			return nil, http.StatusConflict, err
 		}
+		go func() { _, _, _ = world.FreeReplacedSaves(context.Background(), git, worldDir) }()
 		return map[string]any{}, http.StatusOK, nil
 
 	case "save":
@@ -136,6 +139,7 @@ func (s *Server) executeSaveAction(op, name, ref string, beforeUpdate bool) (map
 		req.Ref = targetRef
 		req.At = time.Now().UnixMilli()
 		_ = world.WriteSaveRequest(worldDir, req)
+		go func() { _, _, _ = world.FreeReplacedSaves(context.Background(), git, worldDir) }()
 		return map[string]any{"request": req}, http.StatusOK, nil
 
 	case "load":
@@ -153,7 +157,38 @@ func (s *Server) executeSaveAction(op, name, ref string, beforeUpdate bool) (map
 		req.At = time.Now().UnixMilli()
 		_ = world.WriteSaveRequest(worldDir, req)
 
-		warnings, lerr := world.LoadGameWithDataDir(git, worldDir, s.cfg.DataDir, ref)
+		// Atomically checkpoint, close, swap on disk, and reopen ALL live SQLite DBs in fixed lock order
+		// (`kazusa.sqlite`, `messaging_v4.sqlite`, `decisions.sqlite`, `messages.sqlite`, `memory_index.sqlite`)
+		// so no open handle retains a stale pre-rename inode (`world/saves.ts`).
+		var warnings []string
+		var lerr error
+		runRestore := func() error {
+			warnings, lerr = world.LoadGameWithDataDir(git, worldDir, s.cfg.DataDir, ref)
+			return lerr
+		}
+		if s.memIndex != nil {
+			prev := runRestore
+			runRestore = func() error { return s.memIndex.ReplaceOnDisk(prev) }
+		}
+		if s.msgDB != nil {
+			prev := runRestore
+			runRestore = func() error { return s.msgDB.ReplaceOnDisk(prev) }
+		}
+		if s.decDB != nil {
+			prev := runRestore
+			runRestore = func() error { return s.decDB.ReplaceOnDisk(prev) }
+		}
+		if s.msgStore != nil {
+			prev := runRestore
+			runRestore = func() error { return s.msgStore.ReplaceOnDisk(prev) }
+		}
+		if s.store != nil {
+			prev := runRestore
+			runRestore = func() error { return s.store.ReplaceOnDisk(prev) }
+		}
+		if rerr := runRestore(); lerr == nil && rerr != nil {
+			warnings = append(warnings, "Reopen SQLite warning: "+rerr.Error())
+		}
 		if lerr != nil {
 			req.Phase = "failed"
 			req.Error = lerr.Error()
@@ -161,9 +196,24 @@ func (s *Server) executeSaveAction(op, name, ref string, beforeUpdate bool) (map
 			_ = world.WriteSaveRequest(worldDir, req)
 			return nil, http.StatusConflict, lerr
 		}
+		// Reset cached store views & resync clock from restored DB.
+		s.modelSelMu.Lock()
+		s.modelSel = nil
+		s.modelSelMu.Unlock()
+		s.ctxSettingsMu.Lock()
+		s.ctxSettings = nil
+		s.ctxSettingsMu.Unlock()
+		if s.clk != nil {
+			_ = s.clk.Init()
+			snap := s.clk.Now()
+			s.world.SyncFromClock(snap.Speed > 0, snap.Speed, float64(snap.SimTime)/1000.0)
+		}
 		s.invalidateFullMap()
 		invalidatePlacesCache()
 		s.invalidateFullMemoryIndex()
+		if s.world != nil {
+			s.world.Broadcast("reload", nil, nil)
+		}
 
 		req.Phase = "done"
 		req.Warnings = warnings
@@ -250,6 +300,7 @@ func (s *Server) startSkillsWatcher() {
 		return
 	}
 	skills.WatchSkills(roots, func() {
+		core.ClearSkillCaches()
 		var extra []string
 		if s.wikiDir != "" {
 			ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")

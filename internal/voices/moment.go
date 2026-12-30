@@ -152,7 +152,7 @@ func (m *MomentTracker) Offered(agentID string) *VoiceOffer {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	o, ok := m.offers[agentID]
-	if !ok || o == nil || o.used {
+	if !ok || o == nil {
 		return nil
 	}
 	return &VoiceOffer{To: o.to}

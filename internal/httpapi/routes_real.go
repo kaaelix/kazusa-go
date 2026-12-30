@@ -275,6 +275,15 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		if pc != nil {
 			player = pc
 		}
+		// Visitors only watch (`watchesOnly` in `messaging/http.ts`): return empty personal chats immediately.
+		if v, ok := AuthViewerFromContext(r.Context()); ok && v.Role == "visitor" {
+			httphelper.SendJSON(w, http.StatusOK, map[string]any{
+				"operator": operator,
+				"player":   nil,
+				"chats":    []any{},
+			})
+			return
+		}
 		out := make([]any, 0, 8)
 		if s.msgSvc != nil {
 			q := r.URL.Query().Get("query")
@@ -432,7 +441,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			}
 			limit := 50
 			if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
-				if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 100 {
+				if n, err := strconv.Atoi(rawLim); err == nil && n > 0 && n <= 200 {
 					limit = n
 				}
 			}
@@ -1079,9 +1088,13 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				"chat.members_changed": true, "clock.changed": true,
 				"attention.decided": true, "location.noticed": true, "memory.consolidated": true,
 			}
+			meta := s.loadWorldMeta()
 			chars, _ := s.store.ListCharacters()
 			var out []timeline.JournalEvent
 			for _, c := range chars {
+				if meta.SystemAgent != "" && c.ID == meta.SystemAgent {
+					continue
+				}
 				for _, r := range s.ledger.Journal(c.ID) {
 					if !validTimelineKind[r.Kind] {
 						continue
@@ -1127,6 +1140,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					out = append(out, timeline.JournalEvent{
 						SimTime: float64(d.Timestamp),
 						Kind:    "message.sent",
+						ChatID:  d.ChatID,
 						Actors:  actors,
 						Payload: map[string]any{
 							"chatId":     d.ChatID,
@@ -1165,6 +1179,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 						out = append(out, timeline.JournalEvent{
 							SimTime: float64(ts),
 							Kind:    "message.sent",
+							ChatID:  oc.Chat.ID,
 							Actors:  actors,
 							Payload: map[string]any{
 								"chatId":     oc.Chat.ID,
@@ -1250,13 +1265,13 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 	})
 	mux.HandleFunc("POST /kazusa/simulation/settings/save", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Overrides perception.SimulationOverrides `json:"overrides"`
+			Overrides *perception.SimulationOverrides `json:"overrides"`
 		}
-		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil || body.Overrides == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "overrides is required"})
 			return
 		}
-		resp, err := s.simulationSettings().Save(body.Overrides)
+		resp, err := s.simulationSettings().Save(*body.Overrides)
 		if err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
@@ -1300,6 +1315,20 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			}
 			return nil
 		},
+		ClosingsOf: func(agentID string) []perception.Closing {
+			return s.closingsStore().Lookup(agentID)
+		},
+		RunNowOf: func(agentID string) (*perception.BrainRunView, string) {
+			if s.limiter == nil || s.perception == nil {
+				return nil, ""
+			}
+			bs := s.perception.GetBrainState(agentID)
+			if bs.Brain != "waiting" && bs.Brain != "thinking" {
+				return nil, ""
+			}
+			v := s.limiter.BrainRunNow(agentID, bs.Brain)
+			return &v, s.limiter.CurrentBrainRun(agentID)
+		},
 		ReadTranscriptRows: func(agentID string, _ string) []perception.TranscriptRow {
 			if s.traces == nil {
 				return nil
@@ -1331,9 +1360,22 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 						Total:  t.InputTok + t.OutputTok,
 					}
 				}
-				content := t.Reason
+				var content any = t.Reason
 				if t.ErrMsg == "" && t.Choice != "" && t.Choice != "RESPOND" {
 					content = fmt.Sprintf("[%s] %s", t.Choice, t.Reason)
+				}
+				if t.Thinking != "" || len(t.ToolCalls) > 0 {
+					blocks := make([]map[string]any, 0, 2+len(t.ToolCalls))
+					if t.Thinking != "" {
+						blocks = append(blocks, map[string]any{"type": "thinking", "thinking": t.Thinking})
+					}
+					for _, tc := range t.ToolCalls {
+						blocks = append(blocks, map[string]any{"type": "toolCall", "id": tc.ID, "name": tc.Name, "arguments": tc.Input})
+					}
+					if s, ok := content.(string); ok && s != "" {
+						blocks = append(blocks, map[string]any{"type": "text", "text": s})
+					}
+					content = blocks
 				}
 				rows = append(rows, perception.TranscriptRow{
 					EntryID: runID + ":call",
@@ -1347,6 +1389,19 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					IsError: t.ErrMsg != "",
 					Usage:   usage,
 				})
+				for _, tc := range t.ToolCalls {
+					if tc.Result != "" || tc.IsError {
+						rows = append(rows, perception.TranscriptRow{
+							EntryID: runID + ":tr:" + tc.ID,
+							TS:      t.SimTimeMS,
+							RunID:   runID,
+							Role:    "toolResult",
+							CallID:  tc.ID,
+							Content: tc.Result,
+							IsError: tc.IsError,
+						})
+					}
+				}
 			}
 			return rows
 		},

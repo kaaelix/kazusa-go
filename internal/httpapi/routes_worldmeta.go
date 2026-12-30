@@ -1,11 +1,15 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 )
 
 // worldPackageMeta reads metadata from `<worldDir>/package.json` matching kazusa-ref `world/package.ts`.
@@ -172,7 +176,7 @@ func (s *Server) syncWorldDefaults() {
 	_ = s.saveChats(cleaned)
 	chatsMu.Unlock()
 
-	// 3. Deliver Arona's welcome lines once.
+	// 3. Deliver Arona's welcome lines once via msgSvc.Speak (`messaging/welcome.ts`), falling back to legacy store.
 	if len(meta.Welcome) > 0 {
 		var welcomed bool
 		if !s.store.GetWorldJSON("welcome_sent", &welcomed) || !welcomed {
@@ -181,11 +185,37 @@ func (s *Server) syncWorldDefaults() {
 				sysID = "arona"
 			}
 			cid := "direct:" + sysID
-			existing, _ := s.store.RecentMessages(cid, 1)
-			if len(existing) == 0 {
-				for _, line := range meta.Welcome {
-					if strings.TrimSpace(line) != "" {
-						_, _ = s.store.AppendMessage(simSec, cid, sysID, line)
+			var nonEmpty []string
+			for _, line := range meta.Welcome {
+				if t := strings.TrimSpace(line); t != "" {
+					nonEmpty = append(nonEmpty, t)
+				}
+			}
+			if len(nonEmpty) > 0 {
+				if s.msgSvc != nil {
+					userID := meta.UserID
+					if userID == "" {
+						userID = "user:sensei"
+					}
+					if len(s.msgSvc.ListChats(userID, "")) == 0 {
+						bubbles := make([]messaging.SpeechBubble, len(nonEmpty))
+						for i, line := range nonEmpty {
+							bubbles[i] = messaging.SpeechBubble{Text: line}
+						}
+						sk := fmt.Sprintf("agent:%s:chat:direct:%s", sysID, userID)
+						_, _ = s.msgSvc.Speak(context.Background(), sysID, s.actorName(sysID), messaging.SpeechParams{
+							RequestID:  fmt.Sprintf("welcome-%d", time.Now().UnixNano()),
+							SessionKey: sk,
+							Aloud:      false,
+							Messages:   bubbles,
+						}, s.castRosterMap(), true)
+					}
+				} else {
+					existing, _ := s.store.RecentMessages(cid, 1)
+					if len(existing) == 0 {
+						for _, line := range nonEmpty {
+							_, _ = s.store.AppendMessage(simSec, cid, sysID, line)
+						}
 					}
 				}
 			}

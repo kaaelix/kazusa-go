@@ -35,17 +35,19 @@ func CoalesceBurst(existing *PendingBurst, sender, loc, text string, atMS int64)
 }
 
 type BrainTrace struct {
-	AgentID   string `json:"agentId"`
-	RunID     string `json:"runId,omitempty"`
-	SimTimeMS int64  `json:"simTimeMs"`
-	Choice    string `json:"choice"` // "RESPOND", "WAIT", "SILENT", "ERROR"
-	Reason    string `json:"reason"`
-	Prompt    string `json:"prompt,omitempty"`
-	Provider  string `json:"provider,omitempty"`
-	Model     string `json:"model,omitempty"`
-	InputTok  int    `json:"inputTok,omitempty"`
-	OutputTok int    `json:"outputTok,omitempty"`
-	ErrMsg    string `json:"errMsg,omitempty"`
+	AgentID   string      `json:"agentId"`
+	RunID     string      `json:"runId,omitempty"`
+	SimTimeMS int64       `json:"simTimeMs"`
+	Choice    string      `json:"choice"` // "RESPOND", "WAIT", "SILENT", "ERROR"
+	Reason    string      `json:"reason"`
+	Prompt    string      `json:"prompt,omitempty"`
+	Thinking  string      `json:"thinking,omitempty"`
+	ToolCalls []BrainStep `json:"toolCalls,omitempty"`
+	Provider  string      `json:"provider,omitempty"`
+	Model     string      `json:"model,omitempty"`
+	InputTok  int         `json:"inputTok,omitempty"`
+	OutputTok int         `json:"outputTok,omitempty"`
+	ErrMsg    string      `json:"errMsg,omitempty"`
 }
 
 // TraceRing keeps only the latest N traces in memory so debugging stays <1 MB.

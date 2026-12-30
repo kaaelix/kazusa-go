@@ -6,6 +6,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 )
 
@@ -104,9 +105,14 @@ type SimulationSettingsStore struct {
 }
 
 func NewSimulationSettingsStore(st *store.Store) *SimulationSettingsStore {
+	return NewSimulationSettingsStoreWithBase(st, DefaultSimulationSettings())
+}
+
+// NewSimulationSettingsStoreWithBase initializes a SimulationSettingsStore with custom inherited world config defaults.
+func NewSimulationSettingsStoreWithBase(st *store.Store, inherited SimulationSettings) *SimulationSettingsStore {
 	ss := &SimulationSettingsStore{
 		st:        st,
-		inherited: DefaultSimulationSettings(),
+		inherited: inherited,
 	}
 	if st != nil {
 		var saved SimulationOverrides
@@ -181,18 +187,21 @@ func SlowedUntil(pace PaceRecord, cfg SimulationSettings, sleeping bool, taskEnd
 			ok = true
 		}
 	}
-	if !ok || hours <= 0 || pace.PlayerAt <= 0 {
+	if !ok || hours <= 0 || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 {
 		return 0, false
 	}
 	if nowMS-pace.PlayerAt < int64(hours*3_600_000) {
 		return 0, false
 	}
-	var next int64
-	if pace.TurnAt > 0 {
+	next := clock.NEVER
+	if pace.TurnAt != clock.NEVER && pace.TurnAt != 0 {
 		next = pace.TurnAt + int64(cfg.SlowTurnMinutes)*60_000
 	}
 	if sleeping && taskEndMS > next {
 		next = taskEndMS
+	}
+	if next == clock.NEVER {
+		next = 0
 	}
 	return next, true
 }

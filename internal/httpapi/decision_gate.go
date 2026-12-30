@@ -180,17 +180,17 @@ func (s *Server) resolveDecisionRoute() (decisions.JevRoute, string, bool, bool)
 	return decisions.JevRoute{}, "", false, false
 }
 
-// callDecisionQuestions dispatches a rubric question batch to either `decisions.Call`
-// (Google/OpenAI/OpenRouter `/decisions` + catalog endpoints) or `callJevEvaluate` (`/systemone`).
-// Returns (answers, usage, handled, err). When handled==false, caller falls back to chat completion.
+// callDecisionQuestions dispatches ALL rubric question batches (SystemOne `/systemone`,
+// Google/OpenAI/OpenRouter `/decisions`, and catalog endpoints) uniformly through `decisions.Call`
+// so refusal filtering, `AnswersAll` bounds validation, `takesObjects`, SSRF guard, and
+// generation-snapshot circuit breaker (`past()`) apply consistently (`decisions/direct.ts` & `jev.ts`).
 func (s *Server) callDecisionQuestions(ctx context.Context, agentID, stateText string, questions map[string]any) (map[string]any, jevUsageMeta, bool, error) {
 	route, apiKey, useDecisionsCall, isJev := s.resolveDecisionRoute()
 	if !useDecisionsCall && !isJev {
 		return nil, jevUsageMeta{}, false, nil
 	}
-	if isJev && !useDecisionsCall {
-		ans, ju, err := callJevEvaluate(ctx, route.URL, apiKey, route.Model, stateText, questions)
-		return ans, ju, true, err
+	if apiKey == "" && route.Own == "" {
+		return nil, jevUsageMeta{}, true, fmt.Errorf("decision call failed: credentials-unavailable")
 	}
 	// Convert map[string]any questions to typed decisions.Batch and invoke decisions.Call.
 	var stateVal any = stateText
@@ -220,7 +220,12 @@ func (s *Server) callDecisionQuestions(ctx context.Context, agentID, stateText s
 			Criteria:     qm["criteria"],
 		}
 	}
-	out := decisions.Call(ctx, jevHTTPClient, route, apiKey, batch, decisionCB)
+	// Local/custom servers without an API key still get dispatched when route.Own != "".
+	callKey := apiKey
+	if callKey == "" && route.Own != "" {
+		callKey = providers.LocalKey
+	}
+	out := decisions.Call(ctx, jevHTTPClient, route, callKey, batch, decisionCB)
 	var ju jevUsageMeta
 	if out.Usage != nil {
 		ju.InputTokens = out.Usage.InputTokens
@@ -257,20 +262,40 @@ func (s *Server) callDecisionQuestions(ctx context.Context, agentID, stateText s
 	return ansMap, ju, true, nil
 }
 
-// loadPerceptionRubric reads `perception/SKILL.md` from agent -> world -> engine roots
+// loadPerceptionRubric reads and caches `perception/SKILL.md` by (agentID, path, mtime)
 // matching `parsePerceptionSkill` in `context-engine/decision-context.ts:461-485`.
 func (s *Server) loadPerceptionRubric(agentID string) *perception.PerceptionRubric {
 	st := s.skillTextLoader(agentID)
-	if st.CandidateRoots != nil {
-		for _, root := range st.CandidateRoots() {
-			p := filepath.Join(root, "perception", "SKILL.md")
-			raw, err := os.ReadFile(p)
-			if err != nil {
-				continue
+	if st.CandidateRoots == nil {
+		return nil
+	}
+	for _, root := range st.CandidateRoots() {
+		p := filepath.Join(root, "perception", "SKILL.md")
+		fi, err := os.Stat(p)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		mt := fi.ModTime().UnixNano()
+		cacheKey := agentID + "|" + p
+		s.rubricCacheMu.Lock()
+		if hit, ok := s.rubricCache[cacheKey]; ok && hit.mtime == mt {
+			s.rubricCacheMu.Unlock()
+			return hit.rubric
+		}
+		s.rubricCacheMu.Unlock()
+
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if pr, perr := perception.ParsePerceptionRubric(string(raw), agentID); perr == nil {
+			s.rubricCacheMu.Lock()
+			if s.rubricCache == nil {
+				s.rubricCache = make(map[string]cachedRubric)
 			}
-			if pr, perr := perception.ParsePerceptionRubric(string(raw), agentID); perr == nil {
-				return pr
-			}
+			s.rubricCache[cacheKey] = cachedRubric{path: p, mtime: mt, rubric: pr}
+			s.rubricCacheMu.Unlock()
+			return pr
 		}
 	}
 	return nil
@@ -362,24 +387,24 @@ func (s *Server) recordDecisionUsage(agentID, provider, model string, u jevUsage
 	if s.store == nil {
 		return
 	}
-	b := store.UsageBucket{
-		Date:         time.Now().UTC().Format("2006-01-02"),
-		AgentID:      agentID,
-		Provider:     provider,
-		Model:        model,
-		Kind:         "decision",
-		Calls:        1,
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		Cost:         u.Cost,
+	// Match `decisions/jev.ts`: only record usage buckets on parsed answered calls.
+	if !failed {
+		b := store.UsageBucket{
+			Date:         time.Now().UTC().Format("2006-01-02"),
+			AgentID:      agentID,
+			Provider:     provider,
+			Model:        model,
+			Kind:         "decision",
+			Calls:        1,
+			InputTokens:  u.InputTokens,
+			OutputTokens: u.OutputTokens,
+			Cost:         u.Cost,
+		}
+		if !u.HasCost {
+			b.Unpriced = 1
+		}
+		_ = s.store.RecordUsageBucket(b)
 	}
-	if !u.HasCost {
-		b.Unpriced = 1
-	}
-	if failed {
-		b.Errors = 1
-	}
-	_ = s.store.RecordUsageBucket(b)
 	recorder.NoteCall(recorder.OwnCall{
 		Kind:     "decision",
 		AgentID:  agentID,
@@ -535,7 +560,7 @@ func (s *Server) decideAttentionAllocation(ctx context.Context, charID, chatID, 
 		}
 		return GateVerdict{Choice: "QUEUE_NEXT", Reason: "attention_allocation unavailable; queue after turn"}
 	}
-	dctx, cancel := context.WithTimeout(ctx, time.Duration(perception.DefaultConfig().DecisionTimeoutMS)*time.Millisecond)
+	dctx, cancel := context.WithTimeout(ctx, time.Duration(s.pluginPerceptionConfig().DecisionTimeoutMS)*time.Millisecond)
 	defer cancel()
 
 	var curTask taskman.ActiveTask
@@ -614,16 +639,17 @@ func (s *Server) decideAttentionAllocation(ctx context.Context, charID, chatID, 
 		_, _, _, _ = bURL, key, mdl, isGroup
 		s.recordDecisionUsage(charID, s.decisionProviderName(), mdl, ju, jerr != nil)
 		if jerr != nil {
-			if !isNonTrippingDecisionErr(jerr) {
-				var ra int64
-				if he, ok := jerr.(*jevHTTPError); ok {
-					ra = he.RetryAfterMS
-				}
-				decisionCB.Trip(time.Now(), ra)
-			}
+			// decisions.Call already tripped decisionCB with generation snapshot + Retry-After.
+			decisionFailures.Note(charID, &decisions.RunFailure{
+				Error:    "Decision failed: " + jerr.Error(),
+				At:       time.Now().UnixMilli(),
+				Reason:   "transport",
+				Provider: s.decisionProviderName(),
+			})
 			return GateVerdict{Choice: "QUEUE_NEXT", Asleep: asleep, Reason: "attention_allocation decision failed: " + jerr.Error()}
 		}
 		decisionCB.Success()
+		decisionFailures.Note(charID, nil)
 		return normalizeChoice(jevAnswerChoice(ans, "attention_allocation"), "attention_allocation")
 	}
 
@@ -695,7 +721,7 @@ func (s *Server) decideSilence(ctx context.Context, charID, chatID, lastText str
 	}
 	pb, _ := json.Marshal(payload)
 
-	dctx, cancel := context.WithTimeout(ctx, time.Duration(perception.DefaultConfig().DecisionTimeoutMS)*time.Millisecond)
+	dctx, cancel := context.WithTimeout(ctx, time.Duration(s.pluginPerceptionConfig().DecisionTimeoutMS)*time.Millisecond)
 	defer cancel()
 	pr := s.loadPerceptionRubric(charID)
 	buildQ := func(k, fallbackDesc string, fallbackCrit map[string]string) map[string]any {
@@ -730,9 +756,16 @@ func (s *Server) decideSilence(ctx context.Context, charID, chatID, lastText str
 	if ans, ju, handled, jerr := s.callDecisionQuestions(dctx, charID, string(pb), questions); handled {
 		s.recordDecisionUsage(charID, s.decisionProviderName(), mdl, ju, jerr != nil)
 		if jerr != nil {
+			decisionFailures.Note(charID, &decisions.RunFailure{
+				Error:    "Decision failed: " + jerr.Error(),
+				At:       time.Now().UnixMilli(),
+				Reason:   "transport",
+				Provider: s.decisionProviderName(),
+			})
 			return silenceVerdict{Action: "LEAVE_IT"}
 		}
 		decisionCB.Success()
+		decisionFailures.Note(charID, nil)
 		for _, k := range []string{"left", "pull", "free"} {
 			if c := jevAnswerChoice(ans, k); c != "" {
 				scores[k] = c
@@ -1019,15 +1052,31 @@ func (s *Server) buildFullDecisionContext(charID, chatID, senderID, senderName, 
 				}
 			}
 			if cid == chatID {
+				var waitSince int64
+				for _, hm := range h.Messages {
+					hts := hm.Timestamp
+					if hts == 0 && hm.CreatedAt != nil {
+						hts = *hm.CreatedAt
+					}
+					if hm.SenderID != charID && hts > ownLast && (waitSince == 0 || hts < waitSince) {
+						waitSince = hts
+					}
+				}
 				conv := map[string]any{
-					"id":                 cid,
+					"channel":            cid,
 					"kind":               ch.Kind,
 					"title":              cc.Name,
-					"memberCount":        len(ch.Members),
+					"members":            len(ch.Members),
 					"unansweredMessages": unanswered,
+					"waitingMinutes":     nil,
 				}
 				if ownLast > 0 && simMS >= ownLast {
 					conv["youLastSpokeMinutesAgo"] = math.Round((float64(simMS-ownLast)/60_000.0)*10) / 10
+				} else {
+					conv["youLastSpokeMinutesAgo"] = nil
+				}
+				if waitSince > 0 && simMS >= waitSince {
+					conv["waitingMinutes"] = math.Round((float64(simMS-waitSince)/60_000.0)*10) / 10
 				}
 				conversations = append(conversations, conv)
 			}
@@ -1078,11 +1127,65 @@ func (s *Server) buildFullDecisionContext(charID, chatID, senderID, senderName, 
 	if len(openChats) > 0 {
 		phoneObj = map[string]any{"openChats": openChats}
 	}
+	// Include recent `:tasks` ledger activity in decision context (`context-engine/decision-sources.ts`).
+	if s.ledger != nil {
+		for _, lr := range s.ledger.ReadRows(charID, "tasks", simMS-4*3_600_000, 12) {
+			if strings.TrimSpace(lr.Text) != "" {
+				recentCtx = append(recentCtx, fmt.Sprintf("[%s] (activity) %s", contextengine.FormatSimTime(lr.Timestamp), lr.Text))
+			}
+		}
+	}
+	ctxCfg := s.pluginContextConfig()
+	decBudget := contextengine.DefaultDecisionBudget()
+	if ctxCfg.DecisionMaxTokens > 0 {
+		decBudget.DecisionMaxTokens = ctxCfg.DecisionMaxTokens
+	}
+	if ctxCfg.DecisionIdentityMaxTokens > 0 {
+		decBudget.DecisionIdentityMaxTokens = ctxCfg.DecisionIdentityMaxTokens
+	}
+	if ctxCfg.DecisionSoulMaxTokens > 0 {
+		decBudget.DecisionSoulMaxTokens = ctxCfg.DecisionSoulMaxTokens
+	}
+	if ctxCfg.DecisionMemoryMaxTokens > 0 {
+		decBudget.DecisionMemoryMaxTokens = ctxCfg.DecisionMemoryMaxTokens
+	}
+	if ctxCfg.DecisionHistoryMaxTokens > 0 {
+		decBudget.DecisionHistoryMaxTokens = ctxCfg.DecisionHistoryMaxTokens
+	}
+	if ctxCfg.DecisionWikiMaxTokens > 0 {
+		decBudget.DecisionWikiMaxTokens = ctxCfg.DecisionWikiMaxTokens
+	}
+	if ctxCfg.DecisionBrainMaxTokens > 0 {
+		decBudget.DecisionBrainMaxTokens = ctxCfg.DecisionBrainMaxTokens
+	}
+	if ctxCfg.DecisionStimulusMaxTokens > 0 {
+		decBudget.DecisionStimulusMaxTokens = ctxCfg.DecisionStimulusMaxTokens
+	}
+	var currentAttention string
+	var pendingQueue []string
+	queuedReview := false
+	if s.store != nil {
+		ps := perception.LoadPerceptionState(s.store, charID)
+		if ps.Active != nil && strings.TrimSpace(ps.Active.Message) != "" {
+			currentAttention = ps.Active.Message
+		}
+		for _, p := range ps.Pending {
+			if strings.TrimSpace(p.Text) != "" {
+				pendingQueue = append(pendingQueue, p.Text)
+			}
+		}
+		if len(ps.Deliveries) > 0 {
+			queuedReview = true
+		}
+	}
 	payload, err := contextengine.AssembleDecisionContext(contextengine.DecisionContextRequest{
 		AgentID:              charID,
 		SimTimeMS:            simMS,
 		BrainStatus:          brainStatus,
 		Files:                files,
+		CurrentAttention:     currentAttention,
+		PendingQueue:         pendingQueue,
+		QueuedReview:         queuedReview,
 		RecentChannelContext: recentCtx,
 		PersonalWiki:         personalWiki,
 		Conversations:        conversations,
@@ -1090,12 +1193,15 @@ func (s *Server) buildFullDecisionContext(charID, chatID, senderID, senderName, 
 		QuietIn:              quietIn,
 		CurrentActivity:      curAct,
 		StructuredIncoming: []map[string]any{{
+			"kind":                       chatKind,
+			"channel":                    chatID,
+			"time":                       contextengine.FormatSimTime(simMS),
 			"sender":                     senderName,
 			"text":                       text,
 			"addressesYou":               addressesYou,
 			"linesFromThemSinceYouSpoke": linesSinceYouSpoke,
 		}},
-		Config: contextengine.DefaultDecisionBudget(),
+		Config: decBudget,
 	})
 	if err != nil {
 		return nil, counts, quietIn != nil
@@ -1144,7 +1250,7 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderID, s
 	counts.Player = byPlayer
 	pb, _ := json.Marshal(payload)
 
-	dctx, cancel := context.WithTimeout(ctx, time.Duration(perception.DefaultConfig().DecisionTimeoutMS)*time.Millisecond)
+	dctx, cancel := context.WithTimeout(ctx, time.Duration(s.pluginPerceptionConfig().DecisionTimeoutMS)*time.Millisecond)
 	defer cancel()
 	pr := s.loadPerceptionRubric(charID)
 	rubricInstr := ""
@@ -1201,13 +1307,12 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderID, s
 		if ans, ju, handled, jerr := s.callDecisionQuestions(dctx, charID, string(pb), jevQuestions); handled {
 			s.recordDecisionUsage(charID, s.decisionProviderName(), mdl, ju, jerr != nil)
 			if jerr != nil {
-				if !isNonTrippingDecisionErr(jerr) {
-					var ra int64
-					if he, ok := jerr.(*jevHTTPError); ok {
-						ra = he.RetryAfterMS
-					}
-					decisionCB.Trip(time.Now(), ra)
-				}
+				decisionFailures.Note(charID, &decisions.RunFailure{
+					Error:    "Decision failed: " + jerr.Error(),
+					At:       time.Now().UnixMilli(),
+					Reason:   "transport",
+					Provider: s.decisionProviderName(),
+				})
 				return GateVerdict{Choice: "RESPOND", Owed: byPlayer, Reason: "huddle decision failed: " + jerr.Error()}
 			}
 			decisionCB.Success()
@@ -1309,18 +1414,12 @@ func (s *Server) decideIncoming(ctx context.Context, charID, chatID, senderID, s
 	if ans, ju, handled, jerr := s.callDecisionQuestions(dctx, charID, string(pb), phoneQuestions); handled {
 		s.recordDecisionUsage(charID, s.decisionProviderName(), mdl, ju, jerr != nil)
 		if jerr != nil {
+			// decisions.Call already tripped decisionCB with generation snapshot + Retry-After.
 			reason := "unreachable"
 			if isDecisionTimeoutErr(jerr) {
 				reason = "timeout"
 			} else if strings.Contains(jerr.Error(), "provider HTTP 5") {
 				reason = "server_error"
-			}
-			if !isNonTrippingDecisionErr(jerr) {
-				var ra int64
-				if he, ok := jerr.(*jevHTTPError); ok {
-					ra = he.RetryAfterMS
-				}
-				decisionCB.Trip(time.Now(), ra)
 			}
 			prov := s.decisionProviderName()
 			decisionFailures.Note(charID, &decisions.RunFailure{Error: jerr.Error(), At: time.Now().UnixMilli(), Reason: reason, Provider: prov})
