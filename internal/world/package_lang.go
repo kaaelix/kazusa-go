@@ -382,13 +382,14 @@ func ApplyGeneral(raw map[string]any, change GeneralChange, cast []string, playi
 
 // AvailableUpdateInfo mirrors `WorldMeta["update"]` in kazusa-ref `world/package.ts`.
 type AvailableUpdateInfo struct {
-	Commit   string   `json:"commit"`
-	Date     string   `json:"date"`
-	Version  string   `json:"version,omitempty"`
-	Notes    string   `json:"notes,omitempty"`
-	URL      string   `json:"url,omitempty"`
-	MadeWith string   `json:"madeWith,omitempty"`
-	Changes  []string `json:"changes"`
+	Commit    string   `json:"commit"`
+	Date      string   `json:"date"`
+	Version   string   `json:"version,omitempty"`
+	Notes     string   `json:"notes,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	MadeWith  string   `json:"madeWith,omitempty"`
+	Changes   []string `json:"changes"`
+	Explained string   `json:"explained,omitempty"`
 }
 
 // AvailableUpdateCache caches repo signature checks up to 5 minutes (`world/package.ts`).
@@ -454,6 +455,7 @@ func (c *AvailableUpdateCache) Get(live string) *AvailableUpdateInfo {
 			} else {
 				upd.Changes = []string{}
 			}
+			upd.Explained = ExplainedAt(g, live, rel.Commit)
 		}
 	}
 	c.mu.Lock()

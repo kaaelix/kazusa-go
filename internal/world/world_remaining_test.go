@@ -75,3 +75,60 @@ func TestBeforeNightsRecovery(t *testing.T) {
 		t.Fatalf("unexpected recovered start: %q err=%v", string(raw), err)
 	}
 }
+
+func TestExplainedAtSetExplainedAndAvailableUpdate(t *testing.T) {
+	dir := t.TempDir()
+	gb, ok := world.FindGit(dir)
+	if !ok {
+		t.Skip("git binary unavailable")
+	}
+	if err := world.InitWorld(gb, dir); err != nil {
+		t.Fatalf("InitWorld: %v", err)
+	}
+	// Make a base commit on play branch and a newer tagged release commit.
+	_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"w","version":"1.0.0"}`), 0o644)
+	if _, err := gb.RunRepoGit(dir, "add", "package.json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gb.RunRepoGit(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "base"); err != nil {
+		t.Fatal(err)
+	}
+	baseCommit := world.CommitOf(gb, dir, world.PlayBranch)
+	_ = os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"w","version":"1.1.0"}`), 0o644)
+	if _, err := gb.RunRepoGit(dir, "add", "package.json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gb.RunRepoGit(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "v1.1.0"); err != nil {
+		t.Fatal(err)
+	}
+	relCommit := world.CommitOf(gb, dir, world.PlayBranch)
+	if _, err := gb.RunRepoGit(dir, "update-ref", world.RefReleased+"v1.1.0", relCommit); err != nil {
+		t.Fatal(err)
+	}
+	// Stand play back on baseCommit so v1.1.0 is an available update.
+	if err := world.StandOn(gb, dir, baseCommit); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := world.ExplainedAt(gb, dir, relCommit); got != "" {
+		t.Fatalf("expected empty explained initially, got %q", got)
+	}
+	page := "https://registry.example/worlds/w/review/1.1.0"
+	if err := world.SetExplained(gb, dir, relCommit, page); err != nil {
+		t.Fatalf("SetExplained: %v", err)
+	}
+	if got := world.ExplainedAt(gb, dir, relCommit); got != page {
+		t.Fatalf("got ExplainedAt=%q, want %q", got, page)
+	}
+	upd := world.AvailableUpdate(dir)
+	if upd == nil || upd.Commit != relCommit || upd.Explained != page {
+		t.Fatalf("unexpected AvailableUpdate with explained: %+v", upd)
+	}
+	// Clearing explained drops the git config key.
+	if err := world.SetExplained(gb, dir, relCommit, ""); err != nil {
+		t.Fatalf("clear SetExplained: %v", err)
+	}
+	if got := world.ExplainedAt(gb, dir, relCommit); got != "" {
+		t.Fatalf("expected cleared explained, got %q", got)
+	}
+}

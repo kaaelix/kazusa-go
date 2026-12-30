@@ -452,7 +452,10 @@ func (s *Server) handleWorldUpdateTool(_ context.Context, args map[string]any) (
 			versions["notes"] = release.Notes
 		}
 		plan := worldupdate.PlanUpdate(worldDir, tmpl, stood, layout)
-		acts := world.IncludesChanged(gb, worldDir, playCommit, release.Commit)
+		var acts []string
+		if world.ExplainedAt(gb, worldDir, release.Commit) == "" {
+			acts = world.IncludesChanged(gb, worldDir, playCommit, release.Commit)
+		}
 		planned := wuSummary(plan, versions, acts)
 		if before != nil {
 			planned["saved"] = map[string]any{"name": before.Name, "at": before.SavedAt}

@@ -229,6 +229,38 @@ func DownloadedRelease(git GitBinary, repoDir string) *DownloadedReleaseInfo {
 	return info
 }
 
+// ExplainedAt mirrors `explainedAt` in kazusa-ref `world/repo.ts:413-414` (#287):
+// returns the page where a trusted registry explains the code and skills of `commit`.
+func ExplainedAt(git GitBinary, repoDir, commit string) string {
+	if commit == "" {
+		return ""
+	}
+	out, err := git.RunRepoGit(repoDir, "config", "--get", "kazusa."+commit+".explained")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// SetExplained mirrors `setExplained` in kazusa-ref `world/repo.ts:417-425` (#287):
+// stores or clears what the registry says explains `commit`.
+func SetExplained(git GitBinary, repoDir, commit, page string) error {
+	if commit == "" {
+		return nil
+	}
+	page = strings.TrimSpace(page)
+	if ExplainedAt(git, repoDir, commit) == page {
+		return nil
+	}
+	key := "kazusa." + commit + ".explained"
+	if page != "" {
+		_, err := git.RunRepoGit(repoDir, "config", key, page)
+		return err
+	}
+	_, err := git.RunRepoGit(repoDir, "config", "--unset-all", key)
+	return err
+}
+
 // VersionOf mirrors `versionOf` in `world/repo.ts:635-644`.
 func VersionOf(git GitBinary, repoDir string) string {
 	if rels := ReleasesHere(git, repoDir, RefReleased, "--points-at="+PlayBranch); len(rels) > 0 {
