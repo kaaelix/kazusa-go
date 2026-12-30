@@ -247,12 +247,12 @@ func fillTemplate(tpl string, values map[string]string) string {
 // RenderLedgerLines mirrors `ledgerRenderer` in `context-engine/context-engine.ts`.
 func RenderLedgerLines(records []RecordLine, wordsFrom int64, format map[string]string) string {
 	defaults := map[string]string{
-		"records-day":        "({date})",
-		"records-chat":       "## {chat}",
-		"record":             "[{time}] {who}: {text}",
-		"record-same-minute": "{who}: {text}",
+		"records-day":        "# {date}",
+		"records-chat":       "### {chat}",
+		"record":             "[{who} {time}] {text}",
+		"record-same-minute": "[{who}] {text}",
 		"record-seen":        "[{time}] {text}",
-		"record-you":         "(you)",
+		"record-you":         "you",
 		"record-unknown":     "unknown",
 	}
 	for k, v := range format {
@@ -492,6 +492,24 @@ func SplitCharacterCard(card string) (identity, soul string) {
 	return strings.TrimSpace(card[:idx]), strings.TrimSpace(card[idx+1:])
 }
 
+// UnlimitedContextTokens sentinel represents JSON `"unlimited"` for `maxContextTokens`.
+const UnlimitedContextTokens = -1
+
+// DefaultContextSettings mirrors unified defaults in `context-engine/settings.ts:30-45`.
+func DefaultContextSettings(maxConcurrent int) ContextSettings {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 16
+	}
+	return ContextSettings{
+		MaxContextTokens:    DefaultConfig().MaxContextTokens,
+		OnYourMindTokens:    8_000,
+		PeopleLimit:         20,
+		PlacesLimit:         16,
+		MaxConcurrentBrains: maxConcurrent,
+		AnswerPlayersFirst:  true,
+	}
+}
+
 // ContextSettings mirrors `ContextSettings` in `context-engine/settings.ts`.
 type ContextSettings struct {
 	MaxContextTokens    int  `json:"maxContextTokens"`
@@ -502,6 +520,21 @@ type ContextSettings struct {
 	AnswerPlayersFirst  bool `json:"answerPlayersFirst"`
 }
 
+func (c ContextSettings) MarshalJSON() ([]byte, error) {
+	var maxTok any = c.MaxContextTokens
+	if c.MaxContextTokens == UnlimitedContextTokens {
+		maxTok = "unlimited"
+	}
+	return json.Marshal(map[string]any{
+		"maxContextTokens":    maxTok,
+		"onYourMindTokens":    c.OnYourMindTokens,
+		"peopleLimit":         c.PeopleLimit,
+		"placesLimit":         c.PlacesLimit,
+		"maxConcurrentBrains": c.MaxConcurrentBrains,
+		"answerPlayersFirst":  c.AnswerPlayersFirst,
+	})
+}
+
 type ContextOverrides struct {
 	MaxContextTokens    *int  `json:"maxContextTokens,omitempty"`
 	OnYourMindTokens    *int  `json:"onYourMindTokens,omitempty"`
@@ -509,6 +542,90 @@ type ContextOverrides struct {
 	PlacesLimit         *int  `json:"placesLimit,omitempty"`
 	MaxConcurrentBrains *int  `json:"maxConcurrentBrains,omitempty"`
 	AnswerPlayersFirst  *bool `json:"answerPlayersFirst,omitempty"`
+}
+
+func (o ContextOverrides) MarshalJSON() ([]byte, error) {
+	m := map[string]any{}
+	if o.MaxContextTokens != nil {
+		if *o.MaxContextTokens == UnlimitedContextTokens {
+			m["maxContextTokens"] = "unlimited"
+		} else {
+			m["maxContextTokens"] = *o.MaxContextTokens
+		}
+	}
+	if o.OnYourMindTokens != nil {
+		m["onYourMindTokens"] = *o.OnYourMindTokens
+	}
+	if o.PeopleLimit != nil {
+		m["peopleLimit"] = *o.PeopleLimit
+	}
+	if o.PlacesLimit != nil {
+		m["placesLimit"] = *o.PlacesLimit
+	}
+	if o.MaxConcurrentBrains != nil {
+		m["maxConcurrentBrains"] = *o.MaxConcurrentBrains
+	}
+	if o.AnswerPlayersFirst != nil {
+		m["answerPlayersFirst"] = *o.AnswerPlayersFirst
+	}
+	return json.Marshal(m)
+}
+
+func (o *ContextOverrides) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*o = ContextOverrides{}
+	if v, ok := raw["maxContextTokens"]; ok && string(v) != "null" {
+		var s string
+		if json.Unmarshal(v, &s) == nil && strings.EqualFold(strings.TrimSpace(s), "unlimited") {
+			u := UnlimitedContextTokens
+			o.MaxContextTokens = &u
+		} else {
+			var n int
+			if err := json.Unmarshal(v, &n); err != nil {
+				return fmt.Errorf("invalid maxContextTokens: %w", err)
+			}
+			o.MaxContextTokens = &n
+		}
+	}
+	if v, ok := raw["onYourMindTokens"]; ok && string(v) != "null" {
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil {
+			return err
+		}
+		o.OnYourMindTokens = &n
+	}
+	if v, ok := raw["peopleLimit"]; ok && string(v) != "null" {
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil {
+			return err
+		}
+		o.PeopleLimit = &n
+	}
+	if v, ok := raw["placesLimit"]; ok && string(v) != "null" {
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil {
+			return err
+		}
+		o.PlacesLimit = &n
+	}
+	if v, ok := raw["maxConcurrentBrains"]; ok && string(v) != "null" {
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil {
+			return err
+		}
+		o.MaxConcurrentBrains = &n
+	}
+	if v, ok := raw["answerPlayersFirst"]; ok && string(v) != "null" {
+		var b bool
+		if err := json.Unmarshal(v, &b); err != nil {
+			return err
+		}
+		o.AnswerPlayersFirst = &b
+	}
+	return nil
 }
 
 func (o ContextOverrides) apply(base ContextSettings, isWorld bool) ContextSettings {
@@ -585,7 +702,12 @@ func (ss *SettingsStore) Save(ov ContextOverrides, agentID string) (ContextOverr
 func RegisterSettingsHTTP(mux *http.ServeMux, ss *SettingsStore, base ContextSettings, slots *perception.BrainSlots, hasAgent func(string) bool) {
 	read := func(agentID string) map[string]any {
 		inh, eff, ov := ss.Resolve(base, agentID)
-		resp := map[string]any{"inherited": inh, "overrides": ov, "effective": eff}
+		resp := map[string]any{
+			"inherited":          inh,
+			"overrides":          ov,
+			"effective":          eff,
+			"modelContextTokens": base.MaxContextTokens,
+		}
 		if agentID != "" {
 			resp["agentId"] = agentID
 		}

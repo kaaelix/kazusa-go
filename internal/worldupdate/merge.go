@@ -154,7 +154,12 @@ func RenderDoc(doc Doc) string {
 			b.WriteString(p.Raw)
 			b.WriteByte('\n')
 		}
-		b.WriteString("---\n\n")
+		if len(doc.Body) > 0 {
+			b.WriteString("---\n\n")
+		} else {
+			b.WriteString("---\n")
+			return b.String()
+		}
 	}
 	for i, p := range doc.Body {
 		if i > 0 {

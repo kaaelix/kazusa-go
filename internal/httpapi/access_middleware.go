@@ -81,6 +81,7 @@ var kazusaRoutes = map[string]routePolicy{
 	"locations":               {"GET", "observe"},
 	"move":                    {"POST", "play"},
 	"player":                  {"POST", "play"},
+	"player/activity":         {"POST", "play"},
 	"player/release":          {"POST", "manage"},
 	"character/stage":         {"POST", "manage"},
 	"character/create":        {"POST", "manage"},
@@ -216,7 +217,7 @@ func (s *Server) withKazusaAccess(next http.Handler) http.Handler {
 		pol, hasPolicy := kazusaRoutes[subpath]
 		if !hasPolicy {
 			// Fail closed for any unregistered /kazusa/* subpath; dynamic /kazusa/voice/{id}* and /kazusa/decisions are manage-only.
-			if strings.HasPrefix(subpath, "voice/") || subpath == "decisions" {
+			if strings.HasPrefix(subpath, "voice/") || subpath == "decisions" || subpath == "saves" {
 				pol = routePolicy{Method: r.Method, Permission: "manage"}
 				hasPolicy = true
 			} else {

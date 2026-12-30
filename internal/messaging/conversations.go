@@ -34,7 +34,7 @@ var (
 	reLaterTag      = regexp.MustCompile(`(\S)\s*(\[(?:face=[^\][]+|voice(?:=[^\][]*)?)\])`)
 	reActionWhole   = regexp.MustCompile(`(?s)^\*([^\s*].*[^\s*]|[^\s*])\*$`)
 	reAsterisked    = regexp.MustCompile(`\*{1,2}([^\s*][^*\n]*?[^\s*]|[^\s*])\*{1,2}`)
-	reSoundMade     = regexp.MustCompile(`(?i)\b(?:(?:sigh|gasp|pant|laugh|yawn|sniff|cough|groan|hum)(?:s|ed|ing)?|humm(?:ed|ing)|laughter|giggly|breathy|(?:giggl|chuckl|sniffl|breath)(?:es?|ed|ing)|breaths?|breathless(?:ly)?|footsteps?)\b`)
+	reSoundMade     = regexp.MustCompile(`(?i)\b(?:(?:sigh|gasp|pant|laugh|yawn|sniff|cough|groan|hum|giggle|chuckle|snicker|cackle|sob|cry|weep|whisper|mutter|mumble|whimper|shudder|shiver|smile|grin|smirk|blush|frown|pout|nod|shake|shrug|wave|wink|blink|stare|glare|flinch|freeze|pause|hesitate|stretch|rub|scratch|tap|clap|snap|clear)(?:s|ed|ing|es)?|humm(?:ed|ing)|laughter|giggly|breathy|(?:giggl|chuckl|sniffl|breath)(?:es?|ed|ing)|breaths?|breathless(?:ly)?|footsteps?)\b|(?:ため息|溜息|笑[いっう]|くすくす|ふふ|はぁ|はあ|あっ|うっ|咳|くしゃみ|あくび|涙|泣[きくい]|頷[きく]|苦笑|微笑|照れ|赤面|震え|息切れ|深呼吸|小声|囁|つぶや|呟)`)
 	reQuotedBubble  = regexp.MustCompile(`^\s*["“]([^"“”]+)["”]\s*$`)
 	reStickerStart  = regexp.MustCompile(`^(\[sticker=[^\][]+\])\s*(\S[\s\S]*)$`)
 	reStickerEnd    = regexp.MustCompile(`^([\s\S]*\S)\s*(\[sticker=[^\][]+\])$`)
@@ -122,15 +122,33 @@ func TidyBubbles(lines []string, aloud bool) []string {
 	return out
 }
 
+func isVoiceEmoji(r rune) bool {
+	return (r >= 0x1F300 && r <= 0x1FAFF) ||
+		(r >= 0x2600 && r <= 0x27BF) ||
+		r == 0xFE0F || r == 0x200D || r == 0x20E3
+}
+
+// SpokenWords mirrors `spokenWords` in kazusa-ref `messaging/conversations.ts:253-315`:
+// strips stage directions (`*...*`), CJK sound cues, and emoji that TTS should not read aloud.
 func SpokenWords(text string) string {
 	res := reAsterisked.ReplaceAllStringFunc(text, func(all string) string {
 		inner := strings.Trim(all, "*")
-		if reSoundMade.MatchString(inner) || len(strings.Fields(inner)) > 2 {
+		// Single-asterisk `*...*` stage directions or sound words are stripped; bold `**emphasis**` keeps non-sound words.
+		isBold := strings.HasPrefix(all, "**") && strings.HasSuffix(all, "**")
+		if reSoundMade.MatchString(inner) || len(strings.Fields(inner)) > 2 || !isBold {
 			return ""
 		}
 		return inner
 	})
-	res = reEllipsisPair.ReplaceAllString(res, "$1")
+	var cleaned strings.Builder
+	cleaned.Grow(len(res))
+	for _, r := range res {
+		if isVoiceEmoji(r) {
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	res = reEllipsisPair.ReplaceAllString(cleaned.String(), "$1")
 	res = reDoubleSpace.ReplaceAllString(res, " ")
 	res = strings.TrimSpace(res)
 	for _, r := range res {

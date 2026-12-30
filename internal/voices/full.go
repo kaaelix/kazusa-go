@@ -1,6 +1,8 @@
 package voices
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -425,33 +427,90 @@ func TakenOptions(model HeldModel, wanted map[string]any) map[string]any {
 	return out
 }
 
+func parseHeldModel(name, id string, raw any) *HeldModel {
+	info, _ := raw.(map[string]any)
+	if info == nil {
+		return nil
+	}
+	var langs []string
+	if ls, ok := info["languages"].([]any); ok {
+		for _, v := range ls {
+			if s, ok := v.(string); ok && s != "" {
+				langs = append(langs, s)
+			}
+		}
+	}
+	var voiceOpts []VoiceOption
+	if vs, ok := info["voices"].([]any); ok {
+		for _, rv := range vs {
+			vm, _ := rv.(map[string]any)
+			vn, _ := vm["name"].(string)
+			if vn == "" || vn == "none" {
+				continue
+			}
+			vo := VoiceOption{ID: vn, Name: vn}
+			if l, ok := vm["language"].(string); ok && l != "" {
+				vo.Language = l
+			}
+			if d, ok := vm["description"].(string); ok && d != "" {
+				vo.Description = d
+			}
+			voiceOpts = append(voiceOpts, vo)
+		}
+	}
+	var opts []string
+	if osList, ok := info["options"].([]any); ok {
+		for _, ro := range osList {
+			if om, ok := ro.(map[string]any); ok {
+				if on, ok := om["name"].(string); ok && on != "" {
+					opts = append(opts, on)
+				}
+			}
+		}
+	}
+	clone, _ := info["voice_recordings"].(bool)
+	return &HeldModel{
+		Name:      name,
+		ID:        id,
+		Languages: langs,
+		Voices:    voiceOpts,
+		Clone:     clone,
+		Options:   opts,
+	}
+}
+
 func ReadSpeechCpp(ctx context.Context, addr, key string, client *http.Client) ([]CatalogModel, *HeldModel, error) {
+	base := strings.TrimRight(strings.TrimSpace(addr), "/")
+	base = strings.TrimSuffix(base, "/v1")
+	if base == "" {
+		return nil, nil, fmt.Errorf("speechcpp address required")
+	}
 	if client == nil {
 		client = &http.Client{Timeout: 4 * time.Second}
 	}
-	fetchJSON := func(u string) (map[string]any, bool) {
+	fetchJSON := func(u string) (map[string]any, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
-			return nil, false
+			return nil, err
 		}
-		if key != "" {
+		if key != "" && key != "local" {
 			req.Header.Set("Authorization", "Bearer "+key)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, false
+			return nil, err
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, false
+			return nil, fmt.Errorf("%d from %s", resp.StatusCode, u)
 		}
 		var out map[string]any
-		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-			return nil, false
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
+			return nil, err
 		}
-		return out, true
+		return out, nil
 	}
-	if own, ok := fetchJSON(addr + "/speech/models"); ok {
+	if own, err := fetchJSON(base + "/speech/models"); err == nil {
 		var cats []CatalogModel
 		if cat, ok := own["catalog"].(map[string]any); ok {
 			if ms, ok := cat["models"].([]any); ok {
@@ -472,12 +531,154 @@ func ReadSpeechCpp(ctx context.Context, addr, key string, client *http.Client) (
 						continue
 					}
 					name, _ := m["name"].(string)
+					if name == "" {
+						continue
+					}
 					clone, _ := m["voice_files"].(bool)
-					cats = append(cats, CatalogModel{Name: name, Clone: clone})
+					var langs []string
+					if ls, ok := m["languages"].([]any); ok {
+						for _, lv := range ls {
+							if s, ok := lv.(string); ok && s != "" {
+								langs = append(langs, s)
+							}
+						}
+					}
+					cats = append(cats, CatalogModel{Name: name, Languages: langs, Clone: clone})
 				}
 			}
 		}
-		return cats, nil, nil
+		var held *HeldModel
+		if syn, ok := own["synthesis"].(map[string]any); ok {
+			if h, ok := syn["held"].(map[string]any); ok {
+				hName, _ := h["name"].(string)
+				info, _ := h["model"].(map[string]any)
+				infoName, _ := info["name"].(string)
+				if hName != "" && infoName != "" {
+					held = parseHeldModel(hName, infoName, info)
+				}
+			}
+		}
+		return cats, held, nil
 	}
-	return nil, nil, os.ErrNotExist
+	// Fallback matching speech-cpp.ts:141-151: server exposing only `/v1/models` with `speech.task == "synthesis"`.
+	listed, err := fetchJSON(base + "/v1/models")
+	if err != nil {
+		return nil, nil, err
+	}
+	if data, ok := listed["data"].([]any); ok {
+		for _, item := range data {
+			entry, _ := item.(map[string]any)
+			sp, _ := entry["speech"].(map[string]any)
+			if sp == nil || sp["task"] != "synthesis" {
+				continue
+			}
+			id, _ := entry["id"].(string)
+			if id == "" {
+				continue
+			}
+			held := parseHeldModel(id, id, sp)
+			return []CatalogModel{{Name: id, Languages: held.Languages, Clone: held.Clone}}, held, nil
+		}
+	}
+	return nil, nil, nil
+}
+
+// LoadSpeechCppModel mirrors `loadModel` in kazusa-ref `voices/speech-cpp.ts:155-197`.
+func LoadSpeechCppModel(ctx context.Context, addr, name, key string, client *http.Client) error {
+	base := strings.TrimRight(strings.TrimSpace(addr), "/")
+	base = strings.TrimSuffix(base, "/v1")
+	if base == "" || name == "" {
+		return fmt.Errorf("speechcpp address and model name required")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Minute}
+	}
+	body, _ := json.Marshal(map[string]string{"model": name})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/speech/load", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" && key != "local" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("speech.cpp couldn't load %s (%d): %s", name, resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	sc := bufio.NewScanner(io.LimitReader(resp.Body, 4<<20))
+	var dataLines []string
+	flush := func() (done bool, ferr error) {
+		if len(dataLines) == 0 {
+			return false, nil
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
+		var ev struct {
+			Type  string `json:"type"`
+			Error any    `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			return false, nil
+		}
+		if ev.Type == "loaded" {
+			return true, nil
+		}
+		if ev.Type == "error" {
+			return true, fmt.Errorf("speech.cpp couldn't load %s: %v", name, ev.Error)
+		}
+		return false, nil
+	}
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r")
+		if line == "" {
+			if done, ferr := flush(); done {
+				return ferr
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "data: ") {
+			dataLines = append(dataLines, strings.TrimPrefix(line, "data: "))
+		}
+	}
+	if done, ferr := flush(); done {
+		return ferr
+	}
+	return fmt.Errorf("speech.cpp stopped loading %s before it finished.", name)
+}
+
+// SpeechCppProblem mirrors `speechCppProblem` in kazusa-ref `voices/register.ts:197-214`.
+func SpeechCppProblem(ctx context.Context, addr, key string, client *http.Client) string {
+	norm, err := NormalizeSpeechCppAddress(addr)
+	if err != nil {
+		return err.Error()
+	}
+	shown := strings.TrimPrefix(strings.TrimPrefix(norm, "https://"), "http://")
+	models, _, rerr := ReadSpeechCpp(ctx, norm, key, client)
+	if rerr != nil {
+		return fmt.Sprintf("Nothing answers at %s. Is speech.cpp running there?", shown)
+	}
+	if len(models) == 0 {
+		return fmt.Sprintf("speech.cpp at %s has no model that speaks.", shown)
+	}
+	return ""
+}
+
+// ActingDirections mirrors `actingDirections` in kazusa-ref `voices/register.ts:284-294`.
+func ActingDirections(maybe func(ref string) (string, bool), ref string) string {
+	if maybe == nil || ref == "" {
+		return ""
+	}
+	name := strings.ToLower(ref[strings.LastIndex(ref, "/")+1:])
+	for end := len(name); end > 0; end-- {
+		if found, ok := maybe("voice-acting#" + name[:end]); ok && strings.TrimSpace(found) != "" {
+			return found
+		}
+	}
+	return ""
 }

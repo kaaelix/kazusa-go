@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -229,8 +230,33 @@ func main() {
 	debug.FreeOSMemory()
 	api.AttachBrainSlots(brainSlots)
 	api.AttachRunLimiter(limiter)
-	api.AttachRecorder(recorder.New(filepath.Join(cfg.DataDir, "recordings"), os.Getenv("KAZUSA_RECORD") == "1"))
+	recEnv := strings.ToLower(strings.TrimSpace(os.Getenv("KAZUSA_RECORD")))
+	recEnabled := recEnv == "1" || recEnv == "true" || recEnv == "yes" || recEnv == "on"
+	recDir := strings.TrimSpace(os.Getenv("KAZUSA_RECORD_DIR"))
+	if recDir == "" {
+		recDir = filepath.Join(cfg.DataDir, "recordings")
+	}
+	api.AttachRecorder(recorder.New(recDir, recEnabled))
 	api.AttachRuntime(rt)
+	// Match index.ts:703-715: auto-play `defaultUserCharacter` on an untouched world when nobody is playing yet.
+	if wikiDir != "" {
+		worldDir := filepath.Dir(filepath.Dir(wikiDir))
+		if wp, ok := world.ReadWorldPackage(worldDir); ok && wp.Kazusa.DefaultUserCharacter != "" {
+			anyPlayed := false
+			if chars, cerr := st.ListCharacters(); cerr == nil {
+				for _, c := range chars {
+					if stg.Get(c.ID).PlayedBy != "" {
+						anyPlayed = true
+						break
+					}
+				}
+			}
+			if !anyPlayed {
+				_, _, simSec := simWorld.State()
+				_ = stg.PlayAsPlayer(wp.Kazusa.DefaultUserCharacter, "owner", "Sensei", int64(simSec*1000), false)
+			}
+		}
+	}
 	handler := api.Handler()
 	percEngine.Recover()
 	rt.Start(ctx)

@@ -21,9 +21,9 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
-	"github.com/f1yingbanana/kazusa-go/internal/milestones"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/timeline"
 )
 
@@ -289,18 +289,23 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				if len(members) != 2 {
 					return false
 				}
+				consoleMem := s.consoleIDs().Member
+				if consoleMem == "" {
+					consoleMem = meta.SystemAgent
+				}
 				hasOp, hasSys := false, false
 				for _, m := range members {
 					if m == operator["id"] {
 						hasOp = true
 					}
-					if m == meta.SystemAgent {
+					if m == consoleMem || m == meta.SystemAgent {
 						hasSys = true
 					}
 				}
 				return hasOp && hasSys
 			}
 			seen := make(map[string]bool)
+			roster := s.castRosterMap()
 			for _, viewer := range viewers {
 				sums := s.msgSvc.ListChats(viewer, q)
 				for _, sum := range sums {
@@ -316,10 +321,15 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					if seen[cc.ID] {
 						continue
 					}
+					cc.Gone = s.msgSvc.WithGone(cc.Members, roster)
 					if cc.Name == "" && cc.Type == "direct" {
 						for _, mem := range cc.Members {
 							if mem != viewer {
-								cc.Name = s.actorName(mem)
+								if gname, ok := cc.Gone[mem]; ok && gname != "" {
+									cc.Name = gname
+								} else {
+									cc.Name = s.actorName(mem)
+								}
 								break
 							}
 						}
@@ -407,10 +417,13 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				}
 			}
 			// Match messaging/http.ts:467-470: ids or huddle returns all unpaginated; otherwise respect limit.
+			roster := s.castRosterMap()
 			if len(ids) > 0 || kindType == "huddle" {
 				views := make([]messaging.ObservedChatView, 0, len(filtered))
 				for _, oc := range filtered {
-					views = append(views, messaging.ObservedChat(oc))
+					ov := messaging.ObservedChat(oc)
+					ov.Gone = s.msgSvc.WithGone(ov.Members, roster)
+					views = append(views, ov)
 				}
 				httphelper.SendJSON(w, http.StatusOK, map[string]any{
 					"chats": views,
@@ -426,6 +439,9 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			page := messaging.ObservedPage(filtered, filter.Before, limit)
 			if page.Chats == nil {
 				page.Chats = []messaging.ObservedChatView{}
+			}
+			for i := range page.Chats {
+				page.Chats[i].Gone = s.msgSvc.WithGone(page.Chats[i].Members, roster)
 			}
 			httphelper.SendJSON(w, http.StatusOK, page)
 			return
@@ -572,26 +588,16 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusForbidden, map[string]any{"error": "Only the owner can talk with the console operator."})
 			return
 		}
-		// Match messaging/http.ts:254,278,491-503: never trust client-supplied senderId for non-owners;
-		// collaborators must be actively playing a character (409 WatchingError otherwise).
+		// Match messaging/http.ts:254,278,491-503: never trust client-supplied senderId;
+		// owner must be playing a character to send into non-console chats (409 WatchingError otherwise).
 		sender := ""
-		if isOwner && body.SenderID != "" && body.SenderID != "owner" {
-			sender = body.SenderID
-		} else if !targetsConsole || !isOwner {
-			if pc := s.playingActorFor(viewerID); pc != nil {
-				sender = pc.ID
-			} else if !isOwner {
-				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
-				return
-			}
-		}
-		if sender == "" || sender == "owner" {
-			if isOwner {
-				sender = meta.UserID
-			} else {
-				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
-				return
-			}
+		if targetsConsole && isOwner {
+			sender = meta.UserID
+		} else if pc := s.playingActorFor(viewerID); pc != nil {
+			sender = pc.ID
+		} else {
+			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
+			return
 		}
 		body.SenderID = sender
 
@@ -625,8 +631,24 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				cleanMembers = append(cleanMembers, m)
 			}
 			sendText := body.Text
-			if strings.TrimSpace(body.Sticker) != "" && strings.TrimSpace(sendText) == "" {
-				sendText = "[sticker=" + strings.TrimSpace(body.Sticker) + "]"
+			var sendSticker *messaging.MessageSticker
+			if stName := strings.TrimSpace(body.Sticker); stName != "" {
+				body.Type = "sticker"
+				if ws := s.safeWorkspaceDir(sender); ws != "" {
+					sset := stickers.ReadStickers(ws)
+					if st, ok := sset.Stickers[stName]; ok {
+						sendSticker = &messaging.MessageSticker{Name: st.Name, V: st.Version}
+						if strings.TrimSpace(sendText) == "" {
+							sendText = stickers.StickerText(s.actorName(sender), st)
+						}
+					}
+				}
+				if sendSticker == nil {
+					sendSticker = &messaging.MessageSticker{Name: stName}
+				}
+				if strings.TrimSpace(sendText) == "" {
+					sendText = "[sticker=" + stName + "]"
+				}
 			}
 			res, err := s.msgSvc.Send(sender, s.actorName(sender), messaging.SendRequest{
 				RequestID:  body.RequestID,
@@ -635,6 +657,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				Title:      titleStr,
 				Aloud:      body.Aloud,
 				Type:       body.Type,
+				Sticker:    sendSticker,
 				Text:       sendText,
 			}, s.allRosterMap(), true)
 			if err != nil {
@@ -700,7 +723,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 
 		// Match messaging/http.ts:504: firstOwnerMessage fires unconditionally for owner sends.
 		if isOwner {
-			milestones.NewManager(s.store).Reach("firstOwnerMessage")
+			s.milestonesMgr().Reach("firstOwnerMessage")
 		}
 		// Trigger real multi-character LLM replies (direct OR group/huddle turn-taking).
 		// Always queue perception.Receive for ALL recipients (including offstage), and dispatch live turns for onstage AI/console recipients.
@@ -907,8 +930,6 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		actor := ""
 		if pc := s.playingActorFor(viewerID); pc != nil {
 			actor = pc.ID
-		} else if isOwner {
-			actor = viewerID
 		} else {
 			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
 			return
@@ -1185,17 +1206,38 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			if s.perception == nil {
 				return nil
 			}
-			recs, err := s.perception.Decisions(perception.DecisionWindow{Limit: win.Limit})
+			dwin := perception.DecisionWindow{
+				Before:  win.Before,
+				After:   win.After,
+				Limit:   win.Limit,
+				Actors:  win.Actors,
+				Without: win.Without,
+			}
+			recs, err := s.perception.Decisions(dwin)
 			if err != nil {
 				return nil
 			}
 			out := make([]timeline.JournalEvent, 0, len(recs))
 			for _, d := range recs {
+				lines := d.Record.Lines
+				if lines == nil {
+					lines = []perception.PassedLine{}
+				}
+				payload := map[string]any{
+					"outcome": d.Record.Outcome,
+					"lines":   lines,
+				}
+				if d.Record.TunedOut != "" {
+					payload["tunedOut"] = d.Record.TunedOut
+				}
+				if d.Record.Activity != nil {
+					payload["activity"] = d.Record.Activity
+				}
 				out = append(out, timeline.JournalEvent{
 					SimTime: float64(d.Record.SimTime),
 					Kind:    "attention.decided",
 					Actors:  []string{d.AgentID},
-					Payload: map[string]any{"lines": []any{}, "action": d.Record.Outcome, "tunedOut": d.Record.TunedOut},
+					Payload: payload,
 				})
 			}
 			return out
@@ -1237,6 +1279,27 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			return meta.SystemAgent != "" && agentID == meta.SystemAgent
 		},
 		IsViewerOwner: s.isOwnerRequest,
+		FailureOf: func(agentID string) *perception.RunFailure {
+			if s.perception != nil {
+				if bs := s.perception.GetBrainState(agentID); bs.Failure != nil {
+					return &perception.RunFailure{
+						Error:    bs.Failure.Error,
+						At:       bs.Failure.At,
+						Reason:   bs.Failure.Reason,
+						Provider: bs.Failure.Provider,
+					}
+				}
+			}
+			if f, ok := decisionFailures.Of(agentID); ok {
+				return &perception.RunFailure{
+					Error:    f.Error,
+					At:       f.At,
+					Reason:   f.Reason,
+					Provider: f.Provider,
+				}
+			}
+			return nil
+		},
 		ReadTranscriptRows: func(agentID string, _ string) []perception.TranscriptRow {
 			if s.traces == nil {
 				return nil
@@ -1368,7 +1431,38 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		if agent != "" {
 			sleepSvc := s.ensureSleepService()
 			if sruns := sleepSvc.Runs(agent); len(sruns) > 0 {
-				httphelper.SendJSON(w, http.StatusOK, map[string]any{"runs": sruns})
+				// Match memory/register.ts:1831-1843: `{ runs: [{ id, at, files: [{ path, before, after }] }] }`.
+				formatted := make([]map[string]any, 0, len(sruns))
+				for _, sr := range sruns {
+					seenPaths := map[string]bool{}
+					var paths []string
+					for p := range sr.Preimages {
+						if !seenPaths[p] {
+							seenPaths[p] = true
+							paths = append(paths, p)
+						}
+					}
+					for p := range sr.Postimages {
+						if !seenPaths[p] {
+							seenPaths[p] = true
+							paths = append(paths, p)
+						}
+					}
+					sort.Strings(paths)
+					files := make([]map[string]any, 0, len(paths))
+					for _, p := range paths {
+						var before, after any
+						if b, ok := sr.Preimages[p]; ok && b != nil {
+							before = *b
+						}
+						if a, ok := sr.Postimages[p]; ok {
+							after = a
+						}
+						files = append(files, map[string]any{"path": p, "before": before, "after": after})
+					}
+					formatted = append(formatted, map[string]any{"id": sr.ID, "at": sr.At, "files": files})
+				}
+				httphelper.SendJSON(w, http.StatusOK, map[string]any{"runs": formatted})
 				return
 			}
 		}
@@ -1408,7 +1502,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			offer := sleepSvc.BuildOffer(targetAgent, night, "")
 			if offer != "" {
 				go s.runCharacterTurn("tasks:"+targetAgent, targetAgent, fmt.Sprintf("sleep-manual-%s-%d", targetAgent, time.Now().UnixNano()), offer, bURL, key, mdl, simMS, false, false)
-				httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "started": true, "agent": targetAgent})
+				httphelper.SendJSON(w, http.StatusOK, map[string]any{"asked": targetAgent, "ok": true, "started": true, "agent": targetAgent})
 				return
 			}
 		}

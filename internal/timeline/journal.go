@@ -6,6 +6,7 @@ import (
 )
 
 type JournalEvent struct {
+	ID      string         `json:"id"`
 	Seq     int64          `json:"seq"`
 	SimTime float64        `json:"simTime"`
 	Kind    string         `json:"kind"`
@@ -26,7 +27,7 @@ func JournalKey(ev JournalEvent) string {
 	return fmt.Sprintf("%s:%s:%.0f:%s", ev.Kind, strings.Join(ev.Actors, ","), ev.SimTime, entity)
 }
 
-// WithJournalSeq computes FNV-1a sequence numbers matching Kazusa's `withJournalSeq`.
+// WithJournalSeq computes FNV-1a sequence numbers and stable id matching Kazusa's `withJournalSeq` (#279).
 func WithJournalSeq(ev JournalEvent) JournalEvent {
 	var hash uint32 = 0x811c9dc5
 	key := JournalKey(ev)
@@ -34,6 +35,7 @@ func WithJournalSeq(ev JournalEvent) JournalEvent {
 		hash ^= uint32(key[i])
 		hash *= 0x01000193
 	}
+	ev.ID = key
 	ev.Seq = int64(ev.SimTime)*1000 + int64(hash%1000)
 	return ev
 }

@@ -43,7 +43,7 @@ func TestContextEngineFullHelpersSettingsAndSkills(t *testing.T) {
 		{SessionKey: "agent:kazusa:chat:direct:bob", Timestamp: now - 29*60_000, Sender: "kazusa", Text: "second"},
 	}
 	rendered, from := RenderLedgerRecords(recs, now, now-3_600_000, 500, 0.75, nil, 0, nil)
-	if from == nil || !strings.Contains(rendered, "first") || !strings.Contains(rendered, "(you): second") {
+	if from == nil || !strings.Contains(rendered, "first") || !strings.Contains(rendered, "[you] second") {
 		t.Fatalf("unexpected rendered ledger:\n%s", rendered)
 	}
 

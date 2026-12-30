@@ -12,13 +12,13 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 )
 
-// CharacterTaskInfo matches `CharacterStatus.task` on the wire.
+// CharacterTaskInfo matches `CharacterStatus.task` on the wire (#283: description & endAt optional for played activities).
 type CharacterTaskInfo struct {
 	ID          string `json:"id"`
 	Type        string `json:"type"`
-	Description string `json:"description"`
+	Description string `json:"description,omitempty"`
 	StartedAt   int64  `json:"startedAt"`
-	EndAt       int64  `json:"endAt"`
+	EndAt       int64  `json:"endAt,omitempty"`
 }
 
 // CharacterFailureInfo matches `CharacterStatus.failure` / `decisionFailure`.
@@ -79,6 +79,7 @@ type StageRecord struct {
 	Onstage  bool
 	Since    int64
 	PlayedBy string
+	Activity *CharacterTaskInfo
 }
 
 // ViewerInfo represents the authenticated requester.
@@ -135,6 +136,7 @@ type CharactersHTTPDeps struct {
 	ViewerOf         func(r *http.Request) ViewerInfo
 	PlayingOf        func(viewer ViewerInfo) *PlayedCharacter
 	Play             func(personID string, characterID string, guard func(current string) bool) error
+	SetPlayedActivity func(agentID, actType, description string, clear bool) error
 	AllPlayers       func() []PlayerEntry
 	ExpectAbsence    func(personID string)
 	Warn             func(msg string)
@@ -258,9 +260,9 @@ func ResolveCharacterStatus(agentID string, deps CharactersHTTPDeps) CharacterSt
 		decFail = deps.DecisionFailure(agentID)
 	}
 
-	// A person playing them does what they do, with no activity of record.
+	// Played: only what the person says they are doing (#283).
 	if stage.PlayedBy != "" {
-		task = nil
+		task = stage.Activity
 	}
 	status := CharacterStatus{
 		Task:            task,
@@ -473,6 +475,52 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"player": after})
 	})
 
+	// POST /kazusa/player/activity (#283): set or clear what the played character is doing.
+	mux.HandleFunc("POST /kazusa/player/activity", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Activity *struct {
+				Type        string `json:"type"`
+				Description string `json:"description"`
+			} `json:"activity"`
+		}
+		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+			return
+		}
+		castMu.Lock()
+		defer castMu.Unlock()
+		viewer := viewerOf(r)
+		var actor *PlayedCharacter
+		if deps.PlayingOf != nil {
+			actor = deps.PlayingOf(viewer)
+		}
+		if actor == nil || actor.ID == "" {
+			httphelper.SendJSON(w, http.StatusConflict, map[string]string{"error": "You are watching right now. Pick a character to play first."})
+			return
+		}
+		if body.Activity != nil {
+			if len([]rune(body.Activity.Description)) > 200 {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Activity description is at most 200 characters."})
+				return
+			}
+			desc := strings.Join(strings.Fields(body.Activity.Description), " ")
+			if deps.SetPlayedActivity != nil {
+				if err := deps.SetPlayedActivity(actor.ID, strings.TrimSpace(body.Activity.Type), desc, false); err != nil {
+					httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+		} else if deps.SetPlayedActivity != nil {
+			if err := deps.SetPlayedActivity(actor.ID, "", "", true); err != nil {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		status := ResolveCharacterStatus(actor.ID, deps)
+		broadcast(actor.ID)
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"status": status})
+	})
+
 	mux.HandleFunc("POST /kazusa/player/release", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			CharacterID string `json:"characterId"`
@@ -504,6 +552,12 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil || strings.TrimSpace(body.ID) == "" || strings.TrimSpace(body.Name) == "" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing id or name"})
+			return
+		}
+		body.ID = strings.TrimSpace(body.ID)
+		body.Name = strings.TrimSpace(body.Name)
+		if !isValidCharacterSlug(body.ID) {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Character id must be lowercase letters, numbers, hyphens, or underscores."})
 			return
 		}
 		castMu.Lock()
@@ -726,4 +780,18 @@ func writeExclusive(path string, content []byte) error {
 		return werr
 	}
 	return cerr
+}
+
+func isValidCharacterSlug(id string) bool {
+	if id == "" || len(id) > 64 || strings.HasPrefix(id, ".") || strings.HasPrefix(id, "-") {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }

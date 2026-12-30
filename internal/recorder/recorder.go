@@ -29,6 +29,10 @@ func New(dir string, enabled bool) *Recorder {
 	return &Recorder{dir: dir, enabled: enabled}
 }
 
+func (r *Recorder) Enabled() bool {
+	return r != nil && r.enabled
+}
+
 func (r *Recorder) RecordPrompt(simTime int64, agentID, runID, purpose, systemPrompt, prompt string) {
 	if !r.enabled || r.dir == "" {
 		return

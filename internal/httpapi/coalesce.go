@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -289,6 +290,10 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 		return
 	}
 	m := mergeStimuli(batch)
+	// Any incoming message in this chat ends a pending silence follow-up timer.
+	if m.senderID != "" && m.senderID != m.charID && !strings.HasPrefix(m.planID, "silence-") {
+		s.cancelSilenceFollowup(m.charID, m.chatID)
+	}
 	sk := m.sessionKey
 	if sk == "" {
 		sk = s.canonicalSendSessionKey(m.charID, m.chatID)
@@ -339,8 +344,8 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 	// Match perception/perception.ts:1543-1545 & 1703-1706:
 	// systemAgent (e.g. ARONA) bypasses attention decision rubric & HoldBack completely.
 	if s.perception != nil && !isSysAgent {
-		verdict := s.decideIncoming(context.Background(), m.charID, m.chatID, m.senderName, m.text, m.simMS, m.isGroup, m.byPlayer && !m.isGroup)
-		if verdict.Choice == "DEFER" && (verdict.Asleep || !m.byPlayer) || (!m.byPlayer && verdict.Choice == "IGNORE") {
+		verdict := s.decideIncoming(context.Background(), m.charID, m.chatID, m.senderID, m.senderName, m.text, m.simMS, m.isGroup, m.byPlayer)
+		if verdict.Choice == "DEFER" && (verdict.Asleep || !m.byPlayer) || (verdict.Choice == "IGNORE" && (!m.byPlayer || verdict.Rests)) {
 			out := "ignored"
 			if verdict.Choice == "DEFER" {
 				out = "deferred"
@@ -367,8 +372,6 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 					IsGroup:     m.isGroup,
 					ByPlayer:    m.byPlayer,
 				})
-				s.perception.Deadline(m.charID, "batch-defer", time.UnixMilli(dueSimMS).UTC().Format(time.RFC3339), m.text)
-				// Schedule real wakeup timer so deferred stimuli are re-evaluated once dueSimMS arrives.
 				m.sessionKey = sk
 				s.scheduleDeferredWake(m, deferMS)
 			} else if verdict.Rests {
@@ -382,11 +385,33 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 					Text: b.text, Timestamp: b.simMS, ByPlayer: b.byPlayer, OneToOne: !b.isGroup,
 				})
 			}
-			s.perception.RecordIgnored(m.charID, out, items, m.chatID)
+			tuned := ""
+			if verdict.TunedOut {
+				tuned = m.chatID
+			}
+			s.perception.RecordIgnored(m.charID, out, items, tuned)
 			return
 		}
-		// Apply rubric response latency delay (`when: "later"` / `verdict.DelayMS`) scaled by clock speed.
-		if !m.byPlayer && verdict.DelayMS > 0 {
+		// Apply rubric response latency delay (`when: "later"` / `verdict.DelayMS`) for non-huddles via real wakeup timer.
+		if !m.byPlayer && !strings.HasPrefix(m.chatID, "huddle:") && verdict.DelayMS > 0 {
+			if verdict.DelayMS > 5_000 {
+				dueSimMS := m.simMS + verdict.DelayMS
+				s.saveDeferredStimulus(m.charID, persistedDeferredStimulus{
+					ChatID:      m.chatID,
+					SessionKey:  sk,
+					DeliveryIDs: m.deliveryIDs,
+					SenderID:    m.senderID,
+					SenderName:  m.senderName,
+					Text:        m.text,
+					SimMS:       m.simMS,
+					DueSimMS:    dueSimMS,
+					IsGroup:     m.isGroup,
+					ByPlayer:    m.byPlayer,
+				})
+				m.sessionKey = sk
+				s.scheduleDeferredWake(m, verdict.DelayMS)
+				return
+			}
 			spd := 1.0
 			if s.clk != nil {
 				if sp := s.clk.Now().Speed; sp > 0 {
@@ -394,9 +419,6 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 				}
 			}
 			wait := time.Duration(float64(verdict.DelayMS)/spd) * time.Millisecond
-			if wait > 15*time.Second {
-				wait = 15 * time.Second
-			}
 			if wait > 50*time.Millisecond {
 				time.Sleep(wait)
 			}
@@ -424,7 +446,7 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 			jcancel()
 			switch fj {
 			case perception.FloorCutIn:
-				choice = messaging.FloorNext
+				choice = messaging.FloorCutIn
 				if s.turns != nil {
 					s.turns.ReopenActivityChoice(m.charID)
 				}
@@ -507,37 +529,194 @@ func (s *Server) coalesceDelayFor(charID string, item perception.PendingItem) ti
 	return time.Duration(ms) * time.Millisecond
 }
 
-// evaluateMidSpeechSteer checks if an incoming stimulus during active speech should STEER
-// (calling `s.msgSvc.Interrupt` with a `SpeechHandoff`) or wait as QUEUE_NEXT.
+// evaluateMidSpeechSteer runs `attention_allocation` (`IGNORE` | `STEER` | `QUEUE_NEXT` | `DEFER`)
+// whenever a stimulus arrives during an active turn — both mid-thought (`CurrentSpeech == nil`)
+// and mid-speech (`CurrentSpeech != nil`), matching `perception/perception.ts:2057,2154-2162`.
 func (s *Server) evaluateMidSpeechSteer(q queuedStimulus) {
 	if s.msgSvc == nil {
 		return
 	}
-	cur, ok := s.msgSvc.CurrentSpeech(q.charID)
-	if !ok || cur == nil {
+	sk := q.sessionKey
+	if sk == "" {
+		sk = s.canonicalSendSessionKey(q.charID, q.chatID)
+	}
+	if s.isConsoleTurn(q.charID, q.chatID, sk) {
 		return
 	}
-	v := s.decideSteer(context.Background(), q.charID, q.chatID, q.senderName, q.text, q.simMS, cur, q.byPlayer && !q.isGroup)
-	if v.Choice == "STEER" {
+	cur, _ := s.msgSvc.CurrentSpeech(q.charID)
+	v := s.decideAttentionAllocation(context.Background(), q.charID, q.chatID, q.senderID, q.senderName, q.text, q.simMS, cur, q.isGroup, q.byPlayer && !q.isGroup)
+	removeFromMidTurn := func() {
+		if s.turnQ == nil {
+			return
+		}
+		s.turnQ.mu.Lock()
+		if mb := s.turnQ.midTurn[q.charID]; mb != nil {
+			kept := mb.items[:0]
+			for _, it := range mb.items {
+				if it.planID != q.planID {
+					kept = append(kept, it)
+				}
+			}
+			mb.items = kept
+		}
+		s.turnQ.mu.Unlock()
+	}
+	switch v.Choice {
+	case "STEER":
+		if cur == nil {
+			return
+		}
 		msg := fmt.Sprintf("%s: %s", q.senderName, q.text)
 		if s.msgSvc.Interrupt(q.charID, &messaging.SpeechHandoff{
 			Message: msg,
 			AtPause: false,
-		}) && s.turnQ != nil {
-			// Remove steered stimulus from midTurn so markEnd doesn't run a duplicate turn.
-			s.turnQ.mu.Lock()
-			if mb := s.turnQ.midTurn[q.charID]; mb != nil {
-				kept := mb.items[:0]
-				for _, it := range mb.items {
-					if it.planID != q.planID {
-						kept = append(kept, it)
-					}
-				}
-				mb.items = kept
-			}
-			s.turnQ.mu.Unlock()
+		}) {
+			removeFromMidTurn()
+		}
+	case "IGNORE":
+		if q.byPlayer {
+			return
+		}
+		removeFromMidTurn()
+		if s.perception != nil {
+			s.perception.RecordIgnored(q.charID, "ignored", []perception.PendingItem{{
+				ID: q.planID, SessionKey: sk, Sender: q.senderID, SenderName: q.senderName,
+				Text: q.text, Timestamp: q.simMS, ByPlayer: q.byPlayer, OneToOne: !q.isGroup,
+			}}, "")
+		}
+	case "DEFER":
+		if q.byPlayer && !v.Asleep {
+			return
+		}
+		removeFromMidTurn()
+		deferMS := int64(v.DeferMinutes) * 60_000
+		if deferMS <= 0 {
+			deferMS = 5 * 60_000
+		}
+		var curTask taskman.ActiveTask
+		taskID := ""
+		if s.store != nil && s.store.GetAgentJSON(q.charID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(q.simMS) {
+			taskID = curTask.ID
+		}
+		s.saveDeferredStimulus(q.charID, persistedDeferredStimulus{
+			ChatID: q.chatID, SessionKey: sk, DeliveryIDs: q.deliveryIDs,
+			SenderID: q.senderID, SenderName: q.senderName, Text: q.text,
+			SimMS: q.simMS, DueSimMS: q.simMS + deferMS, TaskID: taskID,
+			IsGroup: q.isGroup, ByPlayer: q.byPlayer,
+		})
+		q.sessionKey = sk
+		s.scheduleDeferredWake(q, deferMS)
+	}
+}
+
+func (s *Server) cancelSilenceFollowup(charID, chatID string) {
+	if charID == "" || chatID == "" {
+		return
+	}
+	key := charID + "\x00" + chatID
+	s.silenceMu.Lock()
+	if t, ok := s.silenceTimers[key]; ok {
+		t.Stop()
+		delete(s.silenceTimers, key)
+	}
+	s.silenceMu.Unlock()
+}
+
+// scheduleSilenceFollowup arms a silence check timer after charID sends a DM (`perception.ts:1950,2218`).
+// When nobody answers within FirstSilenceMS / Patience, the character evaluates `left` rubric and
+// either drops it (`LEAVE_IT`), waits longer (`WAIT`), or wakes to follow up (`LOOK`) + schedules NextSilenceLook.
+func (s *Server) scheduleSilenceFollowup(charID, chatID, sessionKey, msgID, text string, sinceMS int64, looks int, delaySimMS int64) {
+	if s.turnQ == nil || charID == "" || !strings.HasPrefix(chatID, "direct:") {
+		return
+	}
+	if looks >= len(perception.DefaultAgainConfig().Minutes) {
+		return
+	}
+	if delaySimMS <= 0 {
+		delaySimMS = perception.FirstSilenceMS
+	}
+	spd := 0.0
+	if s.clk != nil {
+		spd = s.clk.Now().Speed
+	} else if s.world != nil {
+		if running, sp, _ := s.world.State(); running {
+			spd = sp
 		}
 	}
+	if spd <= 0 {
+		return
+	}
+	realWait := time.Duration(float64(delaySimMS)/spd) * time.Millisecond
+	if realWait < 2*time.Second {
+		realWait = 2 * time.Second
+	}
+	key := charID + "\x00" + chatID
+	s.silenceMu.Lock()
+	if s.silenceTimers == nil {
+		s.silenceTimers = make(map[string]*time.Timer)
+	}
+	if prev, ok := s.silenceTimers[key]; ok {
+		prev.Stop()
+	}
+	s.silenceTimers[key] = time.AfterFunc(realWait, func() {
+		s.silenceMu.Lock()
+		delete(s.silenceTimers, key)
+		s.silenceMu.Unlock()
+		if s.stage != nil && !s.stage.IsAIControlled(charID) {
+			return
+		}
+		if s.clk != nil && s.clk.Now().Speed <= 0 {
+			return
+		}
+		// Verify nobody has replied since charID's last text.
+		if s.msgSvc != nil {
+			h := s.msgSvc.GetChatHistory(chatID, charID, nil, 5)
+			if len(h.Messages) == 0 {
+				return
+			}
+			last := h.Messages[len(h.Messages)-1]
+			if last.SenderID != charID {
+				return
+			}
+		}
+		nowMS := s.currentSimMS()
+		sv := s.decideSilence(context.Background(), charID, chatID, text, sinceMS, nowMS, looks)
+		switch sv.Action {
+		case "WAIT":
+			if sv.LookAt > nowMS {
+				s.scheduleSilenceFollowup(charID, chatID, sessionKey, msgID, text, sinceMS, looks, sv.LookAt-nowMS)
+			}
+		case "LOOK":
+			bURL, apiKey, mdl := s.loadLLMConfig("")
+			if bURL == "" || mdl == "" {
+				return
+			}
+			nextItem := perception.NextSilenceLook(perception.PendingItem{
+				ID: msgID, SessionKey: sessionKey, Sender: charID, SenderName: s.actorName(charID), Text: text,
+				Silence: &perception.SilenceMeta{MessageID: msgID, Looks: looks, Since: sinceMS},
+			}, nowMS)
+			minsSilent := int(math.Max(1, math.Round(float64(nowMS-sinceMS)/60_000.0)))
+			s.turnQ.enqueue(queuedStimulus{
+				chatID:     chatID,
+				sessionKey: sessionKey,
+				charID:     charID,
+				planID:     fmt.Sprintf("silence-%s-%d", msgID, looks),
+				senderID:   charID,
+				senderName: s.actorName(charID),
+				text:       fmt.Sprintf("[No reply yet after %d sim minutes to your last message in this chat. Follow up only if it still feels natural, or let it rest.]", minsSilent),
+				simMS:      nowMS,
+				isGroup:    false,
+				byPlayer:   false,
+				baseURL:    bURL,
+				apiKey:     apiKey,
+				model:      mdl,
+			}, 250*time.Millisecond)
+			if nextItem.Silence != nil {
+				s.scheduleSilenceFollowup(charID, chatID, sessionKey, nextItem.Silence.MessageID, text, nowMS, nextItem.Silence.Looks, perception.FirstSilenceMS)
+			}
+		}
+	})
+	s.silenceMu.Unlock()
 }
 
 // scheduleDeferredWake arms a real timer scaled by clock speed so a DEFERred stimulus

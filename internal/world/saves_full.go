@@ -40,15 +40,51 @@ type GameSave struct {
 	KazusaVersion string `json:"kazusaVersion,omitempty"`
 }
 
+// ToWire returns the exact `@kazusa/client` `GameSaveSchema` JSON shape with explicit nulls.
+func (s GameSave) ToWire() map[string]any {
+	var name, ver, br, kver any
+	if s.Name != "" {
+		name = s.Name
+	}
+	if s.Version != "" {
+		ver = s.Version
+	}
+	if s.Branch != "" {
+		br = s.Branch
+	}
+	if s.KazusaVersion != "" {
+		kver = s.KazusaVersion
+	}
+	var sim any
+	if s.SimTime != nil {
+		sim = *s.SimTime
+	}
+	return map[string]any{
+		"ref":           s.Ref,
+		"commit":        s.Commit,
+		"base":          s.Base,
+		"name":          name,
+		"kind":          s.Kind,
+		"savedAt":       s.SavedAt,
+		"simTime":       sim,
+		"version":       ver,
+		"branch":        br,
+		"kazusaVersion": kver,
+	}
+}
+
 // SaveRequest mirrors `SaveRequest` in kazusa-ref `world/saves.ts`.
 type SaveRequest struct {
-	ID    string `json:"id"`
-	Op    string `json:"op"` // "save" | "load"
-	Name  string `json:"name,omitempty"`
-	Ref   string `json:"ref,omitempty"`
-	Kind  string `json:"kind,omitempty"`
-	Phase string `json:"phase"` // "waiting" | "done" | "failed"
-	At    int64  `json:"at"`
+	ID       string   `json:"id"`
+	Op       string   `json:"op"` // "save" | "load"
+	Name     string   `json:"name,omitempty"`
+	Ref      string   `json:"ref,omitempty"`
+	Kind     string   `json:"kind,omitempty"`
+	Phase    string   `json:"phase"` // "waiting" | "pausing" | "stopping" | "saving" | "loading" | "starting" | "done" | "failed"
+	At       int64    `json:"at"`
+	Error    string   `json:"error,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+	Speed    *float64 `json:"speed,omitempty"`
 }
 
 // IsSaveRef mirrors `isSaveRef` in `world/saves.ts`.
@@ -207,4 +243,37 @@ func StageSaveRequest(git GitBinary, worldDir, op, name, ref string) (SaveReques
 		return SaveRequest{}, err
 	}
 	return req, nil
+}
+
+// StageBeforeUpdate mirrors `stageRequest(..., { op: "save", beforeUpdate: true })` (`world/saves.ts`).
+func StageBeforeUpdate(git GitBinary, worldDir, targetVersion string) (SaveRequest, error) {
+	label := "Before update"
+	if strings.TrimSpace(targetVersion) != "" {
+		label = "Before update to " + strings.TrimSpace(targetVersion)
+	}
+	req, err := StageSaveRequest(git, worldDir, "save", label, RefBeforeUpdate)
+	if err != nil {
+		return SaveRequest{}, err
+	}
+	req.Kind = "autosave"
+	_ = WriteSaveRequest(worldDir, req)
+	return req, nil
+}
+
+// WentOverADay mirrors `wentOverADay` in kazusa-ref `world/saves.ts:266-273`:
+// true if the character's workspace contains at least one day page under `wiki/days/*.md`.
+func WentOverADay(workspace string) bool {
+	if workspace == "" {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Join(workspace, "wiki", "days"))
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+			return true
+		}
+	}
+	return false
 }

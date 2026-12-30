@@ -368,11 +368,10 @@ func ReadPortraits(workspace string) PortraitSet {
 		if pl, ok := manifest.Placement[p.Name]; ok && pl.hasLayoutFields() {
 			cp := pl
 			p.Placement = &cp
-		} else if outfit != "" {
-			if pl, ok := manifest.Placement[outfit]; ok && pl.hasLayoutFields() {
-				cp := pl
-				p.Placement = &cp
-			}
+		} else if pl, ok := manifest.Placement[outfit]; ok && pl.hasLayoutFields() {
+			// Match scene/portraits.ts:59-71: fall back to placement[""] for usual clothes too.
+			cp := pl
+			p.Placement = &cp
 		}
 		set.Portraits[p.Name] = p
 		set.Order = append(set.Order, p.Name)
@@ -405,7 +404,10 @@ func PortraitsOnWire(agentID string, set PortraitSet) map[string]any {
 			item["outfit"] = p.Outfit
 		}
 		if p.Placement != nil {
-			item["placement"] = p.Placement
+			// Match scene/portraits.ts:91: strip `sticker` crop box from wire placement.
+			wirePl := *p.Placement
+			wirePl.Sticker = nil
+			item["placement"] = &wirePl
 		}
 		list = append(list, item)
 	}

@@ -18,11 +18,11 @@ const (
 )
 
 var DefaultLikelihoodProbabilities = map[Likelihood]float64{
-	LikelihoodCertain:  0.95,
-	LikelihoodLikely:   0.75,
-	LikelihoodEven:     0.50,
-	LikelihoodUnlikely: 0.25,
-	LikelihoodNoChance: 0.05,
+	LikelihoodCertain:  1.0,
+	LikelihoodLikely:   0.8,
+	LikelihoodEven:     0.5,
+	LikelihoodUnlikely: 0.15,
+	LikelihoodNoChance: 0.0,
 }
 
 type Judgment struct {

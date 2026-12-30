@@ -42,6 +42,34 @@ func WithLead(raw, lead string) string {
 	return opening + title + strings.TrimSpace(lead) + "\n" + tail
 }
 
+// PlansOn extracts the bullet plan lines recorded under `## Plans recorded for <date>`
+// in `MEMORY.md` (`plansOn` in kazusa-ref `memory/writes.ts:75-89`).
+func PlansOn(raw, date string) []string {
+	if raw == "" || date == "" {
+		return nil
+	}
+	title := "## Plans recorded for " + date
+	at := strings.Index(raw, title)
+	if at < 0 {
+		return nil
+	}
+	rest := raw[at+len(title):]
+	if next := reH2Start.FindStringIndex(rest); next != nil {
+		rest = rest[:next[0]]
+	}
+	var plans []string
+	for _, line := range strings.Split(strings.ReplaceAll(rest, "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") {
+			item := strings.TrimSpace(t[2:])
+			if item != "" {
+				plans = append(plans, item)
+			}
+		}
+	}
+	return plans
+}
+
 type flatMap struct {
 	flat string
 	from []int
@@ -321,14 +349,22 @@ func WithPlanHeadings(raw string, heading func(date string) string) string {
 }
 
 func WithoutPlansBefore(raw, date string) string {
-	return rePlanSection.ReplaceAllStringFunc(raw, func(sec string) string {
-		m := rePlanHeading.FindStringSubmatch(sec)
-		if len(m) > 1 && m[1] < date {
-			if strings.HasSuffix(sec, "## ") {
-				return "## "
+	// Loop until fixed point so consecutive expired plan sections are all removed (`memory/writes.ts`).
+	cur := raw
+	for {
+		next := rePlanSection.ReplaceAllStringFunc(cur, func(sec string) string {
+			m := rePlanHeading.FindStringSubmatch(sec)
+			if len(m) > 1 && m[1] < date {
+				if strings.HasSuffix(sec, "## ") {
+					return "## "
+				}
+				return ""
 			}
-			return ""
+			return sec
+		})
+		if next == cur {
+			return cur
 		}
-		return sec
-	})
+		cur = next
+	}
 }

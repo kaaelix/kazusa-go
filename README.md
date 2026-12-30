@@ -2,6 +2,13 @@
 
 Go backend for [Kazusa](https://github.com/f1yingbanana/kazusa) without Node.js or OpenClaw.
 
+## Upstream Sync
+
+- **Upstream version:** `@openrp-ai/kazusa` `0.1.0`
+- **Synced to commit:** [`569e541`](https://github.com/f1yingbanana/kazusa/commit/569e541697c5bfedb8137bef61f48efb8970a99f) (2026-12-30, `#285`)
+- **Included latest PRs:** `#272` (brain trace closing classification & run status), `#273` (voice moment timeout cleanup), `#276` (clearer `left-chat` text), `#279` (`defaultStartDate` & stable journal `id`), `#280` (background pacing & `simulation` settings), `#282` (minor characters move on after activity ends), `#283` (`POST /kazusa/player/activity` & up-close companion activity descriptions), `#285` (drawn stickers for Discord)
+- **Excluded:** Kazusa Cloud (`world/publish`) and OpenClaw-specific shims
+
 ## Linux / macOS
 
 Requires `git` and Go 1.27 (`CGO_ENABLED=0`).

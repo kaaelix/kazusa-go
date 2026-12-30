@@ -278,6 +278,21 @@ func (c *Clock) SetHold(h Hold) (*Snapshot, error) {
 	return &cur, nil
 }
 
+// ClearHold releases an active provider/problem hold without auto-resuming speed.
+func (c *Clock) ClearHold() {
+	c.mu.Lock()
+	if c.hold == nil {
+		c.mu.Unlock()
+		return
+	}
+	prev := c.snapshotLocked()
+	c.hold = nil
+	_ = c.persistLocked()
+	cur := c.snapshotLocked()
+	c.mu.Unlock()
+	c.notify(prev, cur)
+}
+
 // Persist flushes the current simulation anchor to persistent storage (`clock/register.ts` before_prompt_build).
 func (c *Clock) Persist() error {
 	c.mu.Lock()

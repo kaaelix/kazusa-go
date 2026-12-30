@@ -69,7 +69,20 @@ func WithoutLinks(text, id, name string, aliases []string) string {
 	if strings.ContainsAny(name, `"'\\:#`+"\r\n") {
 		headFallback = id
 	}
-	return replaceIn(text[:fmEnd], headFallback) + replaceIn(text[fmEnd:], name)
+	head := replaceIn(text[:fmEnd], headFallback)
+	if fmEnd > 0 {
+		// Remove deleted entity references from `known:`/`in:` group maps (`withoutGroups` in `location/pages.ts`).
+		esc := regexp.QuoteMeta(id)
+		reGrpLine := regexp.MustCompile(`(?m)^[ \t]+"?` + esc + `"?[ \t]*:[ \t]*(?:heard of|knows|close|member)[ \t]*\r?\n?`)
+		head = reGrpLine.ReplaceAllString(head, "")
+		reGrpFlowFirst := regexp.MustCompile(`(\{\s*)"?` + esc + `"?\s*:\s*(?:heard of|knows|close|member)\s*,\s*`)
+		head = reGrpFlowFirst.ReplaceAllString(head, "${1}")
+		reGrpFlowRest := regexp.MustCompile(`,\s*"?` + esc + `"?\s*:\s*(?:heard of|knows|close|member)\s*`)
+		head = reGrpFlowRest.ReplaceAllString(head, "")
+		reGrpFlowOnly := regexp.MustCompile(`(\{\s*)"?` + esc + `"?\s*:\s*(?:heard of|knows|close|member)\s*(\})`)
+		head = reGrpFlowOnly.ReplaceAllString(head, "{}")
+	}
+	return head + replaceIn(text[fmEnd:], name)
 }
 
 // WithoutPlace reparents child places/homes and drops connections pointing to removed place `id`.
@@ -86,7 +99,7 @@ func WithoutPlace(text, id, parent string) string {
 	esc := regexp.QuoteMeta(id)
 	reParent := regexp.MustCompile(`^parent:\s*"?` + esc + `"?[ \t]*$`)
 	reHome := regexp.MustCompile(`^home:\s*"?` + esc + `"?[ \t]*$`)
-	reTo := regexp.MustCompile(`^\s*-\s*to:\s*"?` + esc + `"?[ \t]*$`)
+	reTo := regexp.MustCompile(`^\s*-\s*(?:to:\s*"?` + esc + `"?[ \t]*$|\{\s*to:\s*"?` + esc + `"?\b)`)
 
 	var out []string
 	for i := 0; i < len(lines); i++ {
@@ -111,6 +124,15 @@ func WithoutPlace(text, id, parent string) string {
 			continue
 		}
 		out = append(out, line)
+	}
+	// If `connections:` lost its last item, turn bare `connections:` into `connections: []`.
+	for i := 0; i < len(out); i++ {
+		if strings.TrimSpace(out[i]) == "connections:" {
+			hasChild := i+1 < len(out) && (strings.HasPrefix(out[i+1], " ") || strings.HasPrefix(out[i+1], "\t"))
+			if !hasChild {
+				out[i] = "connections: []"
+			}
+		}
 	}
 	return "---" + nl + strings.Join(out, nl) + nl + "---" + nl + text[m[1]:]
 }

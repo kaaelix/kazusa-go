@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/characters"
@@ -22,22 +24,30 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
-	"github.com/f1yingbanana/kazusa-go/internal/milestones"
 	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/sentpictures"
 	"github.com/f1yingbanana/kazusa-go/internal/usage"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/world"
 )
 
 // registerParityRoutes mounts the remaining KAZUSA_ROUTES endpoints so all 102 routes
 // are live under /kazusa/* matching @kazusa/client Zod wire shapes.
 func (s *Server) registerParityRoutes(mux *http.ServeMux) {
-	ms := milestones.NewManager(s.store)
+	ms := s.milestonesMgr()
 	modelSel := models.NewSelectionStore(s.store)
 	machWatch := machine.NewMachineWatch()
 	machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+	// Sample machine readings every 30s in background (`machine/register.ts:23-39`).
+	go func() {
+		tk := time.NewTicker(30 * time.Second)
+		defer tk.Stop()
+		for range tk.C {
+			machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+		}
+	}()
 
 	worldPicDir := filepath.Join(s.cfg.DataDir, "shared", "pictures")
 	workspaceOf := func(id string) (string, bool) {
@@ -94,7 +104,15 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			savedLinks = s.discord.LinksByChat()
 		}
 		for chatID, chID := range savedLinks {
-			entry := map[string]any{"chatId": chatID, "channelId": chID}
+			entry := map[string]any{"platform": "discord", "chatId": chatID, "channelId": chID}
+			if s.msgSvc != nil && !s.msgSvc.HasChat(chatID) {
+				entry["problem"] = "MISSING_CHAT"
+			}
+			if s.discord != nil && s.discord.Core() != nil {
+				if note := s.discord.Core().NoteOf(chatID); note != "" {
+					entry["note"] = note
+				}
+			}
 			if connected && s.discord != nil {
 				chk := s.discord.Check(chID)
 				if chk.Name != "" {
@@ -103,7 +121,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 				if chk.Server != "" {
 					entry["server"] = chk.Server
 				}
-				if chk.Problem != "" {
+				if chk.Problem != "" && entry["problem"] == nil {
 					entry["problem"] = chk.Problem
 				}
 			}
@@ -178,7 +196,29 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			}
 		} else {
 			chID := strings.TrimSpace(*body.ChannelID)
+			if !strings.HasPrefix(chatID, "group:") && !strings.HasPrefix(chatID, "direct:") {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Only group or direct chats can be linked to Discord."})
+				return
+			}
+			if s.msgSvc != nil && !s.msgSvc.HasChat(chatID) {
+				httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Chat not found."})
+				return
+			}
 			if s.discord != nil {
+				if st := s.discord.Status(); st["connected"] != true {
+					httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Connect a Discord bot token first."})
+					return
+				}
+				for existingChat, existingCh := range s.discord.LinksByChat() {
+					if existingCh == chID && existingChat != chatID {
+						httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "That channel is already linked to another chat."})
+						return
+					}
+				}
+				if chk := s.discord.Check(chID); chk.Problem != "" {
+					httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": chk.Problem})
+					return
+				}
 				_ = s.discord.LinkChannel(chID, chatID)
 			}
 		}
@@ -256,8 +296,36 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"account": nil, "bot": bot})
 	})
 
-	// ---- general world settings ----
+	// ---- general world settings (backed by world package.json when present + SQLite mirror) ----
+	worldCastIDs := func() []string {
+		chars, _ := s.store.ListCharacters()
+		out := make([]string, 0, len(chars))
+		for _, c := range chars {
+			out = append(out, c.ID)
+		}
+		return out
+	}
 	readGeneral := func() map[string]any {
+		wr := s.worldRootDir()
+		if wr != "" {
+			if wp, ok := world.ReadWorldPackage(wr); ok {
+				gs := world.GeneralOf(wp, worldCastIDs(), wr)
+				// Also include any pictures in worldPicDir if package.json didn't declare them.
+				if entries, ok := core.ReadPictures(worldPicDir); ok {
+					for _, pe := range entries {
+						if (pe.Name == "cover" || pe.Name == "avatar") && gs.Pictures[pe.Name] == "" {
+							if _, _, safe := core.PictureBehind(pe.File); safe {
+								gs.Pictures[pe.Name] = core.PictureVersion(pe.ModifiedMS)
+							}
+						}
+					}
+				}
+				var m map[string]any
+				b, _ := json.Marshal(gs)
+				_ = json.Unmarshal(b, &m)
+				return m
+			}
+		}
 		meta := s.loadWorldMeta()
 		var saved map[string]any
 		_ = s.store.GetWorldJSON("general_settings", &saved)
@@ -315,6 +383,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			"defaultUserCharacter": nullStr("defaultUserCharacter", meta.DefaultUserCharacter),
 			"defaultGroups":        strArr("defaultGroups", nil),
 			"defaultCharacters":    strArr("defaultCharacters", meta.DefaultCharacters),
+			"defaultStartDate":     nullStr("defaultStartDate", meta.DefaultStartDate),
 			"pictures":             pics,
 		}
 	}
@@ -327,8 +396,84 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 			return
 		}
+		// Persist to package.json when present via `world.ApplyGeneral` (`world/general.ts`).
+		if wr := s.worldRootDir(); wr != "" {
+			pkgPath := filepath.Join(wr, "package.json")
+			if rawBytes, err := os.ReadFile(pkgPath); err == nil {
+				var rawPkg map[string]any
+				if json.Unmarshal(rawBytes, &rawPkg) == nil {
+					var change world.GeneralChange
+					if v, ok := patch["displayName"].(string); ok {
+						change.DisplayName = &v
+					}
+					if v, ok := patch["description"].(string); ok {
+						change.Description = &v
+					}
+					if v, ok := patch["systemAgent"]; ok {
+						change.HasSystemAgent = true
+						if sv, ok := v.(string); ok && sv != "" {
+							change.SystemAgent = &sv
+						}
+					}
+					if v, ok := patch["language"]; ok {
+						change.HasLanguage = true
+						if sv, ok := v.(string); ok && sv != "" {
+							change.Language = &sv
+						}
+					}
+					if v, ok := patch["defaultUserCharacter"]; ok {
+						change.HasDefaultUserChar = true
+						if sv, ok := v.(string); ok && sv != "" {
+							change.DefaultUserCharacter = &sv
+						}
+					}
+					if v, ok := patch["defaultGroups"].([]any); ok {
+						arr := make([]string, 0, len(v))
+						for _, x := range v {
+							if sx, ok := x.(string); ok {
+								arr = append(arr, sx)
+							}
+						}
+						change.HasDefaultGroups = true
+						change.DefaultGroups = arr
+					}
+					if v, ok := patch["defaultCharacters"].([]any); ok {
+						arr := make([]string, 0, len(v))
+						for _, x := range v {
+							if sx, ok := x.(string); ok {
+								arr = append(arr, sx)
+							}
+						}
+						change.HasDefaultCharacters = true
+						change.DefaultCharacters = arr
+					}
+					if v, ok := patch["defaultStartDate"]; ok {
+						change.HasDefaultStartDate = true
+						if sv, ok := v.(string); ok && sv != "" {
+							change.DefaultStartDate = &sv
+						}
+					}
+					var played []string
+					if s.stage != nil {
+						for _, c := range worldCastIDs() {
+							if st := s.stage.Get(c); st.PlayedBy != "" {
+								played = append(played, c)
+							}
+						}
+					}
+					nextPkg, aerr := world.ApplyGeneral(rawPkg, change, worldCastIDs(), "", played)
+					if aerr != nil {
+						httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": aerr.Error()})
+						return
+					}
+					if outBytes, merr := json.MarshalIndent(nextPkg, "", "  "); merr == nil {
+						_ = os.WriteFile(pkgPath, append(outBytes, '\n'), 0o644)
+					}
+				}
+			}
+		}
 		cur := readGeneral()
-		for _, k := range []string{"displayName", "description", "systemAgent", "language", "defaultUserCharacter", "defaultGroups", "defaultCharacters"} {
+		for _, k := range []string{"displayName", "description", "systemAgent", "language", "defaultUserCharacter", "defaultGroups", "defaultCharacters", "defaultStartDate"} {
 			if v, ok := patch[k]; ok {
 				cur[k] = v
 			}
@@ -345,6 +490,13 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		if kind != "cover" && kind != "avatar" {
 			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Picture not found."})
 			return
+		}
+		if wr := s.worldRootDir(); wr != "" {
+			if wp, ok := world.ReadWorldPackage(wr); ok {
+				if file, ct, ok := world.WorldPicture(wr, wp, kind); ok && httphelper.SendPicture(w, file, ct) {
+					return
+				}
+			}
 		}
 		for _, ext := range []string{"webp", "png", "jpg", "jpeg", "gif", "avif"} {
 			p := filepath.Join(worldPicDir, kind+"."+ext)
@@ -371,9 +523,30 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Use a WebP, PNG, JPEG or AVIF picture."})
 			return
 		}
-		if _, err := editor.PutPicture(worldPicDir, kind, data, ext); err != nil {
+		picTargetDir := worldPicDir
+		if wr := s.worldRootDir(); wr != "" {
+			picTargetDir = filepath.Join(wr, "shared")
+		}
+		if _, err := editor.PutPicture(picTargetDir, kind, data, ext); err != nil {
 			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
+		}
+		if wr := s.worldRootDir(); wr != "" {
+			pkgPath := filepath.Join(wr, world.WorldPackageFile)
+			if rawPkg, rerr := os.ReadFile(pkgPath); rerr == nil {
+				var doc map[string]any
+				if json.Unmarshal(rawPkg, &doc) == nil {
+					kz, _ := doc["kazusa"].(map[string]any)
+					if kz == nil {
+						kz = map[string]any{}
+						doc["kazusa"] = kz
+					}
+					kz[kind] = "shared/" + kind + "." + ext
+					if b, merr := json.MarshalIndent(doc, "", "  "); merr == nil {
+						_ = editor.WriteWhole(pkgPath, append(b, '\n'))
+					}
+				}
+			}
 		}
 		httphelper.SendJSON(w, http.StatusOK, readGeneral())
 	})
@@ -391,105 +564,297 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			return
 		}
 		editor.RemovePicture(worldPicDir, kind)
+		if wr := s.worldRootDir(); wr != "" {
+			editor.RemovePicture(filepath.Join(wr, "shared"), kind)
+			pkgPath := filepath.Join(wr, world.WorldPackageFile)
+			if rawPkg, rerr := os.ReadFile(pkgPath); rerr == nil {
+				var doc map[string]any
+				if json.Unmarshal(rawPkg, &doc) == nil {
+					if kz, ok := doc["kazusa"].(map[string]any); ok {
+						delete(kz, kind)
+						if b, merr := json.MarshalIndent(doc, "", "  "); merr == nil {
+							_ = editor.WriteWhole(pkgPath, append(b, '\n'))
+						}
+					}
+				}
+			}
+		}
 		httphelper.SendJSON(w, http.StatusOK, readGeneral())
 	})
 
-	// ---- models & thinking ----
-	buildModelsResp := func(agentID string) map[string]any {
+	// ---- models & thinking (live discovery + thinkingLevels + 404/409 parity with models/http.ts) ----
+	type discoveredProvCache struct {
+		models  []providers.CustomModel
+		expires time.Time
+	}
+	var discMu sync.Mutex
+	discCache := make(map[string]discoveredProvCache)
+	discClient := &http.Client{Timeout: 2500 * time.Millisecond}
+
+	thinkingLevelsFor := func(modelID string) []models.ThinkingOption {
+		low := strings.ToLower(strings.TrimSpace(modelID))
+		std := []models.ThinkingOption{
+			{ID: "off", Label: "Off"},
+			{ID: "low", Label: "Low"},
+			{ID: "medium", Label: "Medium"},
+			{ID: "high", Label: "High"},
+		}
+		for _, tok := range []string{"gemini", "claude", "sonnet", "opus", "haiku", "gpt-5", "gpt-6", "gpt-4o", "o1", "o3", "o4", "deepseek", "qwen3", "qwq", "grok-3", "grok-4", "glm-4.5"} {
+			if strings.Contains(low, tok) {
+				return std
+			}
+		}
+		return []models.ThinkingOption{}
+	}
+
+	discoverModelsFor := func(ctx context.Context, provID, baseURL, apiKey string, refresh bool) []providers.CustomModel {
+		if baseURL == "" || provID == "typesafe" || provID == "speechcpp" || provID == "elevenlabs" {
+			return nil
+		}
+		cacheKey := provID + "|" + baseURL
+		if !refresh {
+			discMu.Lock()
+			ent, ok := discCache[cacheKey]
+			discMu.Unlock()
+			if ok && time.Now().Before(ent.expires) {
+				return ent.models
+			}
+		}
+		lctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
+		res := providers.LookUp(lctx, baseURL, apiKey, discClient)
+		var chat []providers.CustomModel
+		if res.Problem == "" {
+			for _, m := range res.Models {
+				if m.Use == "chat" {
+					chat = append(chat, m)
+				}
+			}
+		}
+		discMu.Lock()
+		discCache[cacheKey] = discoveredProvCache{models: chat, expires: time.Now().Add(5 * time.Minute)}
+		discMu.Unlock()
+		return chat
+	}
+
+	knownModelScope := func(agentID string, w http.ResponseWriter) bool {
+		if agentID == "" {
+			return true
+		}
+		roster := s.castRosterMap()
+		if roster[agentID] {
+			return true
+		}
+		httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Unknown agent: " + agentID + "."})
+		return false
+	}
+
+	buildModelsCatalog := func(ctx context.Context, agentID string, refresh bool) (map[string]any, []models.ModelOption, string) {
 		eff := modelSel.Read(agentID)
-		opts := make([]map[string]any, 0)
-		provStatuses := make([]map[string]any, 0)
+		rawModels := make([]models.RawModel, 0, 16)
+		provOutcomes := make([]models.ProviderOutcome, 0, 16)
+		seenRef := make(map[string]bool)
+		seenProv := make(map[string]bool)
 		configured := ""
+		boolPtr := func(v bool) *bool { return &v }
+		addRaw := func(prov, id, name string, avail bool, lvls []models.ThinkingOption) {
+			ref := prov + "/" + id
+			if seenRef[ref] || id == "" {
+				return
+			}
+			seenRef[ref] = true
+			if name == "" {
+				name = id
+			}
+			if configured == "" && avail {
+				configured = ref
+			}
+			rawModels = append(rawModels, models.RawModel{
+				ID:             id,
+				Name:           name,
+				Provider:       prov,
+				Available:      boolPtr(avail),
+				Reasoning:      len(lvls) > 0,
+				ThinkingLevels: lvls,
+			})
+		}
+
+		// 1. Environment default provider (e.g. sera/gemini).
 		if s.cfg.DefaultProv != "" && s.cfg.DefaultModel != "" {
-			ref := s.cfg.DefaultProv + "/" + s.cfg.DefaultModel
-			configured = ref
 			avail := s.cfg.DefaultKey != ""
 			status := "unavailable"
 			if avail {
 				status = "ready"
 			}
-			opts = append(opts, map[string]any{
-				"ref":            ref,
-				"provider":       s.cfg.DefaultProv,
-				"id":             s.cfg.DefaultModel,
-				"name":           s.cfg.DefaultModel,
-				"available":      avail,
-				"thinkingLevels": []any{},
-			})
-			provStatuses = append(provStatuses, map[string]any{
-				"provider": s.cfg.DefaultProv,
-				"status":   status,
-			})
+			seenProv[s.cfg.DefaultProv] = true
+			provOutcomes = append(provOutcomes, models.ProviderOutcome{Provider: s.cfg.DefaultProv, Status: status})
+			addRaw(s.cfg.DefaultProv, s.cfg.DefaultModel, s.cfg.DefaultModel, avail, thinkingLevelsFor(s.cfg.DefaultModel))
+			if avail && s.cfg.DefaultBaseURL != "" {
+				for _, dm := range discoverModelsFor(ctx, s.cfg.DefaultProv, s.cfg.DefaultBaseURL, s.cfg.DefaultKey, refresh) {
+					addRaw(s.cfg.DefaultProv, dm.ID, dm.Name, true, thinkingLevelsFor(dm.ID))
+				}
+			}
 		}
-		for id, spec := range providers.BuiltinCatalog {
-			_, _, _, hasKey := s.store.GetProviderKey(id)
+
+		// 2. Builtin catalog providers (sorted deterministically; live-discover connected ones).
+		builtinIDs := make([]string, 0, len(providers.BuiltinCatalog))
+		for id := range providers.BuiltinCatalog {
+			builtinIDs = append(builtinIDs, id)
+		}
+		sort.Strings(builtinIDs)
+		type connectedProv struct {
+			id      string
+			spec    providers.ProviderSpec
+			baseURL string
+			apiKey  string
+		}
+		var connected []connectedProv
+		for _, id := range builtinIDs {
+			spec := providers.BuiltinCatalog[id]
+			apiKey, customURL, _, hasKey := s.store.GetProviderKey(id)
 			if !hasKey {
-				hasKey = os.Getenv(strings.ToUpper(id)+"_API_KEY") != ""
+				if envK := os.Getenv(strings.ToUpper(id) + "_API_KEY"); envK != "" {
+					apiKey = envK
+					hasKey = true
+				}
 			}
 			status := "unavailable"
 			if hasKey {
 				status = "ready"
 			}
-			provStatuses = append(provStatuses, map[string]any{
-				"provider": id,
-				"status":   status,
-			})
+			if !seenProv[id] {
+				seenProv[id] = true
+				provOutcomes = append(provOutcomes, models.ProviderOutcome{Provider: id, Status: status})
+			}
 			if hasKey {
-				ref := id + "/" + spec.DefaultModel
-				if configured == "" {
-					configured = ref
+				bURL := strings.TrimSpace(customURL)
+				if bURL == "" {
+					bURL = spec.BaseURL
 				}
-				opts = append(opts, map[string]any{
-					"ref":            ref,
-					"provider":       id,
-					"id":             spec.DefaultModel,
-					"name":           spec.DefaultModel,
-					"available":      true,
-					"thinkingLevels": []any{},
-				})
+				connected = append(connected, connectedProv{id: id, spec: spec, baseURL: bURL, apiKey: apiKey})
 			}
 		}
-		// Include custom providers' chat models (`models/http.ts`).
+		discResults := make([][]providers.CustomModel, len(connected))
+		if len(connected) > 0 {
+			var wg sync.WaitGroup
+			for i, cp := range connected {
+				if refresh {
+					wg.Add(1)
+					go func(idx int, c connectedProv) {
+						defer wg.Done()
+						discResults[idx] = discoverModelsFor(ctx, c.id, c.baseURL, c.apiKey, true)
+					}(i, cp)
+				} else {
+					discMu.Lock()
+					ent, ok := discCache[cp.id+"|"+cp.baseURL]
+					discMu.Unlock()
+					if ok && time.Now().Before(ent.expires) {
+						discResults[i] = ent.models
+					}
+				}
+			}
+			wg.Wait()
+		}
+		for i, cp := range connected {
+			addRaw(cp.id, cp.spec.DefaultModel, cp.spec.DefaultModel, true, thinkingLevelsFor(cp.spec.DefaultModel))
+			for _, dm := range discResults[i] {
+				addRaw(cp.id, dm.ID, dm.Name, true, thinkingLevelsFor(dm.ID))
+			}
+		}
+
+		// 3. Custom providers' chat models.
 		var customProvs []providers.CustomProvider
 		_ = s.store.GetWorldJSON("custom_providers", &customProvs)
+		customIDs := make([]string, 0, len(customProvs))
 		for _, cp := range customProvs {
+			customIDs = append(customIDs, cp.ID)
 			k, _, _, hasKey := s.store.GetProviderKey(cp.ID)
 			avail := hasKey && k != ""
 			st := "unavailable"
 			if avail {
 				st = "ready"
 			}
-			provStatuses = append(provStatuses, map[string]any{
-				"provider": cp.ID,
-				"status":   st,
-			})
+			if !seenProv[cp.ID] {
+				seenProv[cp.ID] = true
+				provOutcomes = append(provOutcomes, models.ProviderOutcome{Provider: cp.ID, Status: st})
+			}
 			for _, m := range cp.Models {
 				if m.Use != "chat" {
 					continue
 				}
-				ref := cp.ID + "/" + m.ID
-				if configured == "" {
-					configured = ref
+				lvls := thinkingLevelsFor(m.ID)
+				if len(lvls) == 0 {
+					lvls = []models.ThinkingOption{
+						{ID: "off", Label: "Off"},
+						{ID: "low", Label: "Low"},
+						{ID: "medium", Label: "Medium"},
+						{ID: "high", Label: "High"},
+					}
 				}
-				opts = append(opts, map[string]any{
-					"ref":            ref,
-					"provider":       cp.ID,
-					"id":             m.ID,
-					"name":           m.Name,
-					"available":      avail,
-					"thinkingLevels": []map[string]string{
-						{"id": "off", "label": "Off"},
-						{"id": "low", "label": "Low"},
-						{"id": "medium", "label": "Medium"},
-						{"id": "high", "label": "High"},
-					},
-					"pictures":       m.Pictures,
+				addRaw(cp.ID, m.ID, m.Name, avail, lvls)
+			}
+		}
+
+		catalog := models.CatalogModels(models.ModelsListPayload{
+			Models:           rawModels,
+			ProviderOutcomes: provOutcomes,
+		}, nil)
+		if catalog == nil {
+			catalog = []models.ModelOption{}
+		}
+		// Derive and persist world/console starting model (`models/starting.ts`, `models/http.ts:320-348`).
+		isConsoleAgent := agentID != "" && agentID == s.loadWorldMeta().SystemAgent
+		cands := make([]models.Candidate, 0, len(catalog))
+		for _, opt := range catalog {
+			if opt.Available {
+				cands = append(cands, models.Candidate{
+					Ref: opt.Ref, Provider: opt.Provider, ID: opt.ID, Name: opt.Name, Available: true,
 				})
 			}
 		}
+		var worldStarting, consoleStarting string
+		_ = s.store.GetWorldJSON("model_starting", &worldStarting)
+		_ = s.store.GetWorldJSON("model_starting_console", &consoleStarting)
+		if agentID == "" && len(cands) > 0 {
+			if worldStarting == "" {
+				if startRef := models.StartingModel(cands, models.DefaultModelsConfig(), "chat", customIDs); startRef != "" {
+					worldStarting = startRef
+					_ = s.store.SetWorldJSON("model_starting", worldStarting)
+				}
+			}
+			if consoleStarting == "" {
+				if cRef := models.StartingModel(cands, models.DefaultModelsConfig(), "console", customIDs); cRef != "" {
+					consoleStarting = cRef
+					_ = s.store.SetWorldJSON("model_starting_console", consoleStarting)
+				}
+			}
+		}
+		if configured == "" {
+			if isConsoleAgent && consoleStarting != "" {
+				configured = consoleStarting
+			} else if worldStarting != "" {
+				configured = worldStarting
+			} else if len(cands) > 0 {
+				configured = cands[0].Ref
+			}
+		}
+		ownModel := ""
+		if agentID != "" {
+			ownModel = modelSel.Overrides(agentID).Model
+		}
+		current := ownModel
+		if current == "" && isConsoleAgent && consoleStarting != "" {
+			current = consoleStarting
+		}
+		if current == "" {
+			current = eff.Model
+		}
+		if current == "" {
+			current = configured
+		}
 		resp := map[string]any{
-			"models":    opts,
-			"providers": provStatuses,
+			"models":    catalog,
+			"providers": provOutcomes,
 		}
 		if agentID != "" {
 			resp["agentId"] = agentID
@@ -503,10 +868,8 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			}
 			resp["overrides"] = ovMap
 		}
-		if eff.Model != "" {
-			resp["current"] = eff.Model
-		} else if configured != "" {
-			resp["current"] = configured
+		if current != "" {
+			resp["current"] = current
 		}
 		if configured != "" {
 			resp["configured"] = configured
@@ -514,10 +877,17 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		if eff.Thinking != "" {
 			resp["thinking"] = eff.Thinking
 		}
-		return resp
+		return resp, catalog, current
 	}
+
 	mux.HandleFunc("GET /kazusa/models", func(w http.ResponseWriter, r *http.Request) {
-		httphelper.SendJSON(w, http.StatusOK, buildModelsResp(r.URL.Query().Get("agentId")))
+		agentID := r.URL.Query().Get("agentId")
+		if !knownModelScope(agentID, w) {
+			return
+		}
+		refresh := r.URL.Query().Has("refresh")
+		resp, _, _ := buildModelsCatalog(r.Context(), agentID, refresh)
+		httphelper.SendJSON(w, http.StatusOK, resp)
 	})
 	mux.HandleFunc("POST /kazusa/model", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -529,29 +899,62 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 			return
 		}
-		patch := models.ModelSelection{}
+		if !knownModelScope(body.AgentID, w) {
+			return
+		}
+		target := ""
 		clearModel := false
 		if body.Ref != nil {
 			if *body.Ref == "" {
 				clearModel = true
 			} else {
-				patch.Model = *body.Ref
+				target = *body.Ref
 			}
 		} else if body.Model != nil {
 			if *body.Model == "" {
 				clearModel = true
 			} else {
-				patch.Model = *body.Model
+				target = *body.Model
 			}
 		} else {
-			// Explicit null (`{"ref": null}` / `{"model": null}`) clears the override (`models/http.ts:358-400`).
 			clearModel = true
 		}
+		if !clearModel {
+			_, catalog, _ := buildModelsCatalog(r.Context(), body.AgentID, false)
+			var found *models.ModelOption
+			for i := range catalog {
+				if catalog[i].Ref == target {
+					found = &catalog[i]
+					break
+				}
+			}
+			if found == nil {
+				httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": target + " isn't in the model catalog."})
+				return
+			}
+			if !found.Available {
+				reason := found.UnavailableReason
+				if reason == "" {
+					reason = "unavailable"
+				}
+				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": found.Name + " can't run yet: " + reason + "."})
+				return
+			}
+		}
+		patch := models.ModelSelection{Model: target}
 		if _, err := modelSel.UpdateWithClears(body.AgentID, patch, clearModel, false); err != nil {
 			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		httphelper.SendJSON(w, http.StatusOK, buildModelsResp(body.AgentID))
+		_, _, cur := buildModelsCatalog(r.Context(), body.AgentID, false)
+		out := map[string]any{}
+		if body.AgentID != "" {
+			out["agentId"] = body.AgentID
+		}
+		if cur != "" {
+			out["current"] = cur
+		}
+		httphelper.SendJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("POST /kazusa/thinking", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -563,55 +966,126 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
 			return
 		}
-		patch := models.ModelSelection{}
+		if !knownModelScope(body.AgentID, w) {
+			return
+		}
+		level := ""
 		clearThinking := false
 		if body.Level != nil {
 			if *body.Level == "" {
 				clearThinking = true
 			} else {
-				patch.Thinking = *body.Level
+				level = *body.Level
 			}
 		} else if body.Thinking != nil {
 			if *body.Thinking == "" {
 				clearThinking = true
 			} else {
-				patch.Thinking = *body.Thinking
+				level = *body.Thinking
 			}
 		} else {
 			clearThinking = true
 		}
+		if !clearThinking {
+			_, catalog, cur := buildModelsCatalog(r.Context(), body.AgentID, false)
+			var curOpt *models.ModelOption
+			for i := range catalog {
+				if catalog[i].Ref == cur {
+					curOpt = &catalog[i]
+					break
+				}
+			}
+			if curOpt == nil {
+				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "The current model isn't in this agent's catalog."})
+				return
+			}
+			supported := false
+			for _, lv := range curOpt.ThinkingLevels {
+				if lv.ID == level {
+					supported = true
+					break
+				}
+			}
+			if !supported {
+				name := curOpt.Alias
+				if name == "" {
+					name = curOpt.Name
+				}
+				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": name + " can't think at \"" + level + "\"."})
+				return
+			}
+		}
+		patch := models.ModelSelection{Thinking: level}
 		if _, err := modelSel.UpdateWithClears(body.AgentID, patch, false, clearThinking); err != nil {
 			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		httphelper.SendJSON(w, http.StatusOK, buildModelsResp(body.AgentID))
+		eff := modelSel.Read(body.AgentID)
+		out := map[string]any{}
+		if body.AgentID != "" {
+			out["agentId"] = body.AgentID
+		}
+		if eff.Thinking != "" {
+			out["thinking"] = eff.Thinking
+		}
+		httphelper.SendJSON(w, http.StatusOK, out)
 	})
 
 	// ---- voices ----
-	readVoiceSettings := func() map[string]any {
-		var vs map[string]any
-		_ = s.store.GetWorldJSON("voice_settings", &vs)
-		if vs == nil {
-			vs = map[string]any{}
-		}
-		when, _ := vs["when"].(string)
-		if when == "" {
-			when = "players"
-		}
-		out := map[string]any{"when": when}
-		if l, ok := vs["language"].(string); ok && l != "" {
-			out["language"] = l
-		}
-		if tm, ok := vs["translationModel"].(string); ok && tm != "" {
-			out["translationModel"] = tm
-		}
-		return out
-	}
+	readVoiceSettings := s.readVoiceSettingsMap
 	voiceCatalogCache := voices.NewCatalogCache(10 * time.Minute)
-	voiceClipCache := s.sharedClipCache()
-	listVoiceModels := func(ctx context.Context) ([]voices.VoiceModelOption, map[string]int, int) {
+	listVoiceModels := func(ctx context.Context) ([]voices.VoiceModelOption, map[string]int, int, string, *voices.HeldModel) {
 		opts := make([]voices.VoiceModelOption, 0, 8)
-		// 1. ElevenLabs live model catalog (`voices/elevenlabs.ts:50-64`) when configured.
+		var speechDown string
+		var speechHeld *voices.HeldModel
+		// 1. Local/remote speech.cpp server (`voices/speech-cpp.ts`) when connected under Providers.
+		scAddr, scKey := s.voiceProviderConfig("speechcpp")
+		if strings.TrimSpace(scAddr) != "" || strings.TrimSpace(scKey) != "" {
+			addr := strings.TrimSpace(scAddr)
+			if addr == "" {
+				addr = "http://127.0.0.1:8080"
+			}
+			cats, held, rerr := voices.ReadSpeechCpp(ctx, addr, scKey, nil)
+			if rerr != nil {
+				speechDown = addr
+			} else {
+				speechHeld = held
+				for _, m := range cats {
+					var own *voices.HeldModel
+					if held != nil && held.Name == m.Name {
+						own = held
+					}
+					langs := m.Languages
+					clone := m.Clone
+					presets := false
+					describe := false
+					if own != nil {
+						if len(own.Languages) > 0 {
+							langs = own.Languages
+						}
+						clone = own.Clone
+						presets = len(own.Voices) > 0
+						for _, optName := range own.Options {
+							if optName == "voice_caption" {
+								describe = true
+								break
+							}
+						}
+					}
+					opts = append(opts, voices.VoiceModelOption{
+						Ref:       "speechcpp/" + m.Name,
+						Provider:  "speechcpp",
+						Name:      m.Name,
+						Available: true,
+						Languages: langs,
+						Presets:   presets,
+						Clone:     clone,
+						Describe:  describe,
+					})
+				}
+			}
+		}
+		// 2. ElevenLabs live model catalog (`voices/elevenlabs.ts:50-64`) when configured.
 		if apiKey, _, _, ok := s.store.GetProviderKey("elevenlabs"); ok && strings.TrimSpace(apiKey) != "" {
 			elOpts := voiceCatalogCache.GetOrFetch("elevenlabs:"+apiKey[:min(6, len(apiKey))], func() ([]voices.VoiceModelOption, error) {
 				models, err := voices.FetchElevenLabsModels(ctx, apiKey, nil)
@@ -636,7 +1110,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			})
 			opts = append(opts, elOpts...)
 		}
-		// 2. OpenRP live speech models (`voices/openrp.ts:33-65`) when configured.
+		// 3. OpenRP live speech models (`voices/openrp.ts:33-65`) when configured.
 		if apiKey, _, _, ok := s.store.GetProviderKey("openrp"); ok && strings.TrimSpace(apiKey) != "" {
 			rpOpts := voiceCatalogCache.GetOrFetch("openrp", func() ([]voices.VoiceModelOption, error) {
 				models, err := voices.FetchOpenRPSpeechModels(ctx, nil)
@@ -667,40 +1141,24 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			})
 			opts = append(opts, rpOpts...)
 		}
-		// 3. Local/remote speech.cpp server (`voices/speech-cpp.ts`) when configured.
-		if apiKey, baseURL, _, ok := s.store.GetProviderKey("speechcpp"); ok && (strings.TrimSpace(baseURL) != "" || strings.TrimSpace(apiKey) != "") {
-			addr := strings.TrimSpace(baseURL)
-			if addr == "" {
-				addr = "http://127.0.0.1:8080"
-			}
-			scOpts := voiceCatalogCache.GetOrFetch("speechcpp:"+addr, func() ([]voices.VoiceModelOption, error) {
-				models, err := voices.FetchSpeechCppModels(ctx, addr, apiKey, nil)
-				if err != nil {
-					return nil, err
-				}
-				res := make([]voices.VoiceModelOption, 0, len(models))
-				for _, m := range models {
-					res = append(res, voices.VoiceModelOption{
-						Ref:       "speechcpp/" + m.Name,
-						Provider:  "speechcpp",
-						Name:      m.Name,
-						Available: true,
-						Languages: m.Languages,
-						Presets:   true,
-						Clone:     m.Clone,
-						Describe:  m.Clone,
-					})
-				}
-				return res, nil
-			})
-			opts = append(opts, scOpts...)
-		}
 		// 4. OpenAI built-in TTS options when OpenAI key is present.
 		if apiKey, _, _, ok := s.store.GetProviderKey("openai"); ok && strings.TrimSpace(apiKey) != "" {
 			opts = append(opts, voices.VoiceModelOption{
 				Ref:       "openai/gpt-4o-mini-tts",
 				Provider:  "openai",
 				Name:      "GPT-4o Mini TTS",
+				Available: true,
+				Presets:   true,
+				Clone:     false,
+				Describe:  false,
+			})
+		}
+		// 5. Google Gemini native TTS option when Google key is present.
+		if apiKey, _, _, ok := s.store.GetProviderKey("google"); (ok && strings.TrimSpace(apiKey) != "") || strings.TrimSpace(os.Getenv("GOOGLE_API_KEY")) != "" {
+			opts = append(opts, voices.VoiceModelOption{
+				Ref:       "google/gemini-2.5-flash-preview-tts",
+				Provider:  "google",
+				Name:      "Gemini 2.5 Flash TTS",
 				Available: true,
 				Presets:   true,
 				Clone:     false,
@@ -733,17 +1191,42 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 				}
 			}
 		}
-		return opts, voiced, withVoice
+		return opts, voiced, withVoice, speechDown, speechHeld
+	}
+	voiceModelsResponse := func(ctx context.Context) map[string]any {
+		sel := s.readModelSelection()
+		opts, voiced, withVoice, down, _ := listVoiceModels(ctx)
+		resp := map[string]any{"options": opts, "voiced": voiced, "withVoice": withVoice}
+		picked := strings.TrimSpace(sel.Voice)
+		if picked != "" && picked != "off" {
+			resp["picked"] = picked
+			var found *voices.VoiceModelOption
+			for i := range opts {
+				if opts[i].Ref == picked {
+					found = &opts[i]
+					break
+				}
+			}
+			if found != nil && found.Available {
+				resp["current"] = picked
+			} else {
+				prov, _, _ := strings.Cut(picked, "/")
+				if prov == "speechcpp" || prov == "speech-cpp" {
+					if down != "" {
+						shown := strings.TrimPrefix(strings.TrimPrefix(down, "https://"), "http://")
+						resp["problem"] = fmt.Sprintf("speech.cpp isn't answering at %s. Start it again and voices come back.", shown)
+					} else {
+						resp["problem"] = "speech.cpp isn't connected. Connect it under Providers."
+					}
+				} else {
+					resp["problem"] = fmt.Sprintf("%s isn't offered any more. Pick another voice model.", picked)
+				}
+			}
+		}
+		return resp
 	}
 	mux.HandleFunc("GET /kazusa/models/voice", func(w http.ResponseWriter, r *http.Request) {
-		sel := s.readModelSelection()
-		opts, voiced, withVoice := listVoiceModels(r.Context())
-		resp := map[string]any{"options": opts, "voiced": voiced, "withVoice": withVoice}
-		if sel.Voice != "" && sel.Voice != "off" {
-			resp["current"] = sel.Voice
-			resp["picked"] = sel.Voice
-		}
-		httphelper.SendJSON(w, http.StatusOK, resp)
+		httphelper.SendJSON(w, http.StatusOK, voiceModelsResponse(r.Context()))
 	})
 	mux.HandleFunc("POST /kazusa/models/voice/select", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -756,18 +1239,42 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		if ref == "" && body.Provider != "" && body.Model != "" {
 			ref = strings.TrimSpace(body.Provider) + "/" + strings.TrimSpace(body.Model)
 		}
+		if ref != "" && ref != "off" {
+			opts, _, _, _, held := listVoiceModels(r.Context())
+			var chosen *voices.VoiceModelOption
+			for i := range opts {
+				if opts[i].Ref == ref {
+					chosen = &opts[i]
+					break
+				}
+			}
+			prov, modelName, _ := strings.Cut(ref, "/")
+			if prov == "speechcpp" && len(opts) > 0 && chosen == nil {
+				httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": ref + " isn't offered here."})
+				return
+			}
+			if chosen != nil && !chosen.Available {
+				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": fmt.Sprintf("%s through %s needs its key first.", chosen.Name, chosen.Provider)})
+				return
+			}
+			// Preload selected speech.cpp model in background (`voices/register.ts:1022-1025`).
+			if prov == "speechcpp" && modelName != "" && (held == nil || held.Name != modelName) {
+				if addr, key := s.voiceProviderConfig("speechcpp"); addr != "" {
+					targetModel := modelName
+					go func() {
+						lctx, lcancel := context.WithTimeout(context.Background(), 5*time.Minute)
+						defer lcancel()
+						_ = voices.LoadSpeechCppModel(lctx, addr, targetModel, key, nil)
+					}()
+				}
+			}
+		}
 		if ref != "" {
 			sel := s.readModelSelection()
 			sel.Voice = ref
 			_ = s.writeModelSelection(sel)
 		}
-		opts, voiced, withVoice := listVoiceModels(r.Context())
-		resp := map[string]any{"options": opts, "voiced": voiced, "withVoice": withVoice}
-		if ref != "" && ref != "off" {
-			resp["current"] = ref
-			resp["picked"] = ref
-		}
-		httphelper.SendJSON(w, http.StatusOK, resp)
+		httphelper.SendJSON(w, http.StatusOK, voiceModelsResponse(r.Context()))
 	})
 	mux.HandleFunc("GET /kazusa/voice/settings", func(w http.ResponseWriter, _ *http.Request) {
 		httphelper.SendJSON(w, http.StatusOK, readVoiceSettings())
@@ -791,28 +1298,90 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		_ = s.store.SetWorldJSON("voice_settings", cur)
 		httphelper.SendJSON(w, http.StatusOK, readVoiceSettings())
 	})
-	mux.HandleFunc("GET /kazusa/voice", func(w http.ResponseWriter, r *http.Request) {
-		id := r.URL.Query().Get("id")
-		resp := map[string]any{"voices": []any{}, "picks": []any{}}
-		if ws, ok := workspaceOf(id); ok {
-			vf, ver := voices.ReadVoiceProfile(ws)
-			prov := ""
-			if sel := s.readModelSelection(); sel.Voice != "" && sel.Voice != "off" {
-				if p, _, ok := strings.Cut(sel.Voice, "/"); ok {
-					prov = p
+	buildVoiceResp := func(ctx context.Context, id string) map[string]any {
+		resp := map[string]any{"voices": []voices.VoiceOption{}, "picks": []map[string]any{}}
+		sel := s.readModelSelection()
+		prov := ""
+		var activeOpt *voices.VoiceModelOption
+		if sel.Voice != "" && sel.Voice != "off" {
+			if p, _, ok := strings.Cut(sel.Voice, "/"); ok {
+				prov = p
+			}
+			opts, _, _, _, held := listVoiceModels(ctx)
+			for i := range opts {
+				if opts[i].Ref == sel.Voice {
+					opt := opts[i]
+					activeOpt = &opt
+					resp["model"] = opt
+					break
 				}
 			}
-			if cv, has := voices.VoiceFor(vf, ver, prov, true, id); has {
+			if prov == "speechcpp" && held != nil && activeOpt != nil && held.Name == activeOpt.Name {
+				ownVoices := make([]voices.VoiceOption, 0, len(held.Voices))
+				for _, hv := range held.Voices {
+					if !strings.HasPrefix(hv.ID, voices.ClonePrefix) {
+						ownVoices = append(ownVoices, hv)
+					}
+				}
+				resp["voices"] = ownVoices
+			} else if prov == "elevenlabs" {
+				if _, vKey := s.voiceProviderConfig("elevenlabs"); vKey != "" {
+					if presetList, err := voices.FetchElevenLabsVoices(ctx, vKey, nil); err == nil && len(presetList) > 0 {
+						resp["voices"] = presetList
+					}
+				}
+			} else if prov == "openai" {
+				resp["voices"] = voices.OpenAIVoices()
+			} else if prov == "google" {
+				resp["voices"] = voices.GeminiVoices()
+			}
+		}
+		if ws, ok := workspaceOf(id); ok {
+			vf, ver := voices.ReadVoiceProfile(ws)
+			if vf.Style != "" {
+				resp["style"] = vf.Style
+			}
+			if _, recMeta, recSec, recSaved, hasRec := voices.ReadRecordingInfo(ws); hasRec {
+				recObj := map[string]any{
+					"source":  recMeta.Source,
+					"seconds": recSec,
+					"saved":   recSaved,
+				}
+				if recMeta.Description != "" {
+					recObj["description"] = recMeta.Description
+				}
+				if recMeta.File != "" {
+					recObj["file"] = recMeta.File
+				}
+				resp["recording"] = recObj
+			}
+			picks := make([]map[string]any, 0, len(vf.Voices))
+			for kept, cv := range vf.Voices {
+				picks = append(picks, map[string]any{"kept": kept, "voice": cv})
+			}
+			resp["picks"] = picks
+			kept := prov
+			clone := true
+			if activeOpt != nil {
+				if activeOpt.KeptAs != "" {
+					kept = activeOpt.KeptAs
+				}
+				clone = activeOpt.Clone
+			}
+			if cv, has := voices.VoiceFor(vf, ver, kept, clone, id); has {
 				resp["voice"] = cv
 			}
 		}
-		httphelper.SendJSON(w, http.StatusOK, resp)
+		return resp
+	}
+	mux.HandleFunc("GET /kazusa/voice", func(w http.ResponseWriter, r *http.Request) {
+		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), r.URL.Query().Get("id")))
 	})
 	mux.HandleFunc("POST /kazusa/voice/pick", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			ID       string                `json:"id"`
-			Provider string                `json:"provider"`
-			Voice    voices.CharacterVoice `json:"voice"`
+			ID       string          `json:"id"`
+			Provider string          `json:"provider"`
+			Voice    json.RawMessage `json:"voice"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 32_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON body."})
@@ -823,8 +1392,53 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Character not found."})
 			return
 		}
-		_ = voices.PickVoice(ws, body.Provider, body.Voice)
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"voices": []any{}})
+		kept := strings.TrimSpace(body.Provider)
+		if kept == "" {
+			if sel := s.readModelSelection(); sel.Voice != "" && sel.Voice != "off" {
+				if p, m, ok := strings.Cut(sel.Voice, "/"); ok {
+					kept = p
+					// Match voices/register.ts:177-184: OpenRP picks are stored under `openrp/<maker>`.
+					if p == voices.OpenRPID {
+						if maker, _, mok := strings.Cut(m, "/"); mok && maker != "" {
+							kept = "openrp/" + maker
+						}
+					}
+				}
+			}
+		}
+		var cv voices.CharacterVoice
+		var voiceStr string
+		if err := json.Unmarshal(body.Voice, &voiceStr); err == nil && strings.TrimSpace(voiceStr) != "" {
+			pasted := strings.TrimSpace(voiceStr)
+			vid := pasted
+			if extracted, ok := voices.VoiceIDIn(pasted); ok {
+				vid = extracted
+			}
+			vname := ""
+			if kept == voices.ElevenLabsID {
+				if _, vKey := s.voiceProviderConfig(voices.ElevenLabsID); vKey != "" {
+					if lv, err := voices.ElevenLabsVoice(r.Context(), vKey, vid, nil); err == nil && lv != nil {
+						vid = lv.ID
+						vname = lv.Name
+					}
+				}
+			} else if strings.HasPrefix(kept, voices.OpenRPID) {
+				_, mName, _ := strings.Cut(s.readModelSelection().Voice, "/")
+				if ov, err := voices.FetchOpenRPVoice(r.Context(), mName, vid, nil); err == nil && ov != nil {
+					vname = ov.Name
+				}
+			}
+			cv = voices.CharacterVoice{ID: vid, Name: vname, Source: "preset"}
+		} else {
+			_ = json.Unmarshal(body.Voice, &cv)
+			if cv.Source == "" {
+				cv.Source = "preset"
+			}
+		}
+		if kept != "" && cv.ID != "" {
+			_ = voices.PickVoice(ws, kept, cv)
+		}
+		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), body.ID))
 	})
 	mux.HandleFunc("POST /kazusa/voice/style", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -841,7 +1455,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			return
 		}
 		_ = voices.SaveVoiceStyle(ws, body.Style)
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"voices": []any{}})
+		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), body.ID))
 	})
 	mux.HandleFunc("POST /kazusa/voice/describe", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -858,33 +1472,11 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Character not found."})
 			return
 		}
-		// Match kazusa-ref `voices/register.ts:902-923`: synthesize reference WAV via speech.cpp when configured,
-		// else persist voice description/style.
-		if s.tts != nil {
-			sample := strings.TrimSpace(body.Sample)
-			if sample == "" {
-				sample = "Hello there, it is good to see you again."
-			}
-			if wav, ct, err := s.tts.Speak(r.Context(), voices.SpeakRequest{
-				Provider: "speech-cpp",
-				VoiceID:  "none",
-				Text:     sample,
-			}); err == nil && (strings.Contains(ct, "wav") || voices.IsWave(wav)) {
-				_ = voices.SaveRecording(ws, wav, voices.RecordingMeta{
-					Source:      "description",
-					Description: strings.TrimSpace(body.Description),
-				})
-				vf, ver := voices.ReadVoiceProfile(ws)
-				resp := map[string]any{"voices": []any{}, "picks": []any{}}
-				if cv, has := voices.VoiceFor(vf, ver, "speech-cpp", true, body.ID); has {
-					resp["voice"] = cv
-				}
-				httphelper.SendJSON(w, http.StatusOK, resp)
-				return
-			}
+		if err := s.describeCharacterVoice(r.Context(), ws, body.Description, body.Sample); err != nil {
+			httphelper.SendJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return
 		}
-		_ = voices.SaveVoiceStyle(ws, body.Description)
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"voices": []any{}, "picks": []any{}})
+		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), body.ID))
 	})
 	mux.HandleFunc("POST /kazusa/voice/record", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
@@ -898,15 +1490,20 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			httphelper.SendJSON(w, http.StatusUnsupportedMediaType, map[string]any{"error": "Invalid WAV recording."})
 			return
 		}
-		if err := voices.SaveRecording(ws, data, voices.RecordingMeta{Source: "recording"}); err != nil {
+		fileName := strings.TrimSpace(r.URL.Query().Get("file"))
+		if len(fileName) > 200 {
+			fileName = fileName[:200]
+		}
+		if err := voices.SaveRecording(ws, data, voices.RecordingMeta{Source: "recording", File: fileName}); err != nil {
 			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"voices": []any{}, "seconds": voices.WaveSeconds(data)})
+		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), id))
 	})
 	mux.HandleFunc("POST /kazusa/voice/delete", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			ID       string `json:"id"`
+			Remove   string `json:"remove"`
 			Provider string `json:"provider"`
 			Clone    bool   `json:"clone"`
 		}
@@ -915,13 +1512,22 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			return
 		}
 		if ws, ok := workspaceOf(body.ID); ok {
-			_ = voices.RemoveVoice(ws, body.Provider, body.Clone)
+			if rem := strings.TrimSpace(body.Remove); rem != "" {
+				if rem == "recording" {
+					_ = voices.DeleteRecording(ws)
+				} else {
+					_ = voices.ForgetVoice(ws, rem)
+				}
+			} else {
+				_ = voices.RemoveVoice(ws, body.Provider, body.Clone)
+			}
 		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"voices": []any{}})
+		httphelper.SendJSON(w, http.StatusOK, buildVoiceResp(r.Context(), body.ID))
 	})
 	mux.HandleFunc("POST /kazusa/voice/speak", func(w http.ResponseWriter, r *http.Request) {
-		// Match `voices/register.ts:1155-1181`: check hearing(viewer.role).may + ClipCache hit/store.
-		when, _ := readVoiceSettings()["when"].(string)
+		// Match `voices/register.ts:739-858,1155-1198`: hearing check, cue/translation/acting, speechcpp clone upload, ClipCache.
+		vs := readVoiceSettings()
+		when, _ := vs["when"].(string)
 		plays := true
 		if v, ok := AuthViewerFromContext(r.Context()); ok && v.Role == "visitor" {
 			plays = false
@@ -936,56 +1542,33 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 			Provider string `json:"provider"`
 			VoiceID  string `json:"voiceId"`
 			Text     string `json:"text"`
+			Face     string `json:"face"`
+			Mood     string `json:"mood"`
+			Message  bool   `json:"message"`
 		}
 		if err := httphelper.ReadJSONBody(r, &req, 64_000); err != nil || strings.TrimSpace(req.Text) == "" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "text is required"})
 			return
 		}
-		prov := strings.TrimSpace(req.Provider)
-		model := ""
-		sel := s.readModelSelection()
-		if prov == "" && sel.Voice != "" && sel.Voice != "off" {
-			if p, m, ok := strings.Cut(sel.Voice, "/"); ok {
-				prov, model = p, m
-			}
-		}
-		voiceID := strings.TrimSpace(req.VoiceID)
-		if voiceID == "" && strings.TrimSpace(req.ID) != "" {
-			if ws, ok := workspaceOf(strings.TrimSpace(req.ID)); ok {
-				vf, ver := voices.ReadVoiceProfile(ws)
-				if v, ok := voices.VoiceFor(vf, ver, prov, true, strings.TrimSpace(req.ID)); ok {
-					voiceID = v.ID
-				}
-			}
-		}
-		ck := voices.ClipKey(prov, model, voiceID, req.Text)
-		if data, ct, ok := voiceClipCache.Get(ck); ok {
-			w.Header().Set("Content-Type", ct)
-			w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(data)
-			return
-		}
-		if s.tts == nil {
-			httphelper.SendJSON(w, http.StatusBadGateway, map[string]string{"error": "voice client not configured"})
-			return
-		}
-		vBase, vKey := s.voiceProviderConfig(prov)
-		audio, ct, err := s.tts.Speak(r.Context(), voices.SpeakRequest{
-			Provider: prov,
-			Model:    model,
-			VoiceID:  voiceID,
+		audio, ct, found, err := s.synthesizeCharacterVoice(r.Context(), voiceSpeakInput{
+			ID:       req.ID,
+			Provider: req.Provider,
+			VoiceID:  req.VoiceID,
 			Text:     req.Text,
-			BaseURL:  vBase,
-			APIKey:   vKey,
+			Face:     req.Face,
+			Mood:     req.Mood,
+			Message:  req.Message,
 		})
+		if !found {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if err != nil {
 			httphelper.SendJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}
-		voiceClipCache.Put(ck, ct, audio)
 		w.Header().Set("Content-Type", ct)
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+		w.Header().Set("Cache-Control", "private, max-age=86400")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(audio)
 	})
@@ -1367,7 +1950,30 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 				}
 			} else {
 				_ = os.Remove(fullPath)
-				if body.Agent == "" {
+				// Match memory/register.ts:1808-1812: strip dangling `[[id]]` links across world + character wikis.
+				if body.Agent == "" && s.wikiDir != "" {
+					dirs := append([]string{s.wikiDir}, s.allWorkspaceDirs()...)
+					for _, root := range dirs {
+						_ = filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
+							if werr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+								return nil
+							}
+							b, rerr := os.ReadFile(p)
+							if rerr != nil {
+								return nil
+							}
+							orig := string(b)
+							next := strings.ReplaceAll(orig, "[["+body.ID+"]]", body.ID)
+							if next != orig {
+								if os.WriteFile(p, []byte(next), 0o644) == nil {
+									if rel, rerr := filepath.Rel(s.wikiDir, p); rerr == nil {
+										changed = append(changed, filepath.ToSlash(rel))
+									}
+								}
+							}
+							return nil
+						})
+					}
 					s.invalidateFullMemoryIndex()
 				}
 			}
@@ -1888,13 +2494,15 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 
 	// ---- remaining routes from KAZUSA_ROUTES (clock/characters/location mounted via registerWiredRoutes) ----
 	mux.HandleFunc("GET /kazusa/agents", func(w http.ResponseWriter, r *http.Request) {
-		// Match messaging/http.ts:637-656: include avatarUrl and only show systemAgent to owner.
+		// Match messaging/http.ts:637-656: include avatarUrl, only show systemAgent to owner, and hide worn console agent.
 		_, isOwner := s.viewerPersonID(r)
 		meta := s.loadWorldMeta()
+		cIDs := s.consoleIDs()
+		consoleWorn := cIDs.Member != "" && meta.SystemAgent != "" && cIDs.Member != meta.SystemAgent
 		chars, _ := s.store.ListCharacters()
 		agents := make([]map[string]any, 0, len(chars))
 		for _, c := range chars {
-			if !isOwner && meta.SystemAgent != "" && c.ID == meta.SystemAgent {
+			if meta.SystemAgent != "" && c.ID == meta.SystemAgent && (!isOwner || consoleWorn) {
 				continue
 			}
 			entry := map[string]any{"id": c.ID, "name": c.Name}
@@ -1938,21 +2546,24 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		}
 		meta := s.loadWorldMeta()
 		viewerID, isOwner := s.viewerPersonID(r)
-		sender := viewerID
-		if pc := s.playingActorFor(viewerID); pc != nil {
-			targetsConsole := false
-			if isOwner && meta.SystemAgent != "" {
-				targetsConsole = strings.Contains(body.SessionKey, meta.SystemAgent)
-				for _, m := range body.Members {
-					if m == meta.SystemAgent {
-						targetsConsole = true
-						break
-					}
+		targetsConsole := false
+		if isOwner && meta.SystemAgent != "" {
+			targetsConsole = strings.Contains(body.SessionKey, meta.SystemAgent)
+			for _, m := range body.Members {
+				if m == meta.SystemAgent {
+					targetsConsole = true
+					break
 				}
 			}
-			if !targetsConsole {
-				sender = pc.ID
-			}
+		}
+		sender := ""
+		if targetsConsole && isOwner {
+			sender = meta.UserID
+		} else if pc := s.playingActorFor(viewerID); pc != nil {
+			sender = pc.ID
+		} else {
+			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": "Pick a character to play before doing that."})
+			return
 		}
 		if body.RequestID == "" {
 			body.RequestID = fmt.Sprintf("pic-%d", time.Now().UnixNano())
@@ -1960,16 +2571,22 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 		_, _, simSec := s.world.State()
 		simMS := int64(simSec * 1000)
 		captionText := strings.TrimSpace(body.Caption)
-		// Match messaging/http.ts:514-571: call AI vision describer for the picture text, and send caption as a follow-up message.
-		text := captionText
-		if s.picDescriber != nil {
-			if desc, derr := s.picDescriber.Describe(r.Context(), ref, captionText); derr == nil && strings.TrimSpace(desc) != "" {
-				text = strings.TrimSpace(desc)
+		// Match messaging/http.ts:514-571: require vision description (refuse if vision model is off/fails),
+		// and send caption as a separate follow-up message.
+		if s.picDescriber == nil {
+			httphelper.SendJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "No picture model is configured."})
+			return
+		}
+		desc, derr := s.picDescriber.Describe(r.Context(), ref, captionText)
+		if derr != nil || strings.TrimSpace(desc) == "" {
+			errMsg := "Picture description failed."
+			if derr != nil {
+				errMsg = derr.Error()
 			}
+			httphelper.SendJSON(w, http.StatusBadGateway, map[string]any{"error": errMsg})
+			return
 		}
-		if text == "" {
-			text = "sent a picture"
-		}
+		text := strings.TrimSpace(desc)
 		chatID := body.ChatID
 		sessionKey := strings.TrimSpace(body.SessionKey)
 		if sessionKey == "" && len(body.Members) == 0 && !body.Aloud && chatID != "" {
@@ -2048,7 +2665,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 					sk := s.canonicalSendSessionKey(m, res.ChatID)
 					s.perception.Receive(m, perception.PendingItem{
 						ID: res.Message.ID, SessionKey: sk, Sender: sender, SenderName: s.actorName(sender),
-						Text: text, Timestamp: simMS, ByPlayer: sender != meta.UserID, OneToOne: len(aud) <= 2,
+						Text: "[picture: " + text + "]", Timestamp: simMS, ByPlayer: sender != meta.UserID, OneToOne: len(aud) <= 2,
 					})
 					go s.perception.Drain(m)
 				}
@@ -2096,6 +2713,7 @@ func (s *Server) registerParityRoutes(mux *http.ServeMux) {
 	})
 	// Embedding model routes (`GET /kazusa/models/embedding` & `POST /kazusa/models/embedding/select`)
 	// are mounted by `EmbeddingModelsService.RegisterHTTP` in `routes_full.go`.
+	s.registerWorldSavesRoutes(mux)
 }
 
 func mustHead(p string) []byte {

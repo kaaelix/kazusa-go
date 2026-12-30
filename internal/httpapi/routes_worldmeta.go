@@ -15,6 +15,8 @@ type worldPackageMeta struct {
 	SystemAgent          string
 	DefaultUserCharacter string
 	DefaultCharacters    []string
+	DefaultStartDate     string
+	Activities           []string
 	UserID               string
 	UserName             string
 	Welcome              []string
@@ -51,8 +53,12 @@ func (s *Server) loadWorldMeta() worldPackageMeta {
 			SystemAgent          string   `json:"systemAgent"`
 			DefaultUserCharacter string   `json:"defaultUserCharacter"`
 			DefaultCharacters    []string `json:"defaultCharacters"`
+			DefaultStartDate     string   `json:"defaultStartDate"`
 			Config               struct {
 				Welcome []string `json:"welcome"`
+				Taskman struct {
+					Categories []string `json:"categories"`
+				} `json:"taskman"`
 				User    struct {
 					ID   string `json:"id"`
 					Name string `json:"name"`
@@ -84,6 +90,8 @@ func (s *Server) loadWorldMeta() worldPackageMeta {
 	meta.SystemAgent = pkg.Kazusa.SystemAgent
 	meta.DefaultUserCharacter = pkg.Kazusa.DefaultUserCharacter
 	meta.DefaultCharacters = pkg.Kazusa.DefaultCharacters
+	meta.DefaultStartDate = pkg.Kazusa.DefaultStartDate
+	meta.Activities = pkg.Kazusa.Config.Taskman.Categories
 	meta.Welcome = pkg.Kazusa.Config.Welcome
 	if pkg.Kazusa.Config.User.ID != "" {
 		meta.UserID = pkg.Kazusa.Config.User.ID

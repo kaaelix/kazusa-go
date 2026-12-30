@@ -26,6 +26,9 @@ type WorldKazusaManifest struct {
 	DefaultGroups        []string `json:"defaultGroups,omitempty"`
 	DefaultCharacters    []string `json:"defaultCharacters,omitempty"`
 	DefaultUserCharacter string   `json:"defaultUserCharacter,omitempty"`
+	DefaultStartDate     string   `json:"defaultStartDate,omitempty"`
+	Accent               string   `json:"accent,omitempty"`
+	VisitorNote          string   `json:"visitorNote,omitempty"`
 }
 
 // WorldPackageManifest mirrors `WorldPackage` in kazusa-ref `world/package.ts`.
@@ -179,6 +182,7 @@ type GeneralSettings struct {
 	DefaultUserCharacter *string           `json:"defaultUserCharacter"`
 	DefaultGroups        []string          `json:"defaultGroups"`
 	DefaultCharacters    []string          `json:"defaultCharacters"`
+	DefaultStartDate     *string           `json:"defaultStartDate"`
 	Pictures             map[string]string `json:"pictures"`
 }
 
@@ -233,6 +237,11 @@ func GeneralOf(wp WorldPackageManifest, cast []string, dir string) GeneralSettin
 	if name == "" {
 		name = wp.Name
 	}
+	var startDate *string
+	if wp.Kazusa.DefaultStartDate != "" {
+		cp := wp.Kazusa.DefaultStartDate
+		startDate = &cp
+	}
 	return GeneralSettings{
 		DisplayName:          name,
 		Description:          wp.Description,
@@ -242,6 +251,7 @@ func GeneralOf(wp WorldPackageManifest, cast []string, dir string) GeneralSettin
 		DefaultUserCharacter: inCast(wp.Kazusa.DefaultUserCharacter),
 		DefaultGroups:        groups,
 		DefaultCharacters:    chars,
+		DefaultStartDate:     startDate,
 		Pictures:             pics,
 	}
 }
@@ -260,6 +270,8 @@ type GeneralChange struct {
 	HasDefaultGroups     bool
 	DefaultCharacters    []string
 	HasDefaultCharacters bool
+	DefaultStartDate     *string
+	HasDefaultStartDate  bool
 }
 
 // ApplyGeneral mirrors `applyGeneral` in kazusa-ref `world/general.ts`.
@@ -336,6 +348,13 @@ func ApplyGeneral(raw map[string]any, change GeneralChange, cast []string, playi
 			}
 		}
 		kazusa["defaultCharacters"] = change.DefaultCharacters
+	}
+	if change.HasDefaultStartDate {
+		if change.DefaultStartDate == nil || *change.DefaultStartDate == "" {
+			delete(kazusa, "defaultStartDate")
+		} else {
+			kazusa["defaultStartDate"] = *change.DefaultStartDate
+		}
 	}
 	if face, ok := kazusa["systemAgent"].(string); ok && face != "" {
 		if playing != "" && face == playing {

@@ -74,8 +74,76 @@ func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (stri
 		prompt = DefaultDescribePrompt
 	}
 	textPrompt := FormatDescribePrompt(prompt, "", caption)
-	dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+	b64 := base64.StdEncoding.EncodeToString(data)
 
+	client := d.Client
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	lowBase := strings.ToLower(ep.BaseURL)
+	isAnthropic := strings.Contains(lowBase, "anthropic.com") || (strings.HasPrefix(strings.ToLower(ep.Model), "claude") && !strings.Contains(lowBase, "openrouter") && !strings.Contains(lowBase, "openrp"))
+	if isAnthropic {
+		payload := map[string]any{
+			"model":      ep.Model,
+			"max_tokens": 256,
+			"messages": []map[string]any{{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "image", "source": map[string]string{"type": "base64", "media_type": mime, "data": b64}},
+					{"type": "text", "text": textPrompt},
+				},
+			}},
+		}
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return "", err
+		}
+		endpoint := strings.TrimRight(ep.BaseURL, "/") + "/messages"
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if ep.APIKey != "" {
+			req.Header.Set("x-api-key", ep.APIKey)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return "", err
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", fmt.Errorf("anthropic vision HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var parsed struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return "", err
+		}
+		var parts []string
+		for _, c := range parsed.Content {
+			if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
+				parts = append(parts, c.Text)
+			}
+		}
+		desc := PlainDescription(strings.Join(parts, " "))
+		if desc == "" {
+			return "", errors.New("anthropic vision model returned empty description")
+		}
+		d.Cache.Set(ref, caption, desc)
+		return desc, nil
+	}
+
+	dataURL := "data:" + mime + ";base64," + b64
 	payload := map[string]any{
 		"model":      ep.Model,
 		"max_tokens": 256,
@@ -101,10 +169,6 @@ func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (stri
 	req.Header.Set("Content-Type", "application/json")
 	if ep.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+ep.APIKey)
-	}
-	client := d.Client
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	resp, err := client.Do(req)
 	if err != nil {

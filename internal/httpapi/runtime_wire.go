@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,10 +20,10 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
-	"github.com/f1yingbanana/kazusa-go/internal/milestones"
 	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/f1yingbanana/kazusa-go/internal/reposearch"
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
 	"github.com/f1yingbanana/kazusa-go/internal/schale"
@@ -49,7 +50,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 	rt := s.rt
 
 	// --- Wire all 15 OpenClaw lifecycle hook subscribers (zero NO-OP hooks) ---
-	ms := milestones.NewManager(s.store)
+	ms := s.milestonesMgr()
 	rt.Bus.On(runtime.HookBeforeAgentRun, func(_ context.Context, ev *runtime.HookEvent) error {
 		if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" && !strings.HasSuffix(sk, ":brain") {
 			ev.Cancel = true
@@ -116,20 +117,27 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if v, ok := ev.Meta["toolCallId"].(string); ok {
 			callID = v
 		}
-		// Matches perception/run-limits.ts + core/turn.ts: lookup-limit (MaxLookups=2) & one activity choice per turn.
+		// Matches perception/run-limits.ts + core/turn.ts: lookup-limit (MaxLookups=2) & one activity choice per turn,
+		// resolving prose from `kazusa-results#<key>` instead of emitting raw keys.
+		resolveResultProse := func(key string) string {
+			if txt, ok, err := s.skillTextLoader(ev.AgentID).Maybe("kazusa-results#"+key, nil); err == nil && ok && strings.TrimSpace(txt) != "" {
+				return strings.TrimSpace(txt)
+			}
+			return key
+		}
 		if s.turns != nil && ev.AgentID != "" {
 			if core.LookupNames[ev.ToolName] {
 				turn := s.turns.TurnOf(ev.AgentID)
 				if turn.Lookups[ev.ToolName] >= core.MaxLookups {
 					ev.Cancel = true
-					ev.Reason = "lookup-limit"
+					ev.Reason = resolveResultProse("lookup-limit")
 					return nil
 				}
 				turn.Lookups[ev.ToolName]++
 			}
 			if activityToolNames[ev.ToolName] && !s.turns.ChooseActivity(ev.AgentID, callID) {
 				ev.Cancel = true
-				ev.Reason = "second-activity"
+				ev.Reason = resolveResultProse("second-activity")
 				return nil
 			}
 		}
@@ -137,7 +145,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			isLeave := ev.ToolName == "manage_chat" && strings.Contains(ev.ToolArgs, `"leave"`)
 			if ok, why := s.limiter.CheckToolCall(ev.RunID, ev.ToolName, callID, isLeave); !ok {
 				ev.Cancel = true
-				ev.Reason = why
+				ev.Reason = resolveResultProse(why)
 			}
 		}
 		return nil
@@ -422,6 +430,12 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 		}
 	})
+	rt.RegisterService("kazusa-skills-watch", func(ctx context.Context) error {
+		s.startSkillsWatcher()
+		<-ctx.Done()
+		skills.StopWatchingSkills()
+		return nil
+	})
 	rt.RegisterService("kazusa-messaging", func(ctx context.Context) error {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -483,7 +497,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return map[string]any{"simTime": s.currentSimMS()}, nil
 	})
 	rt.RegisterRPC("clock.time", func(_ context.Context, _ map[string]any) (any, error) {
-		return s.currentSimMS(), nil
+		return map[string]any{"time": s.currentSimMS()}, nil
 	})
 	rt.RegisterRPC("clock.setSpeed", func(_ context.Context, params map[string]any) (any, error) {
 		sp, _ := params["speed"].(float64)
@@ -643,10 +657,18 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return describeDesires(cfg, id, &rec, nowMS), nil
 	})
 	rt.RegisterRPC("location.place", func(_ context.Context, params map[string]any) (any, error) {
-		actorID, _ := params["actorId"].(string)
+		actorID, _ := params["id"].(string)
+		if actorID == "" {
+			actorID, _ = params["actorId"].(string)
+		}
 		placeID, _ := params["placeId"].(string)
 		if actorID == "" || placeID == "" {
-			return nil, fmt.Errorf("actorId and placeId required")
+			return nil, fmt.Errorf("id and placeId required")
+		}
+		if fm := s.ensureFullMap(); fm != nil {
+			if _, ok := fm.Places[placeID]; !ok {
+				return nil, fmt.Errorf("No place called %s.", placeID)
+			}
 		}
 		nowMS := s.currentSimMS()
 		var prev location.LocationRecord
@@ -655,9 +677,8 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			pos := location.PositionAt(prev, nowMS)
 			if pos.Kind == "at" {
 				oldPlace = pos.PlaceID
-				// Match location/register.ts:1117-1118: no-op when already standing at placeID.
 				if oldPlace == placeID && prev.Trip == nil {
-					return prev, nil
+					return map[string]any{"id": actorID, "at": nowMS, "record": prev, "position": pos}, nil
 				}
 			}
 		}
@@ -669,7 +690,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		s.scheduleTripArrival(actorID, nil)
 		s.onLocationMoved(actorID, rec, oldPlace, nowMS)
 		s.world.Broadcast("move", []string{actorID}, map[string]any{"location": placeID})
-		return rec, nil
+		return map[string]any{"id": actorID, "at": nowMS, "record": rec, "position": location.PositionAt(rec, nowMS)}, nil
 	})
 
 	// --- Wire all 21 original Kazusa plugin tools ---
@@ -732,8 +753,20 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			sel := s.readModelSelection()
 			provider := ""
-			if idx := strings.IndexByte(sel.Voice, '/'); idx > 0 {
-				provider = sel.Voice[:idx]
+			modelName := ""
+			if p, m, ok := strings.Cut(sel.Voice, "/"); ok {
+				provider, modelName = p, m
+			}
+			keptForModel := func() string {
+				if provider == "" {
+					return voices.ElevenLabsID
+				}
+				if provider == voices.OpenRPID {
+					if maker, _, ok := strings.Cut(modelName, "/"); ok && maker != "" {
+						return "openrp/" + maker
+					}
+				}
+				return provider
 			}
 			switch action {
 			case "", "show":
@@ -770,16 +803,18 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					vid = extracted
 				}
 				vname := ""
-				kept := provider
-				if kept == "" {
-					kept = voices.ElevenLabsID
-				}
-				if kept == voices.ElevenLabsID {
+				kept := keptForModel()
+				if provider == voices.ElevenLabsID {
 					if key, _, _, ok := s.store.GetProviderKey(voices.ElevenLabsID); ok && key != "" {
 						if lv, err := voices.ElevenLabsVoice(ctx, key, vid, nil); err == nil && lv != nil {
 							vid = lv.ID
 							vname = lv.Name
 						}
+					}
+				} else if provider == voices.OpenRPID && modelName != "" {
+					if rv, err := voices.FetchOpenRPVoice(ctx, modelName, vid, nil); err == nil && rv != nil {
+						vid = rv.ID
+						vname = rv.Name
 					}
 				}
 				if err := voices.PickVoice(ws, kept, voices.CharacterVoice{ID: vid, Name: vname, Source: "preset"}); err != nil {
@@ -795,23 +830,129 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				if strings.TrimSpace(desc) == "" {
 					return "", fmt.Errorf("`describe` needs a `description`.")
 				}
-				if err := voices.SaveVoiceStyle(ws, desc); err != nil {
+				if err := s.describeCharacterVoice(ctx, ws, desc, ""); err != nil {
 					return "", err
 				}
 			case "remove":
-				kept := provider
-				if kept == "" {
-					kept = voices.ElevenLabsID
-				}
-				if err := voices.RemoveVoice(ws, kept, true); err != nil {
+				if err := voices.RemoveVoice(ws, keptForModel(), true); err != nil {
 					return "", err
 				}
 			default:
 				return "", fmt.Errorf("unknown character_voice action: %s", action)
 			}
+			// Return full VoiceResponse (`voices/register.ts:861-900,1263-1270`).
 			vf, ver := voices.ReadVoiceProfile(ws)
-			out := map[string]any{"character": id, "style": vf.Style, "voices": vf.Voices}
-			if cv, has := voices.VoiceFor(vf, ver, provider, true, id); has {
+			availVoices := []voices.VoiceOption{}
+			var modelOpt *voices.VoiceModelOption
+			cloneCapable := true
+			if sel.Voice != "" && sel.Voice != "off" && provider != "" {
+				switch provider {
+				case "speechcpp", "speech-cpp":
+					vBase, vKey := s.voiceProviderConfig("speechcpp")
+					if vBase != "" {
+						if cats, held, rerr := voices.ReadSpeechCpp(ctx, vBase, vKey, nil); rerr == nil {
+							for _, m := range cats {
+								if m.Name == modelName {
+									cloneCapable = m.Clone
+									presets := false
+									describe := false
+									if held != nil && held.Name == m.Name {
+										cloneCapable = held.Clone
+										presets = len(held.Voices) > 0
+										for _, hv := range held.Voices {
+											if !strings.HasPrefix(hv.ID, voices.ClonePrefix) {
+												availVoices = append(availVoices, hv)
+											}
+										}
+										for _, optName := range held.Options {
+											if optName == "voice_caption" {
+												describe = true
+												break
+											}
+										}
+									}
+									modelOpt = &voices.VoiceModelOption{
+										Ref: sel.Voice, Provider: "speechcpp", Name: m.Name,
+										Available: true, Languages: m.Languages, Presets: presets,
+										Clone: cloneCapable, Describe: describe,
+									}
+									break
+								}
+							}
+						}
+					}
+				case voices.ElevenLabsID:
+					cloneCapable = false
+					modelOpt = &voices.VoiceModelOption{
+						Ref: sel.Voice, Provider: voices.ElevenLabsID, Name: modelName,
+						Available: true, Presets: true, Library: voices.ElevenLabsLibURL,
+					}
+					if _, vKey := s.voiceProviderConfig(voices.ElevenLabsID); vKey != "" {
+						if pl, err := voices.FetchElevenLabsVoices(ctx, vKey, nil); err == nil {
+							availVoices = pl
+						}
+					}
+				case "openai":
+					cloneCapable = false
+					modelOpt = &voices.VoiceModelOption{Ref: sel.Voice, Provider: "openai", Name: modelName, Available: true, Presets: true}
+					availVoices = voices.OpenAIVoices()
+				case "google":
+					cloneCapable = false
+					modelOpt = &voices.VoiceModelOption{Ref: sel.Voice, Provider: "google", Name: modelName, Available: true, Presets: true}
+					availVoices = voices.GeminiVoices()
+				case voices.OpenRPID:
+					modelOpt = &voices.VoiceModelOption{
+						Ref: sel.Voice, Provider: voices.OpenRPID, Name: modelName,
+						Available: true, Presets: true, Clone: true, Library: voices.LibraryOf(modelName), KeptAs: keptForModel(),
+					}
+				}
+			}
+			picks := make([]map[string]any, 0, len(vf.Voices))
+			for kept, cv := range vf.Voices {
+				picks = append(picks, map[string]any{"kept": kept, "voice": cv})
+			}
+			shownVoices := availVoices
+			moreVoices := 0
+			if len(shownVoices) > 80 {
+				moreVoices = len(shownVoices) - 80
+				shownVoices = shownVoices[:80]
+			}
+			out := map[string]any{
+				"voices": shownVoices,
+				"picks":  picks,
+			}
+			if moreVoices > 0 {
+				out["moreVoices"] = moreVoices
+			}
+			if modelOpt != nil {
+				out["model"] = modelOpt
+			}
+			if vf.Style != "" {
+				out["style"] = vf.Style
+			}
+			if _, recMeta, recSec, recSaved, hasRec := voices.ReadRecordingInfo(ws); hasRec {
+				recObj := map[string]any{
+					"source":  recMeta.Source,
+					"seconds": recSec,
+					"saved":   recSaved,
+				}
+				if recMeta.Description != "" {
+					recObj["description"] = recMeta.Description
+				}
+				if recMeta.File != "" {
+					recObj["file"] = recMeta.File
+				}
+				out["recording"] = recObj
+			}
+			if cv, has := voices.VoiceFor(vf, ver, keptForModel(), cloneCapable, id); has {
+				if cv.Name == "" {
+					for _, av := range availVoices {
+						if av.ID == cv.ID && av.Name != "" {
+							cv.Name = av.Name
+							break
+						}
+					}
+				}
 				out["voice"] = cv
 			}
 			b, _ := json.Marshal(out)
@@ -928,10 +1069,35 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		},
 		Grep: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
 			pat, _ := args["pattern"].(string)
-			if s.wikiDir == "" || pat == "" {
+			root := s.worldRootDir()
+			if root == "" {
+				root = s.wikiDir
+			}
+			if root != "" {
+				if rr := reposearch.FindRepoRoot(root); rr != "" {
+					root = rr
+				}
+			}
+			if root == "" || pat == "" {
 				return `{"matches":[]}`, nil
 			}
-			res, err := reposearch.GrepRepo(s.wikiDir, s.wikiDir, reposearch.GrepOptions{Pattern: pat, MaxResults: 15})
+			opts := reposearch.GrepOptions{Pattern: pat, MaxResults: 100}
+			if ic, ok := args["ignoreCase"].(bool); ok {
+				opts.IgnoreCase = &ic
+			}
+			if p, ok := args["path"].(string); ok {
+				opts.Path = strings.TrimSpace(p)
+			}
+			if g, ok := args["glob"].(string); ok {
+				opts.Glob = strings.TrimSpace(g)
+			}
+			if mr, ok := args["maxResults"].(float64); ok && mr > 0 {
+				opts.MaxResults = int(mr)
+				if opts.MaxResults > 500 {
+					opts.MaxResults = 500
+				}
+			}
+			res, err := reposearch.GrepRepo(root, root, opts)
 			if err != nil {
 				return "", err
 			}
@@ -939,30 +1105,48 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			return string(b), nil
 		},
 		KnowledgeExplain: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["id"].(string)
+			pageID, _ := args["page"].(string)
+			if pageID == "" {
+				pageID, _ = args["id"].(string)
+			}
 			agent, _ := args["agent"].(string)
 			mi := s.ensureFullMemoryIndex()
 			if mi == nil {
 				return "", fmt.Errorf("wiki index not available")
 			}
 			wm := mi.World()
-			if _, ok := wm.Pages[id]; !ok {
-				return "", fmt.Errorf("page not found: %s", id)
+			if agent != "" && pageID == "" {
+				// Return full knowledge footprint for `agent` (`memory/register.ts:1320-1337`).
+				personal := mi.Personal(agent)
+				exp := make(map[string]bool, len(personal))
+				for k := range personal {
+					exp[k] = true
+				}
+				fp := wm.Footprint(agent, exp)
+				counts := map[string]int{}
+				for d, ids := range fp {
+					counts[string(d)] = len(ids)
+				}
+				b, _ := json.Marshal(map[string]any{"agent": agent, "footprint": fp, "counts": counts})
+				return string(b), nil
+			}
+			if _, ok := wm.Pages[pageID]; !ok {
+				return "", fmt.Errorf("page not found: %s", pageID)
 			}
 			if agent != "" {
-				_, hasOwn := mi.Personal(agent)[id]
-				k := wm.Depth(agent, id, hasOwn)
-				b, _ := json.Marshal(map[string]any{"id": id, "agent": agent, "knowledge": k})
+				_, hasOwn := mi.Personal(agent)[pageID]
+				k := wm.Depth(agent, pageID, hasOwn)
+				b, _ := json.Marshal(map[string]any{"id": pageID, "page": pageID, "agent": agent, "knowledge": k})
 				return string(b), nil
 			}
 			chars, _ := s.store.ListCharacters()
 			well, knows, heard := []string{}, []string{}, []string{}
 			for _, c := range chars {
-				if c.ID == id {
+				if c.ID == pageID {
 					continue
 				}
-				_, hasOwn := mi.Personal(c.ID)[id]
-				switch wm.Depth(c.ID, id, hasOwn).Depth {
+				_, hasOwn := mi.Personal(c.ID)[pageID]
+				switch wm.Depth(c.ID, pageID, hasOwn).Depth {
 				case memory.DepthIntimate:
 					well = append(well, c.ID)
 				case memory.DepthFamiliar:
@@ -971,17 +1155,17 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					heard = append(heard, c.ID)
 				}
 			}
-			b, _ := json.Marshal(map[string]any{"id": id, "well": well, "knows": knows, "heard": heard})
+			b, _ := json.Marshal(map[string]any{"id": pageID, "page": pageID, "well": well, "knows": knows, "heard": heard})
 			return string(b), nil
 		},
 		MapRemovePlace: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
 			id, _ := args["id"].(string)
 			wf, _ := location.LoadWorld(s.wikiDir, nil)
-			var fm *location.FullWorldMap
+			var beforeMap *location.FullWorldMap
 			if wf != nil {
-				fm = wf.Map
+				beforeMap = wf.Map
 			}
-			out, err := location.ApplyPlaceEdit(s.wikiDir, fm, location.PlaceEditSpec{Remove: []string{id}}, s.wikiDir)
+			out, err := location.ApplyPlaceEdit(s.wikiDir, beforeMap, location.PlaceEditSpec{Remove: []string{id}}, s.wikiDir)
 			if err != nil {
 				return "", err
 			}
@@ -994,7 +1178,41 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			s.invalidateFullMap()
 			invalidatePlacesCache()
 			s.invalidateFullMemoryIndex()
-			b, _ := json.Marshal(out)
+			// Relocate any characters & update trips off removed places (`location/register.ts:1132-1232`).
+			afterMap := s.ensureFullMap()
+			relocated := []map[string]any{}
+			if beforeMap != nil && afterMap != nil && s.store != nil {
+				simMS := s.currentSimMS()
+				chars, _ := s.store.ListCharacters()
+				for _, c := range chars {
+					var locRec location.LocationRecord
+					if !s.store.GetAgentJSON(c.ID, "location", &locRec) || (locRec.PlaceID == "" && locRec.Trip == nil) {
+						continue
+					}
+					next := location.ComputeRelocation(locRec, simMS, beforeMap, afterMap, nil, "")
+					if next == nil {
+						continue
+					}
+					if next.Kind == "updated" && next.Record != nil {
+						_ = s.store.SetAgentJSON(c.ID, "location", *next.Record)
+					} else if next.Kind == "moved" && next.PlaceID != "" {
+						from := locRec.PlaceID
+						_ = s.store.MoveCharacter(c.ID, next.PlaceID)
+						_ = s.store.SetAgentJSON(c.ID, "location", location.LocationRecord{PlaceID: next.PlaceID, Since: simMS})
+						if s.msgSvc != nil && from != "" {
+							s.msgSvc.LeavePlace(c.ID, from, "", simMS)
+						}
+						if s.world != nil {
+							s.world.Broadcast("move", []string{c.ID}, map[string]any{"location": next.PlaceID})
+						}
+						relocated = append(relocated, map[string]any{"id": c.ID, "from": from, "to": next.PlaceID})
+					}
+				}
+			}
+			if s.world != nil {
+				s.world.Broadcast("places", nil, nil)
+			}
+			b, _ := json.Marshal(map[string]any{"changed": out.Changed, "remove": out.Remove, "relocated": relocated})
 			return string(b), nil
 		},
 		MapRenamePlace: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
@@ -1008,9 +1226,45 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				if err != nil {
 					return "", err
 				}
+				// Update character locations and in-flight trips pointing at `from` -> `to`.
+				if s.store != nil {
+					chars, _ := s.store.ListCharacters()
+					for _, c := range chars {
+						var locRec location.LocationRecord
+						if s.store.GetAgentJSON(c.ID, "location", &locRec) {
+							dirty := false
+							if locRec.PlaceID == from {
+								locRec.PlaceID = to
+								_ = s.store.MoveCharacter(c.ID, to)
+								dirty = true
+							}
+							if locRec.Trip != nil {
+								if locRec.Trip.To == from {
+									locRec.Trip.To = to
+									dirty = true
+								}
+								for i := range locRec.Trip.Legs {
+									if locRec.Trip.Legs[i].PlaceID == from {
+										locRec.Trip.Legs[i].PlaceID = to
+										dirty = true
+									}
+								}
+							}
+							if dirty {
+								_ = s.store.SetAgentJSON(c.ID, "location", locRec)
+								if s.world != nil {
+									s.world.Broadcast("move", []string{c.ID}, map[string]any{"location": locRec.PlaceID})
+								}
+							}
+						}
+					}
+				}
 				s.invalidateFullMap()
 				invalidatePlacesCache()
 				s.invalidateFullMemoryIndex()
+				if s.world != nil {
+					s.world.Broadcast("places", nil, nil)
+				}
 				b, _ := json.Marshal(map[string]any{"from": from, "to": to, "changed": changed})
 				return string(b), nil
 			}
@@ -1032,11 +1286,24 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			s.invalidateFullMap()
 			invalidatePlacesCache()
 			s.invalidateFullMemoryIndex()
+			if s.world != nil {
+				s.world.Broadcast("places", nil, nil)
+			}
 			b, _ := json.Marshal(out)
 			return string(b), nil
 		},
 		MapRoute: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
 			from, _ := args["from"].(string)
+			to, _ := args["to"].(string)
+			if fm := s.ensureFullMap(); fm != nil && from != "" && to != "" {
+				route, rerr := fm.RouteBetweenFull(from, to)
+				if rerr != nil {
+					b, _ := json.Marshal(map[string]any{"from": from, "to": to, "reachable": false, "error": rerr.Error()})
+					return string(b), nil
+				}
+				b, _ := json.Marshal(map[string]any{"from": from, "to": to, "reachable": true, "route": route, "summary": location.DescribeTravelRoute(route)})
+				return string(b), nil
+			}
 			if s.worldMap == nil {
 				return `{"routes":[]}`, nil
 			}
@@ -1044,9 +1311,21 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			return string(b), nil
 		},
 		MemoryConsolidate: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["agentId"].(string)
+			id, _ := args["agent"].(string)
+			if id == "" {
+				id, _ = args["agentId"].(string)
+			}
 			if id == "" {
 				id = tc.AgentID
+			}
+			sleepSvc := s.ensureSleepService()
+			if night := sleepSvc.BeginManualNight(id, false); night != nil {
+				bURL, key, mdl := s.loadLLMConfig("")
+				if offer := sleepSvc.BuildOffer(id, night, ""); offer != "" && bURL != "" && mdl != "" && s.llm != nil {
+					go s.runCharacterTurn("tasks:"+id, id, fmt.Sprintf("sleep-tool-%s-%d", id, time.Now().UnixNano()), offer, bURL, key, mdl, tc.SimTimeMS, false, false)
+					b, _ := json.Marshal(map[string]any{"asked": id, "runId": night.ID})
+					return string(b), nil
+				}
 			}
 			run, err := s.runSleepConsolidation(ctx, id, tc.SimTimeMS)
 			if err != nil {
@@ -1056,49 +1335,45 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			return string(b), nil
 		},
 		MemoryPreview: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["agentId"].(string)
+			id, _ := args["agent"].(string)
+			if id == "" {
+				id, _ = args["agentId"].(string)
+			}
 			if id == "" {
 				id = tc.AgentID
 			}
-			stimulus, _ := args["stimulus"].(string)
+			stimulus, _ := args["text"].(string)
+			if stimulus == "" {
+				stimulus, _ = args["stimulus"].(string)
+			}
 			if stimulus == "" {
 				stimulus, _ = args["query"].(string)
 			}
-			if oym := s.recollectOnYourMind(id, stimulus, "", "", nil, tc.SimTimeMS, 1500); oym != "" {
-				return oym, nil
-			}
-			mems, err := s.store.SearchMemories(id, stimulus, 15)
-			if err != nil {
-				return "", err
-			}
-			b, _ := json.Marshal(mems)
+			oym := s.recollectOnYourMind(id, stimulus, "", "", nil, tc.SimTimeMS, 2000)
+			b, _ := json.Marshal(map[string]any{"onYourMind": oym, "ids": []string{}})
 			return string(b), nil
 		},
 		MemoryRestore: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["agentId"].(string)
+			id, _ := args["agent"].(string)
+			if id == "" {
+				id, _ = args["agentId"].(string)
+			}
 			if id == "" {
 				id = tc.AgentID
 			}
+			runID, _ := args["run"].(string)
 			sleepSvc := s.ensureSleepService()
 			if runs := sleepSvc.Runs(id); len(runs) > 0 {
-				if ok, err := sleepSvc.Restore(id, runs[0].ID); err == nil && ok {
-					return fmt.Sprintf(`{"restoredSleepRun":%q}`, runs[0].ID), nil
+				if runID == "" {
+					runID = runs[0].ID
+				}
+				if ok, err := sleepSvc.Restore(id, runID); err == nil && ok {
+					return fmt.Sprintf(`{"restoredSleepRun":%q,"run":%q}`, runID, runID), nil
 				}
 			}
-			var snap []store.MemoryNote
-			if !s.store.GetAgentJSON(id, "memory_backup", &snap) {
-				return `{"restored":0}`, nil
-			}
-			for _, m := range snap {
-				_ = s.store.AppendMemory(id, m.Topic, m.Content, m.SimTimeMS)
-			}
-			return fmt.Sprintf(`{"restored":%d}`, len(snap)), nil
+			return `{"restored":0}`, nil
 		},
-		RefreshSkills: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["agentId"].(string)
-			if id == "" {
-				id = tc.AgentID
-			}
+		RefreshSkills: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
 			var extra []string
 			if s.wikiDir != "" {
 				ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")
@@ -1106,12 +1381,43 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					extra = append(extra, ws)
 				}
 			}
-			found := skills.CharacterSkills(extra, []string{id}, skills.EngineSkills(), s.safeWorkspaceDir)
-			names := make([]string, 0, len(found))
-			for n := range found {
-				names = append(names, n)
+			chars, _ := s.store.ListCharacters()
+			agentIDs := make([]string, 0, len(chars))
+			for _, c := range chars {
+				agentIDs = append(agentIDs, c.ID)
 			}
-			b, _ := json.Marshal(map[string]any{"skills": names})
+			found := skills.CharacterSkills(extra, agentIDs, skills.EngineSkills(), s.safeWorkspaceDir)
+			sharedNames := []string{}
+			ownNames := map[string][]string{}
+			allNames := make([]string, 0, len(found))
+			var prevRevs map[string]string
+			_ = s.store.GetWorldJSON("skills_revisions", &prevRevs)
+			if prevRevs == nil {
+				prevRevs = map[string]string{}
+			}
+			nextRevs := make(map[string]string, len(found))
+			changedNames := []string{}
+			wr := s.worldRootDir()
+			for name, copies := range found {
+				allNames = append(allNames, name)
+				for _, cp := range copies {
+					if cp.Owner == "world" {
+						sharedNames = append(sharedNames, name)
+					} else {
+						ownNames[cp.Owner] = append(ownNames[cp.Owner], name)
+					}
+				}
+				rev := skills.SkillRevision(name, copies, wr)
+				nextRevs[name] = rev
+				if prevRevs[name] != rev {
+					changedNames = append(changedNames, name)
+				}
+			}
+			_ = s.store.SetWorldJSON("skills_revisions", nextRevs)
+			sort.Strings(allNames)
+			sort.Strings(sharedNames)
+			sort.Strings(changedNames)
+			b, _ := json.Marshal(map[string]any{"shared": sharedNames, "own": ownNames, "changed": changedNames, "skills": allNames})
 			return string(b), nil
 		},
 		SetState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
@@ -1298,17 +1604,22 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		},
 		WorldAudit: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
 			chars, _ := s.store.ListCharacters()
-			places, _ := s.store.ListPlaces()
-			wm := s.buildWorldModelFromWiki()
-			findings := s.lintWiki("")
-			b, _ := json.Marshal(map[string]any{
-				"characters":   len(chars),
-				"places":       len(places),
-				"wikiPages":    len(wm.Pages),
-				"lintFindings": len(findings),
-				"simTime":      s.currentSimMS(),
-				"runtime":      rt.Snapshot(),
-			})
+			agentIDs := make([]string, 0, len(chars))
+			for _, c := range chars {
+				agentIDs = append(agentIDs, c.ID)
+			}
+			mi := s.ensureFullMemoryIndex()
+			var wm *memory.WorldModel
+			personalFn := func(string) map[string]markdown.Page { return nil }
+			if mi != nil {
+				wm = mi.World()
+				personalFn = mi.Personal
+			} else {
+				wm = s.buildWorldModelFromWiki()
+			}
+			meta := s.loadWorldMeta()
+			audit := memory.AuditWorld(wm, agentIDs, personalFn, meta.SystemAgent)
+			b, _ := json.Marshal(audit)
 			return string(b), nil
 		},
 		WorldUpdate: func(ctx context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
@@ -1344,7 +1655,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					s.perception.RecordIgnored(c.ID, "deferred", []perception.PendingItem{item}, cid)
 					return
 				}
-				verdict := s.decideIncoming(ctx, c.ID, cid, "clock", prompt, simMS, grp, false)
+				verdict := s.decideIncoming(ctx, c.ID, cid, "clock", "clock", prompt, simMS, grp, false)
 				if verdict.Choice == "IGNORE" || verdict.Choice == "DEFER" {
 					out := "ignored"
 					if verdict.Choice == "DEFER" {
@@ -1666,10 +1977,12 @@ func (s *Server) runSleepConsolidation(ctx context.Context, agentID string, simM
 				full := append(existing, []byte(entry)...)
 				_ = os.WriteFile(p, full, 0o644)
 				fullText = string(full)
+				recorder.NoteWrite(p, fullText)
 			} else if os.IsNotExist(err) {
 				_ = os.MkdirAll(filepath.Dir(p), 0o755)
 				_ = os.WriteFile(p, []byte(entry), 0o644)
 				fullText = entry
+				recorder.NoteWrite(p, fullText)
 			}
 			if s.memIndex != nil {
 				pg := markdown.ParsePage(fullText, "MEMORY.md")

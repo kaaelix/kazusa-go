@@ -84,7 +84,20 @@ func ReadMachine(folder, cgroup string) MachineReading {
 		used := cur - inactive
 		var limit float64
 		if maxStr == "max" {
-			limit = 0
+			// Fallback to host MemTotal from /proc/meminfo matching `machine/readings.ts:44`.
+			if mi := readFileQuiet("/proc/meminfo"); mi != "" {
+				for _, line := range strings.Split(mi, "\n") {
+					if strings.HasPrefix(line, "MemTotal:") {
+						f := strings.Fields(line)
+						if len(f) >= 2 {
+							if kb, err := strconv.ParseFloat(f[1], 64); err == nil && kb > 0 {
+								limit = kb * 1024
+							}
+						}
+						break
+					}
+				}
+			}
 		} else if l, err := strconv.ParseFloat(maxStr, 64); err == nil {
 			limit = l
 		}

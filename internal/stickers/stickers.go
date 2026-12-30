@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -55,6 +56,7 @@ var contentTypes = map[string]string{
 	".jpeg": "image/jpeg",
 	".webp": "image/webp",
 	".gif":  "image/gif",
+	".avif": "image/avif",
 }
 
 func readManifest(path string) Manifest {
@@ -77,7 +79,18 @@ func DeclaredOutfits(workspace string) map[string]string {
 }
 
 func splitPictureName(name string, outfits map[string]string) (prefix, rest string) {
+	// Deterministic longest-prefix match instead of randomized map iteration.
+	keys := make([]string, 0, len(outfits))
 	for word := range outfits {
+		keys = append(keys, word)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if len(keys[i]) != len(keys[j]) {
+			return len(keys[i]) > len(keys[j])
+		}
+		return keys[i] < keys[j]
+	})
+	for _, word := range keys {
 		if strings.HasPrefix(name, word+"-") {
 			return word, name[len(word)+1:]
 		}
@@ -106,9 +119,6 @@ func ReadStickers(workspace string) StickerSet {
 			continue
 		}
 		name := strings.TrimSuffix(e.Name(), ext)
-		if manifest.Stickers[name].Hidden {
-			continue
-		}
 		full := filepath.Join(dir, e.Name())
 		fi, err := e.Info()
 		if err != nil {
@@ -179,7 +189,13 @@ func StickerText(senderName string, s Sticker) string {
 }
 
 func StickerURL(agentID string, s Sticker) string {
-	return fmt.Sprintf("/kazusa/sticker?id=%s&name=%s&v=%s", agentID, s.Name, s.Version)
+	q := url.Values{}
+	q.Set("id", agentID)
+	q.Set("name", s.Name)
+	if s.Version != "" {
+		q.Set("v", s.Version)
+	}
+	return "/kazusa/sticker?" + q.Encode()
 }
 
 // RegisterHTTP mounts `GET /kazusa/sticker?id=&name=&v=` mirroring `stickers/http.ts`.

@@ -10,8 +10,27 @@ const MaxTurnNoteChars = 400
 
 var (
 	reNoReply      = regexp.MustCompile(`\bNO_REPLY\b`)
-	reSpeechMarkup = regexp.MustCompile(`\[(?:face|sticker)\s*=|` + "`(?:speak|send_message)`" + `|\b(?:speak|send_message)[({]|<\|?[\w"]*\|>`)
+	reSpeechMarkup = regexp.MustCompile(`\[(?:face|sticker)\s*=|` + "`(?:speak|send_message)`" + `|\b(?:speak|send_message|start_task|delay_task)[({]|"(?:speak|send_message|start_task|delay_task)"\s*:|<\|?[\w"]*\|>`)
 )
+
+// WithoutSilent strips `NO_REPLY` from closing text (`taskman/notes.ts` #272).
+func WithoutSilent(raw string) string {
+	return strings.TrimSpace(reNoReply.ReplaceAllString(raw, ""))
+}
+
+// ClosingOf classifies a non-tool closing assistant reply into `"typed"`, `"note"`, `"silent"`, or `""` (#272).
+func ClosingOf(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	if reSpeechMarkup.MatchString(raw) {
+		return "typed"
+	}
+	if hasLetterOrDigit(WithoutSilent(raw)) {
+		return "note"
+	}
+	return "silent"
+}
 
 type TurnNote struct {
 	RunID string `json:"runId"`

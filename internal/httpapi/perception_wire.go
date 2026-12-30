@@ -8,7 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
+	"github.com/f1yingbanana/kazusa-go/internal/markdown"
+	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
@@ -334,6 +337,10 @@ func (s *Server) initPerceptionWiring() {
 			default:
 				text = fmt.Sprintf("On your way through %s, you notice %s there.", pName, whoLabel)
 			}
+			// Judge sighting via `location-judgment` (`notice` likelihood + seeded roll, `location/register.ts:868-941`).
+			if !s.judgeSightingNotice(agentID, present, obsPlace, kind, inGroupHuddle, at) {
+				return "", false
+			}
 			if !obsPassing && !subjPassing {
 				seen := make(map[string]bool, len(obsLoc.Noticed))
 				for _, nid := range obsLoc.Noticed {
@@ -346,6 +353,23 @@ func (s *Server) initPerceptionWiring() {
 					}
 				}
 				_ = s.store.SetAgentJSON(agentID, "location", obsLoc)
+			}
+			// Append `location.noticed` ledger row and broadcast `journal` SSE event (`location/register.ts:925-941`).
+			s.appendTaskLedger(agentID, text, at, "location.noticed", map[string]any{
+				"place":  obsPlace,
+				"kind":   kind,
+				"others": present,
+			})
+			if s.world != nil {
+				actors := append([]string{agentID}, present...)
+				s.world.Broadcast("journal", actors, map[string]any{
+					"event": map[string]any{
+						"simTime": at,
+						"kind":    "location.noticed",
+						"actors":  actors,
+						"payload": map[string]any{"place": obsPlace, "kind": kind, "others": present, "text": text},
+					},
+				})
 			}
 			return text, true
 		},
@@ -377,16 +401,127 @@ func (s *Server) initPerceptionWiring() {
 	p.Recover()
 }
 
-// evaluatePerceptionDecision bridges `PerceptionEngine.Classify` / `DrainState` to our rubric v30 LLM scorer.
+// judgeSightingNotice mirrors `location/judgment.ts:62-138` (`location-judgment` `notice` rubric + `SeededRoll`).
+func (s *Server) judgeSightingNotice(observerID string, others []string, placeID, moment string, talkingTogether bool, simMS int64) bool {
+	bURL, key, mdl := s.loadDecisionLLMConfig()
+	if bURL == "" || mdl == "" || !decisionCB.Allow(time.Now()) {
+		return true
+	}
+	seed := []any{observerID, placeID, moment, strings.Join(others, ","), simMS / 60_000}
+	var wm *memory.WorldModel
+	var personal map[string]markdown.Page
+	if mi := s.ensureFullMemoryIndex(); mi != nil {
+		wm = mi.World()
+		personal = mi.Personal(observerID)
+	}
+	othersState := make([]map[string]any, 0, len(others))
+	for _, oid := range others {
+		_, them, yours, hasYours := s.buildAcquaintance(wm, personal, observerID, oid)
+		if hasYours {
+			them["whatTheObserverKnowsOfThem"] = yours
+		}
+		othersState = append(othersState, them)
+	}
+	obsBrief, _, _, _ := s.buildAcquaintance(wm, personal, observerID, observerID)
+	stateObj := map[string]any{
+		"simulationTime":  contextengine.FormatSimTime(simMS),
+		"place":           placeID,
+		"moment":          moment,
+		"observer":        obsBrief,
+		"others":          othersState,
+		"talkingTogether": talkingTogether,
+	}
+	stateBytes, _ := json.Marshal(stateObj)
+	rubric := s.skillTextLoader(observerID).RubricInstructions("location-judgment")
+	if rubric == "" {
+		rubric = "Judge how likely the observer notices the other person(s) here in this moment."
+	}
+	jctx, cancel := context.WithTimeout(context.Background(), time.Duration(location.DefaultLocationConfig("").JudgmentTimeoutMS)*time.Millisecond)
+	defer cancel()
+	fallbackRoll := func(note string) bool {
+		return location.DecideJudgment(location.LikelihoodUnlikely, location.DefaultLikelihoodProbabilities, seed, "fallback", note).Happens
+	}
+	word := location.LikelihoodUnlikely
+	if ans, ju, handled, err := s.callDecisionQuestions(jctx, observerID, string(stateBytes), map[string]any{
+		"notice": map[string]any{
+			"type":         "choice",
+			"instructions": rubric,
+			"criteria": map[string]string{
+				"certain":   "Bound to see each other immediately.",
+				"likely":    "Good chance of noticing them.",
+				"even":      "Could go either way.",
+				"unlikely":  "Easy to miss in passing or busy space.",
+				"no chance": "No realistic chance of noticing them.",
+			},
+		},
+	}); handled {
+		s.recordDecisionUsage(observerID, s.decisionProviderName(), mdl, ju, err != nil)
+		if err != nil {
+			return fallbackRoll(err.Error())
+		}
+		switch strings.ToLower(jevAnswerChoice(ans, "notice")) {
+		case "certain":
+			word = location.LikelihoodCertain
+		case "likely":
+			word = location.LikelihoodLikely
+		case "even":
+			word = location.LikelihoodEven
+		case "unlikely":
+			word = location.LikelihoodUnlikely
+		case "no chance", "no_chance":
+			word = location.LikelihoodNoChance
+		default:
+			return fallbackRoll("unusable answer")
+		}
+	} else if s.llm != nil && bURL != "" && mdl != "" {
+		raw, err := s.llm.ChatCompletion(jctx, bURL, key, mdl, []providers.ChatMessage{
+			{Role: "system", Content: rubric + "\n\nReply ONLY with one label: certain, likely, even, unlikely, or no chance."},
+			{Role: "user", Content: string(stateBytes)},
+		}, 24)
+		if err != nil {
+			return fallbackRoll(err.Error())
+		}
+		low := strings.ToLower(strings.TrimSpace(raw))
+		switch {
+		case strings.Contains(low, "no chance"):
+			word = location.LikelihoodNoChance
+		case strings.Contains(low, "unlikely"):
+			word = location.LikelihoodUnlikely
+		case strings.Contains(low, "certain"):
+			word = location.LikelihoodCertain
+		case strings.Contains(low, "even"):
+			word = location.LikelihoodEven
+		case strings.Contains(low, "likely"):
+			word = location.LikelihoodLikely
+		default:
+			return fallbackRoll("unusable answer")
+		}
+	} else {
+		return fallbackRoll("no decision runtime")
+	}
+	return location.DecideJudgment(word, location.DefaultLikelihoodProbabilities, seed, "model", "").Happens
+}
+
+// evaluatePerceptionDecision bridges `PerceptionEngine.Classify` / `DrainState` to our rubric v30 decision gate.
 func (s *Server) evaluatePerceptionDecision(ctx context.Context, req perception.DecisionRequest) perception.DecisionResult {
-	bURL, key, mdl := s.loadLLMConfig("")
+	bURL, key, mdl := s.loadDecisionLLMConfig()
 	if s.llm == nil || bURL == "" || mdl == "" {
-		return perception.DecisionResult{OK: false, Reason: "decision model unavailable"}
+		return perception.DecisionResult{OK: false, Reason: "decision model off or unavailable"}
 	}
-	var lines []string
-	for _, it := range req.Incoming {
-		lines = append(lines, fmt.Sprintf("[%s] %s", it.SenderName, it.Text))
+	var curTask taskman.ActiveTask
+	hasTask := s.store != nil && s.store.GetAgentJSON(req.AgentID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(s.currentSimMS())
+	firstSender, firstName, firstText := "", "", ""
+	chatID := ""
+	if len(req.Incoming) > 0 {
+		firstSender = req.Incoming[0].Sender
+		firstName = req.Incoming[0].SenderName
+		firstText = req.Incoming[0].Text
+		if _, after, ok := strings.Cut(req.Incoming[0].SessionKey, ":chat:"); ok {
+			chatID = after
+		}
 	}
+	payload, counts, _ := s.buildFullDecisionContext(req.AgentID, chatID, firstSender, firstName, firstText, s.currentSimMS(), hasTask, curTask)
+	pb, _ := json.Marshal(payload)
 	asleep := req.ActiveTask != nil && req.ActiveTask.Type == string(taskman.CatSleeping)
 	dctx, cancel := context.WithTimeout(ctx, time.Duration(perception.DefaultConfig().DecisionTimeoutMS)*time.Millisecond)
 	defer cancel()
@@ -399,7 +534,7 @@ func (s *Server) evaluatePerceptionDecision(ctx context.Context, req perception.
 				s.actorName(req.AgentID), req.Question, asleep, req.BrainStatus,
 			),
 		},
-		{Role: "user", Content: strings.Join(lines, "\n")},
+		{Role: "user", Content: string(pb)},
 	}, 160)
 	if err != nil {
 		return perception.DecisionResult{OK: false, Reason: err.Error()}
@@ -412,14 +547,21 @@ func (s *Server) evaluatePerceptionDecision(ctx context.Context, req perception.
 	for k, v := range parsed {
 		ans[k] = perception.DecisionAnswer{Type: "choice", Choice: strings.ToUpper(strings.TrimSpace(v))}
 	}
+	habit := perception.HabitOrdinary
+	weights := perception.DefaultReplyWeights()
+	again := perception.DefaultAgainConfig()
+	if pr := s.loadPerceptionRubric(req.AgentID); pr != nil {
+		habit, weights, again = pr.Habit, pr.Weights, pr.Again
+	}
+	counts.Asleep = asleep
 	return perception.DecisionResult{
 		OK:      true,
 		Answers: ans,
 		Reply: &perception.ReplyFacts{
-			Habit:   perception.HabitOrdinary,
-			Weights: perception.DefaultReplyWeights(),
-			Again:   perception.DefaultAgainConfig(),
-			Counts:  perception.ReplyCounts{Asleep: asleep},
+			Habit:   habit,
+			Weights: weights,
+			Again:   again,
+			Counts:  counts,
 		},
 	}
 }

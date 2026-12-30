@@ -20,10 +20,14 @@ type ProviderSpec struct {
 	DefaultModel string `json:"defaultModel"`
 }
 
-// BuiltinCatalog mirrors the 15+ providers bundled in apps/kazusa/package.json.
+// BuiltinCatalog mirrors the providers bundled in apps/kazusa/package.json + packages/client.
 var BuiltinCatalog = map[string]ProviderSpec{
-	"openrp":     {ID: "openrp", Name: "OpenRP", BaseURL: "https://api.openrp.ai/v1", DefaultModel: "openrp/default"},
+	"openrp":     {ID: "openrp", Name: "OpenRP", BaseURL: "https://openrp.ai/api/v1", DefaultModel: "openrp/default"},
 	"openai":     {ID: "openai", Name: "OpenAI", BaseURL: "https://api.openai.com/v1", DefaultModel: "gpt-4o-mini"},
+	"anthropic":  {ID: "anthropic", Name: "Anthropic", BaseURL: "https://api.anthropic.com/v1", DefaultModel: "claude-sonnet-4-5"},
+	"google":     {ID: "google", Name: "Google Gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", DefaultModel: "gemini-2.5-flash"},
+	"xai":        {ID: "xai", Name: "xAI", BaseURL: "https://api.x.ai/v1", DefaultModel: "grok-3-mini"},
+	"typesafe":   {ID: "typesafe", Name: "TypeSafe (Jev)", BaseURL: "https://api.typesafe.ai/v1", DefaultModel: "jev-1.14.0"},
 	"openrouter": {ID: "openrouter", Name: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", DefaultModel: "deepseek/deepseek-chat"},
 	"deepseek":   {ID: "deepseek", Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", DefaultModel: "deepseek-chat"},
 	"groq":       {ID: "groq", Name: "Groq", BaseURL: "https://api.groq.com/openai/v1", DefaultModel: "llama-3.3-70b-versatile"},
@@ -41,6 +45,8 @@ var BuiltinCatalog = map[string]ProviderSpec{
 	"zai":        {ID: "zai", Name: "Z.AI", BaseURL: "https://api.z.ai/api/paas/v4", DefaultModel: "glm-4.5"},
 	"together":   {ID: "together", Name: "Together", BaseURL: "https://api.together.xyz/v1", DefaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
 	"ollama":     {ID: "ollama", Name: "Ollama (Local)", BaseURL: "http://127.0.0.1:11434/v1", DefaultModel: "llama3.2"},
+	"lmstudio":   {ID: "lmstudio", Name: "LM Studio", BaseURL: "http://127.0.0.1:1234/v1", DefaultModel: "local-model"},
+	"huggingface": {ID: "huggingface", Name: "Hugging Face", BaseURL: "https://router.huggingface.co/v1", DefaultModel: "meta-llama/Llama-3.3-70B-Instruct"},
 }
 
 type ChatMessage struct {

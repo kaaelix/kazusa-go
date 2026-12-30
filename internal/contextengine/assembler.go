@@ -27,8 +27,17 @@ func FormatAgo(tsMS, nowMS int64) string {
 		return fmt.Sprintf("%d min ago", mins)
 	}
 	hrs := mins / 60
+	tNow := time.UnixMilli(nowMS).UTC()
+	tThen := time.UnixMilli(tsMS).UTC()
+	if hrs < 24 && tNow.Year() == tThen.Year() && tNow.YearDay() == tThen.YearDay() {
+		return fmt.Sprintf("%d h ago", hrs)
+	}
 	if hrs < 12 {
 		return fmt.Sprintf("%d h ago", hrs)
+	}
+	yest := tNow.AddDate(0, 0, -1)
+	if yest.Year() == tThen.Year() && yest.YearDay() == tThen.YearDay() {
+		return "yesterday " + tThen.Format("15:04")
 	}
 	return FormatSimTime(tsMS)
 }

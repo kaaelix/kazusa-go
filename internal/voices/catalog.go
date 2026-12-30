@@ -1,13 +1,17 @@
 package voices
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -177,6 +181,17 @@ func FetchSpeechCppModels(ctx context.Context, address, apiKey string, client *h
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	var parsed struct {
+		Catalog struct {
+			Models []struct {
+				Name       string   `json:"name"`
+				Task       string   `json:"task"`
+				Languages  []string `json:"languages"`
+				VoiceFiles bool     `json:"voice_files"`
+				Files      []struct {
+					Fetched bool `json:"fetched"`
+				} `json:"files"`
+			} `json:"models"`
+		} `json:"catalog"`
 		Models []struct {
 			Name      string   `json:"name"`
 			Fetched   bool     `json:"fetched"`
@@ -187,14 +202,232 @@ func FetchSpeechCppModels(ctx context.Context, address, apiKey string, client *h
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]SpeechCppModel, 0, len(parsed.Models))
-	for _, m := range parsed.Models {
-		if m.Name == "" {
+	out := make([]SpeechCppModel, 0, len(parsed.Catalog.Models)+len(parsed.Models))
+	for _, m := range parsed.Catalog.Models {
+		if m.Name == "" || (m.Task != "" && m.Task != "synthesis") {
 			continue
 		}
-		out = append(out, SpeechCppModel{Name: m.Name, Languages: m.Languages, Clone: m.Clone})
+		if len(m.Files) > 0 {
+			fetched := false
+			for _, f := range m.Files {
+				if f.Fetched {
+					fetched = true
+					break
+				}
+			}
+			if !fetched {
+				continue
+			}
+		}
+		out = append(out, SpeechCppModel{Name: m.Name, Languages: m.Languages, Clone: m.VoiceFiles})
+	}
+	if len(out) == 0 {
+		for _, m := range parsed.Models {
+			if m.Name == "" {
+				continue
+			}
+			out = append(out, SpeechCppModel{Name: m.Name, Languages: m.Languages, Clone: m.Clone})
+		}
 	}
 	return out, nil
+}
+
+// FetchElevenLabsVoices lists the account's voices from ElevenLabs `/v1/voices` (`voices/elevenlabs.ts`).
+func FetchElevenLabsVoices(ctx context.Context, apiKey string, client *http.Client) ([]VoiceOption, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return nil, fmt.Errorf("elevenlabs API key required")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.elevenlabs.io/v1/voices", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("xi-api-key", apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("ElevenLabs /v1/voices answered %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var parsed struct {
+		Voices []struct {
+			VoiceID     string            `json:"voice_id"`
+			Name        string            `json:"name"`
+			Description string            `json:"description"`
+			Labels      map[string]string `json:"labels"`
+		} `json:"voices"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	out := make([]VoiceOption, 0, len(parsed.Voices))
+	for _, v := range parsed.Voices {
+		if strings.TrimSpace(v.VoiceID) == "" {
+			continue
+		}
+		name := strings.TrimSpace(v.Name)
+		if name == "" {
+			name = v.VoiceID
+		}
+		out = append(out, VoiceOption{
+			ID:          v.VoiceID,
+			Name:        name,
+			Language:    strings.TrimSpace(v.Labels["language"]),
+			Description: strings.TrimSpace(v.Description),
+			Gender:      strings.TrimSpace(v.Labels["gender"]),
+			Age:         strings.TrimSpace(v.Labels["age"]),
+			Accent:      strings.TrimSpace(v.Labels["accent"]),
+		})
+	}
+	return out, nil
+}
+
+// AddSpeechCppVoice uploads a character's `reference.wav` to speech.cpp `POST /speech/voices`
+// matching kazusa-ref `voices/speech-cpp.ts:200-227`. Returns the voice identifier the server
+// expects on `/v1/audio/speech` (`voice_id`/`id` if returned in JSON, else `voiceName`).
+func AddSpeechCppVoice(ctx context.Context, address, voiceName string, wav []byte, apiKey string, client *http.Client) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(address), "/")
+	base = strings.TrimSuffix(base, "/v1")
+	if base == "" || voiceName == "" || len(wav) == 0 {
+		return "", fmt.Errorf("speechcpp address, voiceName, and wav required")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("task", "synthesis")
+	_ = mw.WriteField("name", voiceName)
+	fw, err := mw.CreateFormFile("file", voiceName+".wav")
+	if err != nil {
+		return "", err
+	}
+	if _, err := fw.Write(wav); err != nil {
+		return "", err
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/speech/voices", &buf)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	if apiKey != "" && apiKey != "local" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		var parsed struct {
+			VoiceID string `json:"voice_id"`
+			ID      string `json:"id"`
+		}
+		if json.Unmarshal(body, &parsed) == nil {
+			if vid := strings.TrimSpace(parsed.VoiceID); vid != "" {
+				return vid, nil
+			}
+			if vid := strings.TrimSpace(parsed.ID); vid != "" {
+				return vid, nil
+			}
+		}
+		return voiceName, nil
+	}
+	if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "is already a voice") {
+		return voiceName, nil
+	}
+	return "", fmt.Errorf("speech.cpp refused the recording (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+// ReadRecordingInfo returns a character's saved `reference.wav` bytes and metadata for `VoiceResponseSchema`.
+func ReadRecordingInfo(ws string) (data []byte, meta RecordingMeta, seconds float64, savedISO string, ok bool) {
+	refPath := voiceRefPath(ws)
+	fi, err := os.Stat(refPath)
+	if err != nil {
+		return nil, RecordingMeta{}, 0, "", false
+	}
+	raw, err := os.ReadFile(refPath)
+	if err != nil || len(raw) == 0 {
+		return nil, RecordingMeta{}, 0, "", false
+	}
+	vf, _ := ReadVoiceProfile(ws)
+	if vf.Recording != nil {
+		meta = *vf.Recording
+	}
+	if meta.Source == "" {
+		meta.Source = "recording"
+	}
+	sec := math.Round(WaveSeconds(raw)*10) / 10
+	return raw, meta, sec, fi.ModTime().UTC().Format(time.RFC3339), true
+}
+
+// OpenAIVoices returns the built-in OpenAI TTS preset voice list (`voices/register.ts:652`).
+func OpenAIVoices() []VoiceOption {
+	names := []string{"alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse"}
+	out := make([]VoiceOption, len(names))
+	for i, n := range names {
+		out[i] = VoiceOption{ID: n, Name: n}
+	}
+	return out
+}
+
+// GeminiVoices returns Google Gemini native TTS prebuilt voice presets.
+func GeminiVoices() []VoiceOption {
+	names := []string{
+		"Zephyr", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Aoede",
+		"Callirrhoe", "Autonoe", "Enceladus", "Iapetus", "Umbriel", "Algieba",
+		"Despina", "Erinome", "Algenib", "Rasalgethi", "Laomedeia", "Achernar",
+		"Alnilam", "Schedar", "Gacrux", "Pulcherrima", "Achird", "Zubenelgenubi",
+		"Vindemiatrix", "Sadachbia", "Sadaltager", "Sulafat",
+	}
+	out := make([]VoiceOption, len(names))
+	for i, n := range names {
+		out[i] = VoiceOption{ID: n, Name: n}
+	}
+	return out
+}
+
+// FetchOpenRPVoice mirrors `openRpVoice` in kazusa-ref `voices/openrp.ts:71-82`.
+func FetchOpenRPVoice(ctx context.Context, model, id string, client *http.Client) (*VoiceOption, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, nil
+	}
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
+	u := fmt.Sprintf("https://openrp.ai/api/v1/audio/voices/%s?model=%s", url.PathEscape(id), url.QueryEscape(model))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil
+	}
+	var parsed struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	name := strings.TrimSpace(parsed.Name)
+	if name == "" {
+		name = id
+	}
+	return &VoiceOption{ID: id, Name: name}, nil
 }
 
 // CatalogCache caches remote voice model listings for 10 minutes (`VOICE_LIST_MS` in `voices/register.ts:115`).

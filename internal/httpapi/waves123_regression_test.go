@@ -192,12 +192,22 @@ func TestWaves123AuthPrivacyAndPlayAsParity(t *testing.T) {
 		t.Fatalf("expected collaborator-brought-on bob to return offstage after release, got %+v", srv.stage.Get("bob"))
 	}
 
-	// 4. POST /kazusa/model (ref:null) & /thinking (level:null) clear overrides; /memory/consolidate accepts "agent".
+	// 4. POST /kazusa/model (ref:null) & /thinking (level:null) clear overrides + 404/409 parity; /memory/consolidate accepts "agent".
+	_ = srv.store.SaveProviderKey("openai", "sk-test", "https://api.openai.com/v1", "gpt-4o-mini")
+	if rec := doReq(t, h, "POST", "/kazusa/model", map[string]any{"ref": "openai/nonexistent-model"}, ownerH); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown model ref, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, "POST", "/kazusa/model", map[string]any{"ref": "openai/gpt-4o-mini", "agentId": "ghost-agent"}, ownerH); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown agentId, got %d %s", rec.Code, rec.Body.String())
+	}
 	if rec := doReq(t, h, "POST", "/kazusa/model", map[string]any{"ref": "openai/gpt-4o-mini"}, ownerH); rec.Code != http.StatusOK {
 		t.Fatalf("set model failed: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doReq(t, h, "POST", "/kazusa/model", map[string]any{"ref": nil}, ownerH); rec.Code != http.StatusOK {
 		t.Fatalf("clear model failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": "ultra-invalid"}, ownerH); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for unsupported thinking level, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": "low"}, ownerH); rec.Code != http.StatusOK {
 		t.Fatalf("set thinking failed: %d %s", rec.Code, rec.Body.String())

@@ -104,7 +104,7 @@ func DefaultConfig() Config {
 		MidTurnGatherMS:     10_000,
 		MaxBatchSize:        16,
 		MaxBatchChars:       48_000,
-		DecisionTimeoutMS:   90_000,
+		DecisionTimeoutMS:   30_000,
 		StaleChatterMS:      120_000,
 		ReadinessPollMS:     30_000,
 		HandoffRetryMS:      30_000,

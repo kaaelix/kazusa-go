@@ -185,8 +185,18 @@ func ClassifyFailureCauseWithProfiles(
 	switch {
 	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit"):
 		return FailureCause{Reason: ReasonRateLimit, Provider: observedProvider}
-	case strings.Contains(lower, "401") || strings.Contains(lower, "invalid api key"):
+	case strings.Contains(lower, "402") || strings.Contains(lower, "billing") || strings.Contains(lower, "insufficient_quota") || strings.Contains(lower, "credit balance"):
+		return FailureCause{Reason: ReasonBilling, Provider: observedProvider}
+	case strings.Contains(lower, "overloaded") || strings.Contains(lower, "529"):
+		return FailureCause{Reason: ReasonOverloaded, Provider: observedProvider}
+	case strings.Contains(lower, "auth_permanent") || strings.Contains(lower, "403"):
+		return FailureCause{Reason: ReasonAuthPermanent, Provider: observedProvider}
+	case strings.Contains(lower, "401") || strings.Contains(lower, "invalid api key") || strings.Contains(lower, "invalid_api_key"):
 		return FailureCause{Reason: ReasonAuth, Provider: observedProvider}
+	case strings.Contains(lower, "model_not_found") || strings.Contains(lower, "model not found") || strings.Contains(lower, "404"):
+		return FailureCause{Reason: ReasonModelNotFound, Provider: observedProvider}
+	case strings.Contains(lower, "500") || strings.Contains(lower, "502") || strings.Contains(lower, "503") || strings.Contains(lower, "504") || strings.Contains(lower, "server error"):
+		return FailureCause{Reason: ReasonServerError, Provider: observedProvider}
 	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
 		return FailureCause{Reason: ReasonTimeout, Provider: observedProvider}
 	}

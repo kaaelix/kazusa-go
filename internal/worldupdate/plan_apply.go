@@ -448,7 +448,7 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 			unchanged := false
 			if md {
 				if bt, ok := baseText(file); ok {
-					unchanged = SameMarkdown(liveText(file), bt)
+					unchanged = SameMarkdown(liveText(file), bt, "fm:map")
 				}
 			} else {
 				raw, _ := os.ReadFile(filepath.Join(live, filepath.FromSlash(origL)))
@@ -477,7 +477,7 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 					arrangedMoved++
 				}
 			}
-			if SameMarkdown(l, t) && from == "" {
+			if SameMarkdown(l, t, "fm:map") && from == "" {
 				continue
 			}
 			var basePtr *string
@@ -486,13 +486,13 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 			}
 			merged := MergeMarkdown(basePtr, t, l, policy)
 			keptTheirs += merged.KeptTheirs
-			if SameMarkdown(merged.Text, l) && from == "" && len(merged.Conflicts) == 0 {
+			if SameMarkdown(merged.Text, l, "fm:map") && from == "" && len(merged.Conflicts) == 0 {
 				continue
 			}
 			outcome := OutcomeMerged
 			if len(merged.Conflicts) > 0 {
 				outcome = OutcomeConflict
-			} else if hasB && SameMarkdown(l, b) {
+			} else if hasB && SameMarkdown(l, b, "fm:map") {
 				outcome = OutcomeUpdated
 			}
 			txt := merged.Text
@@ -526,6 +526,46 @@ func PlanUpdate(live string, template, base Tree, layout string) Plan {
 		if txt != readLive(origL) {
 			cp := txt
 			planned[f] = Change{Path: f, Outcome: OutcomeUpdated, Text: &cp}
+		}
+	}
+
+	// Match `world-update/plan.ts:569-618`: detect character place cards whose place no longer exists (`forgotten`/`orphaned`).
+	finalPlaces := make(map[string]bool)
+	for f := range tIDs {
+		if rePlacePage.MatchString(f) {
+			base := strings.TrimSuffix(filepath.Base(f), ".md")
+			finalPlaces[base] = true
+		}
+	}
+	for f, ch := range planned {
+		if rePlacePage.MatchString(f) && (ch.Outcome == OutcomeRemoved || ch.Outcome == OutcomeForgotten) {
+			delete(finalPlaces, strings.TrimSuffix(filepath.Base(f), ".md"))
+		}
+	}
+	reCharPlaceCard := regexp.MustCompile(`^workspaces/[^/]+/wiki/(?:entities/places|concepts)/([^/]+)\.md$`)
+	for f, origL := range liveFiles {
+		if _, exists := planned[f]; exists {
+			continue
+		}
+		m := reCharPlaceCard.FindStringSubmatch(f)
+		if len(m) < 2 {
+			continue
+		}
+		rawTxt := readLive(origL)
+		if !isPlace(f, rawTxt) {
+			continue
+		}
+		pid := m[1]
+		if finalPlaces[pid] {
+			continue
+		}
+		if _, inTmpl := tIDs[f]; inTmpl {
+			continue
+		}
+		if bt, ok := baseText(f); ok && SameMarkdown(rawTxt, bt, "fm:map") {
+			planned[f] = Change{Path: f, Outcome: OutcomeForgotten}
+		} else {
+			planned[f] = Change{Path: f, Outcome: OutcomeOrphaned, Reason: "the place was removed from the world"}
 		}
 	}
 

@@ -9,6 +9,7 @@ import (
 
 	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/sim"
+	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 )
 
@@ -28,11 +29,13 @@ func (s *Server) buildWireStatus(agentID string) map[string]any {
 	}
 	onstage := true
 	playedBy := ""
+	var playedAct *stage.PlayedActivity
 	var offstageSince int64
 	if s.stage != nil {
 		sr := s.stage.Get(agentID)
 		onstage = sr.Onstage
 		playedBy = sr.PlayedBy
+		playedAct = sr.Activity
 		if !sr.Onstage && sr.SinceMS > 0 {
 			offstageSince = sr.SinceMS
 		}
@@ -59,7 +62,19 @@ func (s *Server) buildWireStatus(agentID string) map[string]any {
 		out["failure"] = failure
 	}
 	var t taskman.ActiveTask
-	if playedBy == "" && s.store.GetAgentJSON(agentID, "task", &t) && t.ID != "" && !t.IsFinished(s.currentSimMS()) {
+	if playedBy != "" {
+		if playedAct != nil {
+			tm := map[string]any{
+				"id":        playedAct.ID,
+				"type":      playedAct.Type,
+				"startedAt": playedAct.StartedAt,
+			}
+			if playedAct.Description != "" {
+				tm["description"] = playedAct.Description
+			}
+			out["task"] = tm
+		}
+	} else if s.store.GetAgentJSON(agentID, "task", &t) && t.ID != "" && !t.IsFinished(s.currentSimMS()) {
 		out["task"] = map[string]any{
 			"id":          t.ID,
 			"type":        string(t.Type),
@@ -84,6 +99,9 @@ func (s *Server) buildWireLocation(agentID string) map[string]any {
 				trip.Legs = []location.Leg{}
 			}
 			out["trip"] = &trip
+		}
+		if len(rec.Noticed) > 0 {
+			out["noticed"] = rec.Noticed
 		}
 		return out
 	}
@@ -220,7 +238,7 @@ func (s *Server) translateSimEventForViewer(ev sim.StreamEvent, viewerRole, view
 				"status":      st,
 			})
 		}
-	case "clock.play", "clock.hold":
+	case "clock.play", "clock.hold", "clock":
 		if s.clk != nil {
 			cs := s.clk.ToState()
 			clkMap := map[string]any{
@@ -236,6 +254,18 @@ func (s *Server) translateSimEventForViewer(ev sim.StreamEvent, viewerRole, view
 				"clock": clkMap,
 			})
 		}
+	case "journal":
+		if evObj, ok := ev.Payload["event"]; ok && evObj != nil {
+			if !manages && audienceHasUser(ev.Actors) {
+				break
+			}
+			out = append(out, map[string]any{
+				"type":  "journal",
+				"event": evObj,
+			})
+		}
+	case "places":
+		out = append(out, map[string]any{"type": "places"})
 	case "player":
 		if !isVisitor {
 			out = append(out, map[string]any{"type": "player"})
@@ -265,15 +295,23 @@ func (s *Server) translateSimEventForViewer(ev sim.StreamEvent, viewerRole, view
 			}
 		}
 	case "desires":
-		out = append(out, map[string]any{
-			"type":    "desires",
-			"desires": ev.Payload,
-		})
+		// Match `desires/http.ts:25-30`: `{ type: "desires", characterId, record }` (flat envelope, never double-nested).
+		frame := map[string]any{"type": "desires"}
+		for k, v := range ev.Payload {
+			frame[k] = v
+		}
+		out = append(out, frame)
 	case "stats":
-		out = append(out, map[string]any{
-			"type":  "stats",
-			"stats": ev.Payload,
-		})
+		// Match `stats/register.ts:539-546`: `{ type: "stats", characterId?, record }` or `{ type: "stats", catalog: true }`.
+		frame := map[string]any{"type": "stats"}
+		if _, hasCat := ev.Payload["catalog"]; hasCat {
+			frame["catalog"] = true
+		} else {
+			for k, v := range ev.Payload {
+				frame[k] = v
+			}
+		}
+		out = append(out, frame)
 	case "read":
 		if rd, ok := ev.Payload["read"]; ok && rd != nil {
 			if ownsAudience(ev.Actors, "") {

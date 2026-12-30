@@ -1,17 +1,16 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
+	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/world"
 )
 
 var defaultCapabilities = map[string]string{
@@ -84,39 +83,51 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	worldObj := map[string]any{
-		"title":   meta.Title,
-		"summary": meta.Summary,
+		"title":      meta.Title,
+		"summary":    meta.Summary,
+		"activities": s.worldActivityCategories(),
 	}
-	// Match clock/http.ts:96-106: expose `world.package` ({name, version}) from world/package.json.
+	// Match clock/http.ts:96-118: expose `world.package` (via CreditOf), `accent`, `visitorNote`.
 	if wr := s.worldRootDir(); wr != "" {
-		if raw, err := os.ReadFile(filepath.Join(wr, "package.json")); err == nil {
-			var pkg struct {
-				Name        string `json:"name"`
-				DisplayName string `json:"displayName"`
-				Version     string `json:"version"`
+		if credit, ok := world.CreditOf(wr); ok && credit.Name != "" {
+			pkgMap := map[string]any{"name": credit.Name}
+			if credit.Version != "" {
+				pkgMap["version"] = credit.Version
 			}
-			if json.Unmarshal(raw, &pkg) == nil {
-				pkgName := strings.TrimSpace(pkg.DisplayName)
-				if pkgName == "" {
-					pkgName = strings.TrimSpace(pkg.Name)
-				}
-				if pkgName != "" {
-					pkgMap := map[string]any{"name": pkgName}
-					if pkg.Version != "" {
-						pkgMap["version"] = pkg.Version
-					}
-					worldObj["package"] = pkgMap
-				}
+			if credit.Author != "" {
+				pkgMap["author"] = credit.Author
+			}
+			if credit.Homepage != "" {
+				pkgMap["homepage"] = credit.Homepage
+			}
+			worldObj["package"] = pkgMap
+		}
+		if pkg, ok := world.ReadWorldPackage(wr); ok {
+			if pkg.Kazusa.Accent != "" {
+				worldObj["accent"] = pkg.Kazusa.Accent
+			}
+			if pkg.Kazusa.VisitorNote != "" {
+				worldObj["visitorNote"] = pkg.Kazusa.VisitorNote
 			}
 		}
 	}
-	// Match clock/http.ts:105-120: only owner receives `world.console`; non-owners never see console internals.
-	if isOwner && meta.SystemAgent != "" {
-		worldObj["console"] = map[string]string{"member": meta.SystemAgent, "agent": meta.SystemAgent}
-	}
+	// Match clock/http.ts:105-134: owner receives `world.console`; both owner and playing collaborators receive `consoleFace`.
 	var player any
 	if pc := s.playingActorFor(viewerID); pc != nil {
 		player = pc
+	}
+	if meta.SystemAgent != "" {
+		cIDs := s.consoleIDs()
+		member := cIDs.Member
+		if member == "" {
+			member = meta.SystemAgent
+		}
+		if isOwner {
+			worldObj["console"] = map[string]string{"member": member, "agent": meta.SystemAgent}
+		}
+		if (isOwner || player != nil) && member != meta.SystemAgent {
+			worldObj["consoleFace"] = member
+		}
 	}
 	resp := map[string]any{
 		"operator":     operator,
@@ -151,6 +162,23 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 		resp["players"] = playersList
 	}
 	httphelper.SendJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) worldActivityCategories() []string {
+	meta := s.loadWorldMeta()
+	if len(meta.Activities) > 0 {
+		return meta.Activities
+	}
+	return []string{
+		string(taskman.CatSleeping),
+		string(taskman.CatTraveling),
+		string(taskman.CatEating),
+		string(taskman.CatStudying),
+		string(taskman.CatWorking),
+		string(taskman.CatSocializing),
+		string(taskman.CatHavingFun),
+		string(taskman.CatMisc),
+	}
 }
 
 func (s *Server) handleKazusaChats(w http.ResponseWriter, _ *http.Request) {
@@ -266,11 +294,18 @@ func (s *Server) handleKazusaVoiceCast(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.GetWorldJSON("model_selection", &sel)
 	picked := strings.TrimSpace(sel.Voice)
-	provider := ""
-	if idx := strings.IndexByte(picked, '/'); idx > 0 {
-		provider = picked[:idx]
+	if picked == "" || strings.EqualFold(picked, "off") {
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ids": []string{}, "auto": false})
+		return
 	}
-	cloneSupported := provider == "speech-cpp" || provider == "openrp" || provider == "fish-audio" || provider == ""
+	provider, modelName, _ := strings.Cut(picked, "/")
+	kept := provider
+	if provider == voices.OpenRPID {
+		if maker, _, ok := strings.Cut(modelName, "/"); ok && maker != "" {
+			kept = "openrp/" + maker
+		}
+	}
+	cloneSupported := provider == "speechcpp" || provider == "speech-cpp" || provider == "openrp" || provider == "fish-audio"
 	ids := make([]string, 0)
 	if chars, err := s.store.ListCharacters(); err == nil {
 		for _, c := range chars {
@@ -279,15 +314,7 @@ func (s *Server) handleKazusaVoiceCast(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			vf, ver := voices.ReadVoiceProfile(ws)
-			hasVoice := false
-			if provider != "" {
-				if _, ok := voices.VoiceFor(vf, ver, provider, cloneSupported, c.ID); ok {
-					hasVoice = true
-				}
-			} else if len(vf.Voices) > 0 || ver != "" {
-				hasVoice = true
-			}
-			if hasVoice {
+			if _, ok := voices.VoiceFor(vf, ver, kept, cloneSupported, c.ID); ok {
 				ids = append(ids, c.ID)
 			}
 		}

@@ -53,6 +53,14 @@ func readStickersFileEditor(workspace string, forSave bool) (map[string]any, err
 	file := filepath.Join(workspace, "stickers", "stickers.json")
 	obj, missing, err := editor.ReadJSONObject(file)
 	if err == nil {
+		if rawSt, exists := obj["stickers"]; exists && rawSt != nil {
+			if _, ok := rawSt.(map[string]any); !ok {
+				if forSave {
+					return nil, wikiRefusal{msg: "stickers/stickers.json has an invalid 'stickers' field. Mend it first: saving now would lose what it holds."}
+				}
+				return map[string]any{}, nil
+			}
+		}
 		return obj, nil
 	}
 	if missing || !forSave {

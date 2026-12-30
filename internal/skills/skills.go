@@ -41,6 +41,7 @@ func EngineSkills(extra ...string) map[string]bool {
 		"picture-description": true,
 		"voice-translation":   true,
 		"voice-acting":        true,
+		"roleplay-conventions": true,
 	}
 	for _, e := range extra {
 		if e != "" {

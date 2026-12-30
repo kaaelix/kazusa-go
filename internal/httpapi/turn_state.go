@@ -12,6 +12,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
+	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
@@ -106,22 +107,39 @@ func (s *Server) skillTextLoader(agentID string) core.SkillText {
 	return core.SkillText{
 		CandidateRoots: func() []string {
 			var roots []string
+			seen := map[string]bool{}
+			addDir := func(d string) {
+				if d == "" || seen[d] {
+					return
+				}
+				if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+					seen[d] = true
+					roots = append(roots, d)
+				}
+			}
 			if ws := s.safeWorkspaceDir(agentID); ws != "" {
-				roots = append(roots, filepath.Join(ws, "skills"))
+				addDir(filepath.Join(ws, "skills"))
+				addDir(filepath.Join(ws, ".agents", "skills"))
 			}
 			if s.wikiDir != "" {
 				// 1. World-level skills override (`<world>/shared/skills`).
-				roots = append(roots, filepath.Join(filepath.Dir(s.wikiDir), "skills"))
-				// 2. Bundled Kazusa engine skills (`apps/kazusa/shared/skills`).
+				addDir(filepath.Join(filepath.Dir(s.wikiDir), "skills"))
+				// 2. Reference Kazusa engine skills (`apps/kazusa/shared/skills`).
 				kazusaRoot := filepath.Dir(filepath.Dir(filepath.Dir(s.wikiDir)))
-				for _, sub := range []string{
-					filepath.Join(kazusaRoot, "shared", "skills"),
-					filepath.Join(kazusaRoot, "plugins", "kazusa", "skills"),
-				} {
-					if fi, err := os.Stat(sub); err == nil && fi.IsDir() {
-						roots = append(roots, sub)
-					}
-				}
+				addDir(filepath.Join(kazusaRoot, "shared", "skills"))
+				addDir(filepath.Join(kazusaRoot, "plugins", "kazusa", "skills"))
+			}
+			// 3. Bundled standalone kazusa-go engine skills (`./shared/skills` or `<exeDir>/../shared/skills`).
+			if cwd, err := os.Getwd(); err == nil {
+				addDir(filepath.Join(cwd, "shared", "skills"))
+			}
+			if exe, err := os.Executable(); err == nil {
+				exeDir := filepath.Dir(exe)
+				addDir(filepath.Join(exeDir, "shared", "skills"))
+				addDir(filepath.Join(filepath.Dir(exeDir), "shared", "skills"))
+			}
+			if s.cfg.DataDir != "" {
+				addDir(filepath.Join(filepath.Dir(s.cfg.DataDir), "shared", "skills"))
 			}
 			return roots
 		},
@@ -354,16 +372,16 @@ func (s *Server) onTaskWakeFired(agentID string) {
 			}
 		}
 		if note == "" {
-			note = fmt.Sprintf("Your activity (%s) has finished.", t.Description)
-		}
-		if s.perception != nil {
-			s.perception.Deadline(agentID, t.ID, time.UnixMilli(t.EndAtMS).UTC().Format(time.RFC3339), note)
+			if txt, ok, _ := s.skillTextLoader(agentID).Maybe("kazusa-deliveries#check-in", map[string]any{"activity": t.Description}); ok && txt != "" {
+				note = txt
+			} else {
+				note = fmt.Sprintf("Your activity (%s) has finished.", t.Description)
+			}
 		}
 		// Matches perception/perception.ts:1881-1891: release any DMs deferred until this task ended.
 		go s.drainDeferredStimuliFor(agentID, t.ID)
 		s.world.Broadcast("status", []string{agentID}, map[string]any{"id": agentID, "task": t})
-		// Trigger real check-in brain turn when a task deadline fires (matching perception.deadline handoff).
-		// Respect #280 pacing: a slowed character waits until notBefore instead of running an immediate turn.
+		// Trigger real check-in brain turn once when a task deadline fires (without leaving a duplicate Deadline in Pending).
 		if notBefore, slowed := s.slowedUntil(agentID, nowMS); slowed && notBefore > nowMS {
 			if s.taskWakes != nil {
 				nb := notBefore
@@ -453,11 +471,15 @@ func (s *Server) runIdleSupervisorTick() []string {
 			return false
 		},
 		IdleWake: func(agentID string) {
-			prompt, ok := s.skillTextLoader(agentID).LoadBody("task-lifecycle")
-			if !ok || prompt == "" {
-				prompt = "You have no active activity right now. Decide what you want to do next: start an activity or travel (`start_task`), message someone (`send_message`), speak aloud (`speak`), or start a group (`create_group`)."
+			st := s.skillTextLoader(agentID)
+			idleLine := "You have no scheduled activity right now and should pick something to do."
+			if txt, ok, _ := st.Maybe("kazusa-deliveries#idle-check-in", nil); ok && txt != "" {
+				idleLine = txt
 			}
-			s.perception.IdleWake(agentID, prompt)
+			if lc, ok := st.LoadBody("task-lifecycle"); ok && lc != "" {
+				idleLine = idleLine + "\n\n" + lc
+			}
+			s.perception.IdleWake(agentID, idleLine)
 			// Drain dispatches once through perception_wire's deliver callback; never spawn a second concurrent turn.
 			_ = s.perception.Drain(agentID)
 		},
@@ -567,6 +589,22 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 	}
 
 	count := 0
+	// Record visited personal place stub (`location/register.ts:446-459,1039` + `memory/register.ts:976`).
+	if fm != nil && who != "" {
+		if ws := s.safeWorkspaceDir(who); ws != "" {
+			if before != "" && before != after {
+				if pl, ok := fm.Places[before]; ok {
+					_, _ = location.WritePlaceStub(ws, location.PlaceNode{ID: pl.ID, Name: pl.Name}, at)
+				}
+			}
+			if after != "" {
+				if pl, ok := fm.Places[after]; ok {
+					_, _ = location.WritePlaceStub(ws, location.PlaceNode{ID: pl.ID, Name: pl.Name}, at)
+				}
+				s.recordFamiliarityUse(who, []string{after}, at)
+			}
+		}
+	}
 	// 1. Departure: notify anyone who noticed `who` at `before` (and isn't in the same huddle), then leave huddles.
 	if before != "" && before != after {
 		huddled := make(map[string]bool)
@@ -679,7 +717,7 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 	if cur := s.currentSimMS(); cur > from {
 		from = cur
 	}
-	const windowMS int64 = 5 * 60_000
+	windowMS := int64(location.DefaultLocationConfig("").PassWindowMinutes * 60_000)
 	for _, id := range onstageOrder {
 		if id == who {
 			continue
@@ -874,6 +912,13 @@ func (s *Server) handBackCharacter(id string, sinceMS, nowMS int64) {
 
 // whereaboutsFor renders `Where you are` using `location.RenderWhereabouts` and familiarity.
 func (s *Server) whereaboutsFor(agentID, fallbackLoc string, simMS int64) string {
+	return s.whereaboutsForWithLimit(agentID, fallbackLoc, simMS, 16, "", nil)
+}
+
+func (s *Server) whereaboutsForWithLimit(agentID, fallbackLoc string, simMS int64, placesLimit int, evidence string, exclude map[string]bool) string {
+	if placesLimit <= 0 {
+		placesLimit = 16
+	}
 	fm := s.ensureFullMap()
 	if fm == nil {
 		return fallbackLoc
@@ -889,21 +934,108 @@ func (s *Server) whereaboutsFor(agentID, fallbackLoc string, simMS int64) string
 	_ = s.store.GetAgentJSON(agentID, "familiarity", &famRec)
 	famMap := make(map[string]float64)
 	known := make(map[string]bool)
-	for _, tf := range memory.TopFamiliar(famRec, simMS, memory.DefaultFamiliarityConfig().Decay, 12) {
+	for _, tf := range memory.TopFamiliar(famRec, simMS, memory.DefaultFamiliarityConfig().Decay, placesLimit) {
 		famMap[tf.ID] = tf.Activation
 		known[tf.ID] = true
+	}
+	// Load personal wiki place cards (`location/knowledge.ts:ReadPlaceCards`) and scan evidence for named places.
+	var named []string
+	namedSet := make(map[string]bool)
+	addNamed := func(pid string) {
+		if pid != "" && !namedSet[pid] {
+			namedSet[pid] = true
+			named = append(named, pid)
+		}
+	}
+	lowEvidence := strings.ToLower(evidence)
+	if ws := s.safeWorkspaceDir(agentID); ws != "" {
+		for _, pc := range location.ReadPlaceCards(ws) {
+			if pc.PlaceID == "" {
+				continue
+			}
+			known[pc.PlaceID] = true
+			if lowEvidence != "" {
+				for _, al := range pc.Aliases {
+					if len([]rune(al)) >= 3 && strings.Contains(lowEvidence, strings.ToLower(al)) {
+						addNamed(pc.PlaceID)
+						break
+					}
+				}
+			}
+		}
+	}
+	if lowEvidence != "" && s.worldMap != nil {
+		for _, pid := range location.PlacesNamedIn(s.worldMap, evidence) {
+			addNamed(pid)
+		}
+	}
+	homePlace := ""
+	if mi := s.ensureFullMemoryIndex(); mi != nil {
+		if pg, ok := mi.World().Pages[agentID]; ok && pg.Frontmatter.Home != "" {
+			homePlace = pg.Frontmatter.Home
+			known[homePlace] = true
+		}
+	}
+	// Resolve own active huddle & companion huddles/activities at `locRec.PlaceID` (`location/register.ts`).
+	ownHuddle := ""
+	huddleOf := make(map[string]string)
+	if s.msgSvc != nil && locRec.PlaceID != "" {
+		for _, h := range s.msgSvc.HuddlesAt(locRec.PlaceID) {
+			for _, m := range h.Members {
+				huddleOf[m] = h.Address
+				if m == agentID {
+					ownHuddle = h.Address
+				}
+			}
+		}
+	}
+	noticedSet := make(map[string]bool, len(locRec.Noticed))
+	for _, n := range locRec.Noticed {
+		noticedSet[n] = true
 	}
 	var company []location.Companion
 	chars, _ := s.store.ListCharacters()
 	for _, c := range chars {
-		if c.ID != agentID && c.Location == locRec.PlaceID && (s.stage == nil || s.stage.IsOnstage(c.ID)) {
-			company = append(company, location.Companion{ID: c.ID, Name: c.Name})
+		if c.ID == agentID || c.Location != locRec.PlaceID || (s.stage != nil && !s.stage.IsOnstage(c.ID)) {
+			continue
 		}
+		// When `Noticed` is recorded, filter to noticed companions plus anyone in our active huddle.
+		if len(noticedSet) > 0 && !noticedSet[c.ID] && (ownHuddle == "" || huddleOf[c.ID] != ownHuddle) {
+			continue
+		}
+		actType := ""
+		actDesc := ""
+		if s.stage != nil && !s.stage.IsAIControlled(c.ID) {
+			if sr := s.stage.Get(c.ID); sr.Activity != nil {
+				actType = sr.Activity.Type
+				actDesc = sr.Activity.Description
+			}
+		} else {
+			var ct taskman.ActiveTask
+			if s.store.GetAgentJSON(c.ID, "task", &ct) && ct.ID != "" && !ct.IsFinished(simMS) {
+				actType = string(ct.Type)
+				actDesc = ct.Description
+			}
+		}
+		doing := ""
+		// Match #283 (`location/register.ts:1494`): up close (same huddle), show exact description; across the room, only the category.
+		if actDesc != "" && ownHuddle != "" && huddleOf[c.ID] == ownHuddle {
+			doing = actDesc
+		}
+		company = append(company, location.Companion{
+			ID:       c.ID,
+			Name:     c.Name,
+			Activity: actType,
+			Doing:    doing,
+			Huddle:   huddleOf[c.ID],
+		})
 	}
 	return location.RenderWhereabouts(fm, &locRec, simMS, location.PlaceKnowledge{
 		Known:       known,
+		Named:       named,
 		Familiarity: famMap,
-	}, 8, company, "", nil)
+		Home:        homePlace,
+	}, placesLimit, company, ownHuddle, exclude)
 }
 
 // searchMemoryVectors runs real cosine similarity search over `shared/memory-vectors.sqlite`
@@ -1000,7 +1132,7 @@ func (s *Server) statsCatalogFor(charID string) []stats.StatDef {
 	return stats.StatsOf(cat, s.characterOutfits(charID))
 }
 
-// statsSituationFor renders formatted own & pair stats via `stats.StatsTextFull` (`stats/stats.ts`).
+// statsSituationFor renders formatted own, world, pair, and nearby-present stats via `stats.StatsTextFull` (`stats/register.ts`).
 func (s *Server) statsSituationFor(charID string, here []string) string {
 	cat := s.statsCatalogFor(charID)
 	if len(cat) == 0 {
@@ -1008,25 +1140,74 @@ func (s *Server) statsSituationFor(charID string, here []string) string {
 	}
 	var rec stats.FullRecord
 	_ = s.store.GetAgentJSON(charID, "stats", &rec)
+	var worldRec stats.FullRecord
+	var worldPtr *stats.FullRecord
+	if s.store.GetAgentJSON(stats.WorldKey, "stats", &worldRec) && len(worldRec.Own) > 0 {
+		worldPtr = &worldRec
+	}
 	toward := make([]stats.LabelledPerson, 0, len(here))
+	present := make([]stats.PresentPerson, 0, len(here))
+	seen := map[string]bool{charID: true}
 	for _, id := range here {
-		if id != charID {
-			toward = append(toward, stats.LabelledPerson{ID: id, Label: core.PersonLabel(s.actorName(id), id)})
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		lbl := core.PersonLabel(s.actorName(id), id)
+		toward = append(toward, stats.LabelledPerson{ID: id, Label: lbl})
+		var pRec stats.FullRecord
+		if s.store.GetAgentJSON(id, "stats", &pRec) && len(pRec.Own) > 0 {
+			present = append(present, stats.PresentPerson{
+				Label:   lbl,
+				Catalog: s.statsCatalogFor(id),
+				Record:  &pRec,
+			})
 		}
 	}
 	return strings.TrimSpace(stats.StatsTextFull(stats.StatsView{
 		Catalog: cat,
 		Record:  &rec,
+		World:   worldPtr,
 		Toward:  toward,
+		Present: present,
 	}))
 }
 
 // knownPeopleRoster formats top familiar & active onstage friends not currently standing with `charID`.
 func (s *Server) knownPeopleRoster(charID string, simMS int64, exclude map[string]bool) string {
+	return s.knownPeopleRosterWithLimit(charID, simMS, exclude, 20)
+}
+
+func (s *Server) knownPeopleRosterWithLimit(charID string, simMS int64, exclude map[string]bool, limit int) string {
+	if limit <= 0 {
+		limit = 20
+	}
+	if mi := s.ensureFullMemoryIndex(); mi != nil {
+		personal := mi.Personal(charID)
+		var pages []markdown.Page
+		for _, p := range personal {
+			if p.Kind == "person" && p.ID != charID {
+				pages = append(pages, p)
+			}
+		}
+		if len(pages) > 0 {
+			var famRec memory.FamiliarityRecord
+			scores := make(map[string]float64)
+			if s.store != nil && s.store.GetAgentJSON(charID, "familiarity", &famRec) {
+				for k, e := range famRec {
+					scores[k] = memory.Activation(e, simMS, memory.DefaultFamiliarityConfig().Decay)
+				}
+			}
+			rendered := memory.RenderRoster(pages, limit, func(id string) string { return s.actorName(id) }, scores, exclude)
+			if strings.TrimSpace(rendered) != "" {
+				return rendered
+			}
+		}
+	}
 	seen := make(map[string]bool)
 	var names []string
 	addPerson := func(id string) {
-		if id == "" || id == charID || exclude[id] || seen[id] {
+		if id == "" || id == charID || exclude[id] || seen[id] || len(names) >= limit {
 			return
 		}
 		seen[id] = true
@@ -1044,20 +1225,14 @@ func (s *Server) knownPeopleRoster(charID string, simMS int64, exclude map[strin
 			fl := s.friends.ListOf(charID, onstage)
 			for _, fid := range fl.Friends {
 				addPerson(fid)
-				if len(names) >= 8 {
-					break
-				}
 			}
 		}
 	}
 	var famRec memory.FamiliarityRecord
 	if s.store.GetAgentJSON(charID, "familiarity", &famRec) && len(famRec) > 0 {
-		top := memory.TopFamiliar(famRec, simMS, memory.DefaultFamiliarityConfig().Decay, 10)
+		top := memory.TopFamiliar(famRec, simMS, memory.DefaultFamiliarityConfig().Decay, limit)
 		for _, tf := range top {
 			addPerson(tf.ID)
-			if len(names) >= 10 {
-				break
-			}
 		}
 	}
 	return strings.Join(names, ", ")

@@ -64,12 +64,16 @@ func (s *Server) handleBrainAbort(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	aborted := false
-	if s.limiter != nil {
-		s.limiter.StopAgent(body.AgentID, "aborted by owner")
+	if s.turnQ != nil && s.turnQ.isTurnActive(body.AgentID) {
 		aborted = true
 	}
+	if s.limiter != nil {
+		s.limiter.StopAgent(body.AgentID, "aborted by owner")
+	}
 	if s.cont != nil {
-		_, _ = s.cont.Take(body.AgentID)
+		if _, had := s.cont.Take(body.AgentID); had {
+			aborted = true
+		}
 	}
 	if s.msgSvc != nil {
 		if s.msgSvc.Interrupt(body.AgentID, nil) {
@@ -79,10 +83,8 @@ func (s *Server) handleBrainAbort(w http.ResponseWriter, r *http.Request) {
 	if s.slots != nil {
 		s.slots.CancelWait(body.AgentID)
 	}
-	if s.perception != nil {
-		s.perception.TakeOver(body.AgentID)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"aborted": aborted, "drained": true})
+	// Do NOT call s.perception.TakeOver here (that wipes the pending queue; abort stops only the active run, matching perception/http.ts:35-50).
+	writeJSON(w, http.StatusOK, map[string]any{"aborted": aborted, "drained": aborted})
 }
 
 func (s *Server) handlePerceptionReceive(w http.ResponseWriter, r *http.Request) {

@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/config"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
@@ -403,5 +406,76 @@ func TestIsConsoleTurnSeparatesOperatorAndInWorldArona(t *testing.T) {
 	}
 	if srv.isConsoleTurn("plana", "direct:user:sensei", "") {
 		t.Fatalf("expected non-console character plana to never be console turn")
+	}
+}
+
+func TestVoiceSpeakSingleflightAndPreSynthCacheHit(t *testing.T) {
+	var ttsCalls atomic.Int32
+	ttsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/speech/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"catalog":{"models":[{"name":"m1","task":"synthesis","languages":["en"],"voice_files":true,"files":[{"fetched":true}]}]}}`))
+		case "/speech/voices":
+			w.WriteHeader(200)
+		case "/v1/audio/speech":
+			ttsCalls.Add(1)
+			time.Sleep(80 * time.Millisecond)
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write([]byte("RIFFFAKEWAVEBYTES"))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer ttsSrv.Close()
+
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "workspaces")
+	aliceWS := filepath.Join(wsDir, "alice")
+	_ = os.MkdirAll(aliceWS, 0o755)
+	wav := make([]byte, 64)
+	copy(wav[0:4], "RIFF")
+	copy(wav[8:12], "WAVE")
+	if err := voices.SaveRecording(aliceWS, wav, voices.RecordingMeta{Source: "recording"}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{DataDir: dir}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.MigrateSimTables()
+	_ = st.UpsertCharacter(store.Character{ID: "alice", Name: "Alice"})
+	_ = st.SetWorldJSON("provider_addresses", map[string]string{"speechcpp": ttsSrv.URL})
+	_ = st.SetWorldJSON("model_selection", map[string]string{"voice": "speechcpp/m1"})
+
+	srv := NewServer(cfg, st, sim.NewWorld(st), location.NewWorldMap(), nil, stage.NewManager(st), perception.NewTraceRing(), providers.NewClient(1), voices.NewClient("", ""), nil, "", wsDir)
+	h := srv.Handler()
+
+	// Fire 2 concurrent POST /kazusa/voice/speak calls -> singleflight must execute TTS only ONCE.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/kazusa/voice/speak", strings.NewReader(`{"id":"alice","text":"Hello Sensei!"}`)))
+			if rec.Code != http.StatusOK || rec.Body.String() != "RIFFFAKEWAVEBYTES" {
+				t.Errorf("unexpected speak resp: %d %q", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	if got := ttsCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to deduplicate concurrent TTS calls to 1, got %d", got)
+	}
+
+	// Third call hits shared ClipCache -> still 1 TTS call total.
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, httptest.NewRequest(http.MethodPost, "/kazusa/voice/speak", strings.NewReader(`{"id":"alice","text":"Hello Sensei!"}`)))
+	if rec3.Code != http.StatusOK || ttsCalls.Load() != 1 {
+		t.Fatalf("expected cached hit on 3rd call (calls=1), got code=%d calls=%d", rec3.Code, ttsCalls.Load())
 	}
 }

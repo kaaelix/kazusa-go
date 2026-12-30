@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ type DiscordBridge struct {
 	core     *CoreBridge
 	links    map[string]string            // discordChannelID -> worldLocationID
 	webhooks map[string]*discordgo.Webhook // discordChannelID -> Kazusa webhook
+	speakers map[string]map[string]string // discordChannelID -> displayName -> discordUserID
 }
 
 func NewDiscordBridge(st *store.Store, w *sim.World) *DiscordBridge {
@@ -32,6 +34,7 @@ func NewDiscordBridge(st *store.Store, w *sim.World) *DiscordBridge {
 		world:    w,
 		links:    make(map[string]string),
 		webhooks: make(map[string]*discordgo.Webhook),
+		speakers: make(map[string]map[string]string),
 	}
 	_ = st.GetWorldJSON("discord_links", &b.links)
 	b.core = NewCoreBridge(BridgeDeps{
@@ -95,7 +98,7 @@ func (b *DiscordBridge) Start(token string) error {
 	}
 	dg.AddHandler(b.onMessage)
 	dg.AddHandler(b.onInteraction)
-	dg.Identify.Intents = discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentMessageContent
+	dg.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentMessageContent
 	if err := dg.Open(); err != nil {
 		return fmt.Errorf("discord open: %w", err)
 	}
@@ -221,21 +224,60 @@ func (b *DiscordBridge) Post(channelID string, line OutgoingLine) error {
 	if s == nil {
 		return fmt.Errorf("discord not connected")
 	}
-	wh, err := b.webhookFor(s, channelID)
-	if err != nil {
+	send := func() error {
+		wh, err := b.webhookFor(s, channelID)
+		if err != nil {
+			return err
+		}
+		b.mu.Lock()
+		var spkCopy map[string]string
+		if chSpk := b.speakers[channelID]; len(chSpk) > 0 {
+			spkCopy = make(map[string]string, len(chSpk))
+			for k, v := range chSpk {
+				spkCopy[k] = v
+			}
+		}
+		b.mu.Unlock()
+		text, mentionedIDs := WithMentions(line.Text, spkCopy)
+		allowed := &discordgo.MessageAllowedMentions{}
+		if len(mentionedIDs) > 0 {
+			allowed.Users = mentionedIDs
+		}
+		params := &discordgo.WebhookParams{
+			Content:         text,
+			Username:        WebhookName(line.Name),
+			AvatarURL:       line.AvatarURL,
+			AllowedMentions: allowed,
+		}
+		if line.File != nil {
+			params.Files = []*discordgo.File{{Name: line.File.Name, Reader: bytes.NewReader(line.File.Data)}}
+		}
+		_, err = s.WebhookExecute(wh.ID, wh.Token, true, params)
 		return err
 	}
-	text, _ := WithMentions(line.Text, nil)
-	params := &discordgo.WebhookParams{
-		Content:   text,
-		Username:  WebhookName(line.Name),
-		AvatarURL: line.AvatarURL,
+	err := send()
+	if err != nil {
+		var restErr *discordgo.RESTError
+		if errors.As(err, &restErr) && restErr.Response != nil &&
+			(restErr.Response.StatusCode == http.StatusNotFound || restErr.Response.StatusCode == http.StatusUnauthorized) {
+			b.mu.Lock()
+			delete(b.webhooks, channelID)
+			b.mu.Unlock()
+			return send()
+		}
 	}
-	if line.File != nil {
-		params.Files = []*discordgo.File{{Name: line.File.Name, Reader: bytes.NewReader(line.File.Data)}}
-	}
-	_, err = s.WebhookExecute(wh.ID, wh.Token, true, params)
 	return err
+}
+
+// SendTyping broadcasts a Discord typing indicator on a linked channel (`bridges/discord.ts`).
+func (b *DiscordBridge) SendTyping(channelID string) {
+	b.mu.Lock()
+	s := b.session
+	b.mu.Unlock()
+	if s == nil || channelID == "" {
+		return
+	}
+	_ = s.ChannelTyping(channelID)
 }
 
 // Remove deletes a replaced user message, returning ErrMissingPermission on HTTP 403.
@@ -270,7 +312,7 @@ func (b *DiscordBridge) MarkUndelivered(line IncomingLine, reason string) {
 	if s == nil {
 		return
 	}
-	_ = s.MessageReactionAdd(line.ChannelID, line.MessageID, "⚠️")
+	_ = s.MessageReactionAdd(line.ChannelID, line.MessageID, "🚫")
 	if reason != "" && line.AuthorID != "" {
 		if ch, err := s.UserChannelCreate(line.AuthorID); err == nil {
 			_, _ = s.ChannelMessageSend(ch.ID, reason)
@@ -289,6 +331,16 @@ func (b *DiscordBridge) Check(channelID string) ChannelCheck {
 	ch, err := s.Channel(channelID)
 	if err != nil {
 		return ChannelCheck{Problem: fmt.Sprintf("Cannot see channel %s: %v", channelID, err)}
+	}
+	if ch.Type != discordgo.ChannelTypeGuildText && ch.Type != discordgo.ChannelTypeGuildNews {
+		return ChannelCheck{Name: ch.Name, Problem: "Only text and announcement channels can be linked."}
+	}
+	if s.State != nil && s.State.User != nil {
+		if perms, perr := s.State.UserChannelPermissions(s.State.User.ID, channelID); perr == nil {
+			if perms&discordgo.PermissionManageWebhooks == 0 {
+				return ChannelCheck{Name: ch.Name, Problem: "Bot needs Manage Webhooks permission in this channel."}
+			}
+		}
 	}
 	server := ""
 	if ch.GuildID != "" {
@@ -337,6 +389,25 @@ func (b *DiscordBridge) onMessage(s *discordgo.Session, m *discordgo.MessageCrea
 	if m.Author == nil || m.Author.Bot || m.WebhookID != "" {
 		return
 	}
+	authorName := m.Author.Username
+	if m.Author.GlobalName != "" {
+		authorName = m.Author.GlobalName
+	}
+	if m.Member != nil && m.Member.Nick != "" {
+		authorName = m.Member.Nick
+	}
+	// Match bridges/discord.ts: redeem 6-char link codes sent directly via Discord DM (`m.GuildID == ""`).
+	if m.GuildID == "" {
+		code := strings.TrimSpace(m.Content)
+		b.mu.Lock()
+		core := b.core
+		b.mu.Unlock()
+		if core != nil && len(code) >= 6 && len(code) <= 12 {
+			reply := core.Redeem(code, PlatformAccount{ID: m.Author.ID, Name: authorName}, time.Now())
+			_, _ = s.ChannelMessageSend(m.ChannelID, reply)
+		}
+		return
+	}
 	mentions := make(map[string]string, len(m.Mentions))
 	for _, u := range m.Mentions {
 		name := u.GlobalName
@@ -362,11 +433,18 @@ func (b *DiscordBridge) onMessage(s *discordgo.Session, m *discordgo.MessageCrea
 		ChannelID: m.ChannelID,
 		MessageID: m.ID,
 		AuthorID:  m.Author.ID,
-		Author:    m.Author.Username,
+		Author:    authorName,
 		Text:      Readable(m.Content, mentions, refAuthor, refWebhook),
 		Pictures:  PicturesOf(atts),
 	}
 	b.mu.Lock()
+	if b.speakers[m.ChannelID] == nil {
+		b.speakers[m.ChannelID] = make(map[string]string)
+	}
+	b.speakers[m.ChannelID][authorName] = m.Author.ID
+	if m.Author.Username != "" {
+		b.speakers[m.ChannelID][m.Author.Username] = m.Author.ID
+	}
 	core := b.core
 	b.mu.Unlock()
 	if core != nil {

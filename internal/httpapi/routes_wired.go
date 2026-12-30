@@ -12,17 +12,18 @@ import (
 
 	"github.com/f1yingbanana/kazusa-go/internal/characters"
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
-	"github.com/f1yingbanana/kazusa-go/internal/milestones"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/skills"
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/wikilayout"
+	"github.com/google/uuid"
 )
 
 type sqliteClockStore struct {
@@ -190,7 +191,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 		Store:        sqliteClockStore{st: s.store},
 		InitialTime:  int64(initSimSec * 1000),
 		DefaultSpeed: &zeroSpeed,
-		StartPaused:  true,
+		StartPaused:  os.Getenv("KAZUSA_START_PAUSED") == "1",
 	})
 	if err == nil {
 		_ = clk.Init()
@@ -200,6 +201,8 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 		s.world.SyncFromClock(snap.Speed > 0, snap.Speed, float64(snap.SimTime)/1000.0)
 		clk.OnChange(func(snap, before clock.Snapshot) {
 			s.world.SyncFromClock(snap.Speed > 0, snap.Speed, float64(snap.SimTime)/1000.0)
+			// Broadcast `clock` SSE on every change (play, pause, speed, advance) (`clock/http.ts`).
+			s.world.Broadcast("clock", nil, nil)
 			if s.taskWakes != nil {
 				s.taskWakes.Rearm()
 			}
@@ -218,7 +221,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			}
 		})
 		s.clk = clk
-		msMgr := milestones.NewManager(s.store)
+		msMgr := s.milestonesMgr()
 		clk.RegisterHTTP(mux, func() {
 			msMgr.Reach("firstPlay")
 			s.world.Broadcast("clock.play", nil, nil)
@@ -311,12 +314,25 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 	}
 
 	characters.RegisterCharactersHTTP(mux, characters.CharactersHTTPDeps{
-		WikiDir:      func() string { return s.wikiDir },
-		CastIDs:      s.characterIDs,
+		WikiDir: func() string { return s.wikiDir },
+		CastIDs: func() []string {
+			all := s.characterIDs()
+			sys := s.loadWorldMeta().SystemAgent
+			if sys == "" {
+				return all
+			}
+			out := make([]string, 0, len(all))
+			for _, id := range all {
+				if id != sys {
+					out = append(out, id)
+				}
+			}
+			return out
+		},
 		AllAgentIDs:  s.characterIDs,
 		WorkspaceDir: wsDir,
 		PortraitURL:  scene.DefaultPortraitURL,
-		ConsoleFace:  func() string { return meta.SystemAgent },
+		ConsoleFace:  func() string { return s.consoleIDs().Member },
 		ConfiguredName: func(id string) string {
 			if c, ok := s.store.GetCharacter(id); ok && c.Name != "" && c.Name != id {
 				return c.Name
@@ -402,10 +418,20 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				return characters.StageRecord{Onstage: true}, true
 			}
 			sr := s.stage.Get(id)
+			var act *characters.CharacterTaskInfo
+			if sr.Activity != nil {
+				act = &characters.CharacterTaskInfo{
+					ID:          sr.Activity.ID,
+					Type:        sr.Activity.Type,
+					Description: sr.Activity.Description,
+					StartedAt:   sr.Activity.StartedAt,
+				}
+			}
 			return characters.StageRecord{
 				Onstage:  sr.Onstage,
 				Since:    sr.SinceMS,
 				PlayedBy: sr.PlayedBy,
+				Activity: act,
 			}, true
 		},
 		SetOnstage: func(id string, onstage bool, _ []string) error {
@@ -473,6 +499,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			}
 			if locRec.PlaceID != "" {
 				s.world.Broadcast("move", []string{id}, map[string]any{"location": locRec.PlaceID})
+				s.onLocationMoved(id, locRec, "", simMS)
 			}
 			// Reschedule existing task wake (matching `taskman/register.ts:204-214`).
 			s.initTaskWakes()
@@ -535,7 +562,11 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				}
 				wasBroughtOn := sr.BroughtOn
 				wasPlayedBy := sr.PlayedBy
+				wasActivity := sr.Activity
 				_ = s.stage.ReleasePlayer(cur, simMS)
+				if wasActivity != nil {
+					s.finishPlayedActivity(cur, *wasActivity, simMS)
+				}
 				// Match stage/register.ts:171-174: a character brought onstage by a non-owner collaborator goes back offstage on release.
 				if wasBroughtOn && wasPlayedBy != "" && wasPlayedBy != meta.UserID && wasPlayedBy != "owner" {
 					_ = s.stage.SetOnstage(cur, false, simMS)
@@ -587,13 +618,20 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 					}
 				}
 				// Mark played first so no AI turn starts during takeover (`stage/register.ts:181-186`).
-				if err := s.stage.PlayAsPlayer(characterID, personID, personID, simMS, broughtOn); err != nil {
+				pName := s.actorName(personID)
+				if personID == meta.UserID || personID == "owner" {
+					pName = meta.UserName
+				}
+				if err := s.stage.PlayAsPlayer(characterID, personID, pName, simMS, broughtOn); err != nil {
 					return err
 				}
 				s.settlePlayerTakeover(characterID, simMS)
 			}
 			s.world.Broadcast("player", nil, nil)
 			return nil
+		},
+		SetPlayedActivity: func(agentID, actType, description string, clear bool) error {
+			return s.setPlayedActivity(agentID, actType, description, clear)
 		},
 		AllPlayers: func() []characters.PlayerEntry {
 			if s.stage == nil {
@@ -649,6 +687,9 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if ws == "" {
 				return false
 			}
+			if _, err := os.Stat(wikilayout.CharacterFile(filepath.Join(ws, "wiki"), target)); err == nil {
+				return true
+			}
 			_, err := os.Stat(filepath.Join(ws, "wiki", "people", target+".md"))
 			return err == nil
 		},
@@ -664,9 +705,23 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			}
 			err := s.saveChats(filtered)
 			chatsMu.Unlock()
-			// Clean agent KV state namespaces (`desires`, `stats`, `stage`, `location`, `task`, `familiarity`, `deferred_stimuli`).
-			for _, ns := range []string{"desires", "stats", "stage", "location", "task", "familiarity", "deferred_stimuli"} {
+			// Clean all agent KV state namespaces (`state.ts:154-203`).
+			for _, ns := range []string{
+				"desires", "stats", "stage", "location", "task", "familiarity",
+				"deferred_stimuli", "records", "perception", "turn_notes",
+				"model_selection", "context_settings", "memory", "inbox", "last_deadline_fired",
+			} {
 				_ = s.store.SetAgentJSON(id, ns, nil)
+			}
+			s.recordsFromMu.Lock()
+			delete(s.recordsFrom, id)
+			s.recordsFromMu.Unlock()
+			if s.friends != nil {
+				for _, other := range s.characterIDs() {
+					if other != id {
+						_, _ = s.friends.Remove(id, other)
+					}
+				}
 			}
 			if s.ledger != nil {
 				s.ledger.ForgetAgent(id)
@@ -920,13 +975,122 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if prevRec.PlaceID != "" && prevRec.PlaceID != placeID && s.msgSvc != nil {
 				s.msgSvc.LeavePlace(actorID, prevRec.PlaceID, "", simMS)
 			}
+			// Match #283 (`location/register.ts:1126`): moving somewhere else ends what a played character was doing here.
+			_ = s.setPlayedActivity(actorID, "", "", true)
 			if err := s.store.MoveCharacter(actorID, placeID); err != nil {
 				return location.LocationRecord{}, err
 			}
 			rec := location.LocationRecord{PlaceID: placeID, Since: simMS}
 			_ = s.store.SetAgentJSON(actorID, "location", rec)
+			s.onLocationMoved(actorID, rec, prevRec.PlaceID, simMS)
 			s.world.Broadcast("move", []string{actorID}, map[string]any{"location": placeID})
 			return rec, nil
 		},
 	})
+}
+
+// finishPlayedActivity logs `task.stopped` when a played character's activity ends (#283).
+func (s *Server) finishPlayedActivity(agentID string, act stage.PlayedActivity, simMS int64) {
+	st := s.skillTextLoader(agentID)
+	line, ok, _ := st.Maybe("kazusa-results#ledger-finished", map[string]any{"type": act.Type})
+	if !ok || strings.TrimSpace(line) == "" {
+		line = fmt.Sprintf("Finished %s.", act.Type)
+	}
+	payload := map[string]any{"taskId": act.ID, "type": act.Type}
+	if act.Description != "" {
+		payload["description"] = act.Description
+	}
+	if s.ledger != nil {
+		_ = s.ledger.Append(agentID, "tasks", line, simMS, "task.stopped", payload)
+	}
+	if s.world != nil {
+		evObj := map[string]any{
+			"id":      core.JournalKey(core.JournalIdentity{SimTime: float64(simMS), Kind: "task.stopped", Actors: []string{agentID}, Payload: payload}),
+			"seq":     journalSeq(simMS, "task.stopped", []string{agentID}, payload),
+			"simTime": simMS,
+			"kind":    "task.stopped",
+			"actors":  []string{agentID},
+			"payload": payload,
+		}
+		s.world.Broadcast("journal", []string{agentID}, map[string]any{"event": evObj})
+		s.world.Broadcast("status", []string{agentID}, map[string]any{"id": agentID})
+	}
+}
+
+// setPlayedActivity mirrors `taskman.setPlayed` in kazusa-ref `taskman/register.ts` (#283).
+func (s *Server) setPlayedActivity(agentID, actType, description string, clear bool) error {
+	if s.stage == nil {
+		return fmt.Errorf("Nobody is played here.")
+	}
+	var next *stage.PlayedActivity
+	simMS := s.currentSimMS()
+	if !clear {
+		valid := false
+		for _, cat := range s.worldActivityCategories() {
+			if cat == actType {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return fmt.Errorf(`This world has no activity "%s".`, actType)
+		}
+		next = &stage.PlayedActivity{
+			ID:          uuid.NewString(),
+			Type:        actType,
+			Description: description,
+			StartedAt:   simMS,
+		}
+	}
+	prev, err := s.stage.SetActivity(agentID, next)
+	if err != nil {
+		return err
+	}
+	before := prev.Activity
+	if next == nil && before == nil {
+		return nil
+	}
+	if next == nil {
+		s.finishPlayedActivity(agentID, *before, simMS)
+		return nil
+	}
+	st := s.skillTextLoader(agentID)
+	say := func(sec string, vals map[string]any, fallback string) string {
+		if txt, ok, _ := st.Maybe("kazusa-results#"+sec, vals); ok && strings.TrimSpace(txt) != "" {
+			return strings.TrimSpace(txt)
+		}
+		return fallback
+	}
+	var headParts []string
+	if before != nil {
+		headParts = append(headParts, say("ledger-finished", map[string]any{"type": before.Type}, fmt.Sprintf("Finished %s.", before.Type)))
+	}
+	headParts = append(headParts, say("ledger-started", map[string]any{"type": next.Type}, fmt.Sprintf("Started %s.", next.Type)))
+	lines := []string{strings.Join(headParts, " ")}
+	if next.Description != "" {
+		lines = append(lines, say("ledger-now", map[string]any{"description": next.Description}, next.Description))
+	}
+	payload := map[string]any{"taskId": next.ID, "type": next.Type}
+	if next.Description != "" {
+		payload["description"] = next.Description
+	}
+	if before != nil {
+		payload["replacedTaskId"] = before.ID
+	}
+	if s.ledger != nil {
+		_ = s.ledger.Append(agentID, "tasks", strings.Join(lines, "\n"), simMS, "task.started", payload)
+	}
+	if s.world != nil {
+		evObj := map[string]any{
+			"id":      core.JournalKey(core.JournalIdentity{SimTime: float64(simMS), Kind: "task.started", Actors: []string{agentID}, Payload: payload}),
+			"seq":     journalSeq(simMS, "task.started", []string{agentID}, payload),
+			"simTime": simMS,
+			"kind":    "task.started",
+			"actors":  []string{agentID},
+			"payload": payload,
+		}
+		s.world.Broadcast("journal", []string{agentID}, map[string]any{"event": evObj})
+		s.world.Broadcast("status", []string{agentID}, map[string]any{"id": agentID})
+	}
+	return nil
 }

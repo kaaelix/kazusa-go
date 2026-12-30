@@ -16,6 +16,8 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
+	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/world"
 )
 
 type sqliteSleepStore struct {
@@ -65,12 +67,7 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 		WorkspaceOf:  func(agentID string) string { return s.safeWorkspaceDir(agentID) },
 		Store:        sqliteSleepStore{st: s.store},
 		WentOver: func(agentID string) bool {
-			ws := s.safeWorkspaceDir(agentID)
-			if ws == "" {
-				return false
-			}
-			_, err := os.Stat(filepath.Join(ws, "wiki", "days"))
-			return err == nil
+			return world.WentOverADay(s.safeWorkspaceDir(agentID))
 		},
 		Touched: func(agentID string, since int64) []string {
 			seen := map[string]bool{}
@@ -81,26 +78,68 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 					out = append(out, id)
 				}
 			}
+			// Match memory/register.ts:650-665: use familiarity uses since `since` + recent company, never dump all files.
+			var famRec memory.FamiliarityRecord
+			if s.store != nil && s.store.GetAgentJSON(agentID, "familiarity", &famRec) {
+				for id, u := range famRec {
+					if u.Since >= since {
+						add(id)
+						continue
+					}
+					for _, rt := range u.Recent {
+						if rt >= since {
+							add(id)
+							break
+						}
+					}
+				}
+			}
 			if s.msgSvc != nil {
 				for _, c := range s.msgSvc.Company(agentID, since, s.currentSimMS()) {
 					add(c.ID)
 				}
 			}
-			if ws := s.safeWorkspaceDir(agentID); ws != "" {
-				for _, sub := range []string{"people", "concepts"} {
-					dir := filepath.Join(ws, "wiki", sub)
-					entries, err := os.ReadDir(dir)
-					if err != nil {
-						continue
-					}
-					for _, e := range entries {
-						if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
-							add(strings.TrimSuffix(e.Name(), ".md"))
-						}
-					}
+			return out
+		},
+		Similar: func(agentID, about string) string {
+			q := strings.ToLower(strings.TrimSpace(about))
+			if q == "" {
+				return ""
+			}
+			var out []string
+			seen := map[string]bool{}
+			check := func(id, name string) {
+				if len(out) >= 5 || seen[id] {
+					return
+				}
+				if strings.Contains(strings.ToLower(id), q) || strings.Contains(strings.ToLower(name), q) || strings.Contains(q, strings.ToLower(name)) {
+					seen[id] = true
+					out = append(out, fmt.Sprintf("%s (`%s`)", name, id))
 				}
 			}
-			return out
+			if mi := s.ensureFullMemoryIndex(); mi != nil {
+				for id, p := range mi.Personal(agentID) {
+					check(id, p.Name)
+				}
+				for id, p := range mi.World().Pages {
+					check(id, p.Name)
+				}
+			}
+			return strings.Join(out, ", ")
+		},
+		Language: func() string {
+			if wr := s.worldRootDir(); wr != "" {
+				if l := world.SpokenByCharacters(wr); l != "" {
+					return l
+				}
+			}
+			var gs map[string]any
+			if s.store != nil && s.store.GetWorldJSON("general_settings", &gs) {
+				if l, ok := gs["language"].(string); ok && strings.TrimSpace(l) != "" {
+					return voices.LanguageDisplayName(l)
+				}
+			}
+			return ""
 		},
 		Subject: func(agentID, about string) memory.Subject {
 			wm := s.buildWorldModelFromWiki()
@@ -124,12 +163,12 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 			}
 			var personalPage *markdown.Page
 			if ws := s.safeWorkspaceDir(agentID); ws != "" {
-				for _, sub := range []string{"people", "concepts", "days"} {
+				for _, sub := range []string{filepath.Join("entities", "characters"), "people", filepath.Join("entities", "places"), "concepts", "days"} {
 					p := filepath.Join(ws, "wiki", sub, id+".md")
 					if raw, err := os.ReadFile(p); err == nil {
-						pg := markdown.ParsePage(string(raw), id+".md")
+						pg := markdown.ParsePage(string(raw), filepath.ToSlash(filepath.Join(sub, id+".md")))
 						pg.ID = id
-						if sub == "people" {
+						if sub == filepath.Join("entities", "characters") || sub == "people" {
 							pg.Kind = "person"
 							kind = "person"
 						} else if sub == "days" {
@@ -179,8 +218,18 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 				return fmt.Sprintf("Unchanged states: %v.", values["states"])
 			case "kazusa-results#night-slept":
 				return "Slept and settled the day's memories."
+			case "kazusa-results#night-dreamt":
+				return "Slept and kept the dream."
 			case "kazusa-results#looked-back":
 				return "Looked back on what happened."
+			case "kazusa-results#page-unknown":
+				return fmt.Sprintf("No page named %v yet. Similar: %v", values["name"], values["similar"])
+			case "kazusa-results#reflect-unread":
+				return fmt.Sprintf("Recall %v before replacing its full text.", values["name"])
+			case "kazusa-results#reflect-replace-missing":
+				return fmt.Sprintf("Could not find that passage in %v.", values["name"])
+			case "kazusa-results#reflect-replace-many":
+				return fmt.Sprintf("That passage appears more than once in %v; quote more context.", values["name"])
 			default:
 				return ref
 			}
@@ -273,12 +322,27 @@ func (s *Server) ensureSleepService() *memory.SleepService {
 			}
 		},
 		Record: func(agentID string, ev memory.SleepEvent, text string) error {
-			s.appendTaskLedger(agentID, text, ev.To, "memory.sleep", map[string]any{
-				"runId": ev.RunID, "pages": ev.Pages, "newPages": ev.NewPages, "notes": ev.Notes, "dream": ev.Dream,
-			})
-			if s.world != nil {
-				s.world.Broadcast("memory.sleep", []string{agentID}, map[string]any{"id": agentID, "runId": ev.RunID, "pages": ev.Pages})
+			payload := map[string]any{
+				"runId":    ev.RunID,
+				"from":     ev.From,
+				"to":       ev.To,
+				"pages":    ev.Pages,
+				"newPages": ev.NewPages,
+				"notes":    ev.Notes,
+				"dream":    ev.Dream,
 			}
+			s.appendTaskLedger(agentID, text, ev.To, "memory.consolidated", payload)
+			if s.world != nil {
+				s.world.Broadcast("journal", []string{agentID}, map[string]any{
+					"event": map[string]any{
+						"simTime": ev.To,
+						"kind":    "memory.consolidated",
+						"actors":  []string{agentID},
+						"payload": payload,
+					},
+				})
+			}
+			s.embedPendingMemoriesAsync()
 			return nil
 		},
 	})
@@ -462,7 +526,14 @@ func (s *Server) recollectOnYourMind(charID, stimulus, taskDesc, charLoc string,
 		}
 	}
 
-	req := memory.BrainRequest(charID, stimulus, taskDesc, here, nil, curSimMS)
+	var plans []string
+	if ws := s.safeWorkspaceDir(charID); ws != "" && curSimMS > 0 {
+		if rawMem, err := os.ReadFile(filepath.Join(ws, "MEMORY.md")); err == nil {
+			dayStr := time.UnixMilli(curSimMS).UTC().Format("2006-01-02")
+			plans = memory.PlansOn(string(rawMem), dayStr)
+		}
+	}
+	req := memory.BrainRequest(charID, stimulus, taskDesc, here, plans, curSimMS)
 	if strings.TrimSpace(req.Stimulus) == "" && strings.TrimSpace(stimulus) != "" {
 		// Support plain non-envelope stimulus strings (e.g. task wakes, direct prompts) alongside bullet envelopes.
 		req.Stimulus = strings.TrimSpace(stimulus)
@@ -490,14 +561,19 @@ func (s *Server) recollectOnYourMind(charID, stimulus, taskDesc, charLoc string,
 func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 	var parts []string
 	var episodes []memory.RecollectedEpisode
+	qv := s.embedQueryVector(query)
 	if s.msgSvc != nil {
 		maxEp := memory.ActiveRecall.Episodes.Count
 		budget := memory.ActiveRecall.Episodes.Tokens
-		eps := s.msgSvc.Episodes(charID, messaging.EpisodeSearchQuery{
+		epQ := messaging.EpisodeSearchQuery{
 			Texts:   []string{query},
 			Recency: &messaging.EpisodeRecency{Now: simMS},
 			Limits:  &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
-		}, budget)
+		}
+		if len(qv) > 0 {
+			epQ.Vectors = &messaging.EpisodeVectors{ByText: [][]float32{qv}}
+		}
+		eps := s.msgSvc.Episodes(charID, epQ, budget)
 		for i, ep := range eps {
 			lines := make([]string, 0, len(ep.Lines))
 			for _, m := range ep.Lines {
@@ -536,7 +612,7 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 			Recalled: recalledTexts,
 			Now:      simMS,
 		}
-		if qv := s.embedQueryVector(query); len(qv) > 0 {
+		if len(qv) > 0 {
 			req.QueryVector = qv
 		}
 		ranked := memory.RetrieveFull(mi, req)

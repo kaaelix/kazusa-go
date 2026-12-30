@@ -35,13 +35,13 @@ func TestCallJevSystemOneEndpoint(t *testing.T) {
 		}
 		var body struct {
 			Model     string         `json:"model"`
-			State     string         `json:"state"`
+			State     map[string]any `json:"state"`
 			Questions map[string]any `json:"questions"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode systemone body: %v", err)
 		}
-		if body.Model != "jev-1.14.0" || body.State == "" || len(body.Questions) != 3 {
+		if body.Model != "jev-1.14.0" || body.State["msg"] != "coffee?" || len(body.Questions) != 3 {
 			t.Errorf("invalid systemone payload: %+v", body)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{

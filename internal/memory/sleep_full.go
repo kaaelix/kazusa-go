@@ -521,7 +521,8 @@ func (s *SleepService) reviewStates(agentID string, people []string, answer any)
 	return strings.Join(parts, "")
 }
 
-// BuildOffer formats the bedtime / look-back prompt showing touched personal pages and reviewed states.
+// BuildOffer formats the bedtime / look-back prompt using `sleep-consolidation/SKILL.md` templates
+// (`night`, `looking-back`, `played`, `pages`, `fading`, `states`) + `kazusa-deliveries#language-footer` (`memory/sleep.ts:436-501`).
 func (s *SleepService) BuildOffer(agentID string, n *Night, played string) string {
 	var touched []string
 	if s.deps.Touched != nil {
@@ -529,14 +530,19 @@ func (s *SleepService) BuildOffer(agentID string, n *Night, played string) strin
 	}
 	var people []string
 	var pageBlocks []string
+	var fadingBlocks []string
 	chars := 0
 	var personal map[string]markdown.Page
 	if s.deps.Index != nil {
 		personal = s.deps.Index.Personal(agentID)
 	}
+	noteCap := s.deps.NotesPerPage
+	if noteCap <= 0 {
+		noteCap = 12
+	}
 	for _, id := range touched {
 		pg, ok := personal[id]
-		if !ok {
+		if !ok || pg.Kind == "day" {
 			continue
 		}
 		if pg.Kind == "person" && len(people) < SleepPeopleReview {
@@ -563,26 +569,90 @@ func (s *SleepService) BuildOffer(agentID string, n *Night, played string) strin
 			n.Shown[id] = true
 		}
 	}
+	// Collect fading notes (oldest notes beyond `NotesPerPage`, excluding `always known`)
+	// on shown/touched pages so the character can fold them before `end()` trims them (`memory/sleep.ts`).
+	// Note: `WithNote` prepends new notes, so `pg.Notes[0]` is newest and the tail is oldest.
+	fadingOrder := make([]string, 0, len(touched))
+	seenFade := map[string]bool{}
+	for _, id := range touched {
+		if !seenFade[id] {
+			seenFade[id] = true
+			fadingOrder = append(fadingOrder, id)
+		}
+	}
+	for id := range personal {
+		if !seenFade[id] {
+			seenFade[id] = true
+			fadingOrder = append(fadingOrder, id)
+		}
+	}
+	for _, id := range fadingOrder {
+		pg, ok := personal[id]
+		if !ok || pg.Kind == "day" || len(pg.Notes) <= noteCap {
+			continue
+		}
+		var ordinary []markdown.Note
+		for _, nt := range pg.Notes {
+			if strings.EqualFold(strings.TrimSpace(nt.Source), "always known") {
+				continue
+			}
+			ordinary = append(ordinary, nt)
+		}
+		if len(ordinary) <= noteCap {
+			continue
+		}
+		var dropping []string
+		for _, nt := range ordinary[noteCap:] {
+			dropping = append(dropping, fmt.Sprintf("- %s (%s): %s", nt.Date, nt.Source, nt.Text))
+		}
+		if len(dropping) > 0 {
+			fadingBlocks = append(fadingBlocks, fmt.Sprintf("### %s (`%s`)\n%s", pg.Name, id, strings.Join(dropping, "\n")))
+		}
+	}
+	tplOr := func(ref string, vals map[string]any, fallback string) string {
+		got := strings.TrimSpace(s.say(ref, vals, agentID))
+		if got == "" || got == ref {
+			return fallback
+		}
+		return got
+	}
 	var sections []string
 	if n.Review {
-		sections = append(sections, "Look back over what happened while you were away and keep what matters via `reflect` (or `remember`).")
+		sections = append(sections, tplOr("sleep-consolidation#looking-back", map[string]any{"day": n.Day},
+			"Look back over what happened while you were away and keep what matters via `reflect` (or `remember`)."))
 		if strings.TrimSpace(played) != "" {
-			sections = append(sections, "## While you were away\n"+strings.TrimSpace(played))
+			hdr := tplOr("sleep-consolidation#played", nil, "## While you were away")
+			sections = append(sections, hdr+"\n\n"+strings.TrimSpace(played))
 		}
 	} else {
-		sections = append(sections, fmt.Sprintf("Before you fall asleep for %s, go over your day. Use `reflect` to update your views on people or yourself (`about: \"me\"`), and finish with `reflect` (`about: \"today\"`, `view`, `summary`, optional `dream`).", n.Day))
+		sections = append(sections, tplOr("sleep-consolidation#night", map[string]any{"day": n.Day},
+			fmt.Sprintf("Before you fall asleep for %s, go over your day. Use `reflect` to update your views on people or yourself (`about: \"me\"`), and finish with `reflect` (`about: \"today\"`, `view`, `summary`, optional `dream`).", n.Day)))
 	}
 	if len(pageBlocks) > 0 {
-		sections = append(sections, "## Pages touched since last time\n\n"+strings.Join(pageBlocks, "\n\n"))
+		hdr := tplOr("sleep-consolidation#pages", nil, "## Pages touched since last time")
+		sections = append(sections, hdr+"\n\n"+strings.Join(pageBlocks, "\n\n"))
+	}
+	if len(fadingBlocks) > 0 {
+		hdr := tplOr("sleep-consolidation#fading", nil, "## Notes about to fade")
+		sections = append(sections, hdr+"\n\n"+strings.Join(fadingBlocks, "\n\n"))
 	}
 	if s.deps.StatesText != nil {
 		if st := strings.TrimSpace(s.deps.StatesText(agentID, people)); st != "" {
-			sections = append(sections, "## States you can review tonight\n"+st)
+			hdr := tplOr("sleep-consolidation#states", nil, "## States you can review tonight")
+			sections = append(sections, hdr+"\n\n"+st)
 		}
 	}
+	if s.deps.Language != nil {
+		if lang := strings.TrimSpace(s.deps.Language()); lang != "" {
+			if lf := tplOr("kazusa-deliveries#language-footer", map[string]any{"language": lang}, ""); lf != "" {
+				sections = append(sections, lf)
+			}
+		}
+	}
+	// Budget safely by rune count without ever slicing mid-UTF-8 character.
 	out := strings.Join(sections, "\n\n")
-	if len(out) > SleepOfferChars {
-		out = out[:SleepOfferChars]
+	if rs := []rune(out); len(rs) > SleepOfferChars {
+		out = string(rs[:SleepOfferChars])
 	}
 	return out
 }

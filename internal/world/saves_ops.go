@@ -192,10 +192,154 @@ type SaveGameOptions struct {
 	Name          string
 	KazusaVersion string
 	SimTime       *int64
+	// DataDir optionally snapshots kazusa-go's standalone SQLite data dir (e.g. `kazusa.sqlite`, `messaging_v4.sqlite`,
+	// `decisions.sqlite`, `memory_index.sqlite`, `messages.sqlite`, and `.state/kazusa/sent-pictures`) alongside the world.
+	DataDir string
+}
+
+// EnsureWorldGitBase ensures `worldDir` is a git repo with an initial commit on `PlayBranch`
+// so `SaveGame` works even on a freshly initialized world without prior commits.
+func EnsureWorldGitBase(git GitBinary, worldDir string) error {
+	if _, err := os.Stat(filepath.Join(worldDir, ".git")); err != nil {
+		cmd := exec.Command(git.Binary, "init", "-b", PlayBranch)
+		cmd.Dir = worldDir
+		cmd.Env = git.Env
+		if out, ierr := cmd.CombinedOutput(); ierr != nil {
+			return fmt.Errorf("git init: %w: %s", ierr, strings.TrimSpace(string(out)))
+		}
+	}
+	if CommitOf(git, worldDir, PlayBranch) != "" {
+		return nil
+	}
+	_, _ = git.RunRepoGit(worldDir, "config", "user.name", "Kazusa")
+	_, _ = git.RunRepoGit(worldDir, "config", "user.email", "kazusa@localhost")
+	var parts []string
+	for _, p := range worldTrackedParts {
+		if _, err := os.Stat(filepath.Join(worldDir, p)); err == nil {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) > 0 {
+		args := append([]string{"add", "--all", "--"}, parts...)
+		if _, err := git.RunRepoGit(worldDir, args...); err != nil {
+			return err
+		}
+	}
+	if _, err := git.RunRepoGit(worldDir, "commit", "--allow-empty", "-m", "World initial base"); err != nil {
+		return err
+	}
+	_, _ = git.RunRepoGit(worldDir, "branch", "-M", PlayBranch)
+	return nil
+}
+
+// snapshotSQLiteSafe creates a consistent point-in-time copy of a live SQLite DB using `VACUUM INTO`.
+func snapshotSQLiteSafe(src, dst string) error {
+	_ = os.Remove(dst)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", "file:"+src+"?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	escaped := strings.ReplaceAll(dst, "'", "''")
+	if _, err := db.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
+		// Fallback to raw byte copy if VACUUM INTO isn't possible (e.g. empty file).
+		raw, rerr := os.ReadFile(src)
+		if rerr != nil {
+			return err
+		}
+		return os.WriteFile(dst, raw, 0o644)
+	}
+	return nil
+}
+
+type kazusaGoMachineSnapshot struct {
+	ProviderKeys [][]any
+	WorldState   map[string]string
+}
+
+var kazusaGoMachineWorldKeys = []string{
+	"model_selection",
+	"provider_addresses",
+	"custom_providers",
+	"provider_pause_on_problem",
+	"discord_bot_token",
+	"discord_links",
+	"user_settings",
+}
+
+func readKazusaGoMachineState(dataDir string) *kazusaGoMachineSnapshot {
+	if dataDir == "" {
+		return nil
+	}
+	file := filepath.Join(dataDir, "kazusa.sqlite")
+	if _, err := os.Stat(file); err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", "file:"+file+"?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	snap := &kazusaGoMachineSnapshot{WorldState: make(map[string]string)}
+	if rows, err := db.Query(`SELECT provider, api_key, base_url, model FROM provider_keys`); err == nil {
+		for rows.Next() {
+			var p, k, u, m string
+			if rows.Scan(&p, &k, &u, &m) == nil {
+				snap.ProviderKeys = append(snap.ProviderKeys, []any{p, k, u, m})
+			}
+		}
+		_ = rows.Close()
+	}
+	for _, wk := range kazusaGoMachineWorldKeys {
+		var val string
+		if db.QueryRow(`SELECT value FROM world_state WHERE key = ?`, wk).Scan(&val) == nil {
+			snap.WorldState[wk] = val
+		}
+	}
+	return snap
+}
+
+func writeKazusaGoMachineStateToFile(file string, snap *kazusaGoMachineSnapshot) []string {
+	if file == "" || snap == nil {
+		return nil
+	}
+	if _, err := os.Stat(file); err != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", file+"?_busy_timeout=5000")
+	if err != nil {
+		return []string{"Could not reopen kazusa.sqlite to restore machine keys."}
+	}
+	defer db.Close()
+	var warnings []string
+	tx, err := db.Begin()
+	if err != nil {
+		return []string{"Could not preserve machine keys/settings: " + err.Error()}
+	}
+	if _, err := tx.Exec(`DELETE FROM provider_keys`); err == nil {
+		for _, r := range snap.ProviderKeys {
+			_, _ = tx.Exec(`INSERT OR REPLACE INTO provider_keys (provider, api_key, base_url, model) VALUES (?, ?, ?, ?)`, r...)
+		}
+	} else {
+		warnings = append(warnings, "Could not preserve provider keys.")
+	}
+	for _, wk := range kazusaGoMachineWorldKeys {
+		if val, ok := snap.WorldState[wk]; ok {
+			_, _ = tx.Exec(`INSERT OR REPLACE INTO world_state (key, value) VALUES (?, ?)`, wk, val)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		warnings = append(warnings, "Could not commit preserved machine state: "+err.Error())
+	}
+	return warnings
 }
 
 // SaveGame creates an off-branch save commit under `ref` using a temporary git index.
-// Mirrors `saveGame` in kazusa-ref `world/saves.ts`.
+// Mirrors `saveGame` in kazusa-ref `world/saves.ts`, and additionally snapshots standalone `DataDir`
+// SQLite databases + sent pictures when `opts.DataDir` is set.
 func SaveGame(git GitBinary, worldDir, ref string, opts SaveGameOptions) (string, error) {
 	if !IsSaveRef(ref) {
 		return "", fmt.Errorf("%s isn't a save.", ref)
@@ -207,8 +351,10 @@ func SaveGame(git GitBinary, worldDir, ref string, opts SaveGameOptions) (string
 	if head == "" {
 		return "", errors.New("This world isn't standing on a release.")
 	}
-	if err := SettleDatabases(worldDir); err != nil {
-		return "", err
+	if opts.DataDir == "" {
+		if err := SettleDatabases(worldDir); err != nil {
+			return "", err
+		}
 	}
 	name := strings.TrimSpace(reMultiWS.ReplaceAllString(opts.Name, " "))
 	trailers := []string{"Kind: " + opts.Kind}
@@ -265,6 +411,39 @@ func SaveGame(git GitBinary, worldDir, ref string, opts SaveGameOptions) (string
 	}
 	extras = append(extras, StateDatabases(worldDir)...)
 	extras = append(extras, SentPictureFiles(worldDir)...)
+	// Stage standalone kazusa-go SQLite databases & sent-pictures into temporary `.state/kazusa-go/` for git tree snapshot.
+	var tempStageDir string
+	if opts.DataDir != "" && filepath.Clean(opts.DataDir) != filepath.Clean(worldDir) {
+		tempStageDir = filepath.Join(worldDir, ".state", "kazusa-go")
+		_ = os.RemoveAll(tempStageDir)
+		defer os.RemoveAll(tempStageDir)
+		if entries, err := os.ReadDir(opts.DataDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".sqlite") || e.Name() == "memory-vectors.sqlite" {
+					continue
+				}
+				src := filepath.Join(opts.DataDir, e.Name())
+				dst := filepath.Join(tempStageDir, e.Name())
+				if serr := snapshotSQLiteSafe(src, dst); serr == nil {
+					extras = append(extras, ".state/kazusa-go/"+e.Name())
+				}
+			}
+		}
+		picsSrc := filepath.Join(opts.DataDir, ".state", "kazusa", "sent-pictures")
+		if pentries, err := os.ReadDir(picsSrc); err == nil {
+			for _, pe := range pentries {
+				if pe.IsDir() || strings.HasPrefix(pe.Name(), ".") {
+					continue
+				}
+				if raw, rerr := os.ReadFile(filepath.Join(picsSrc, pe.Name())); rerr == nil {
+					dst := filepath.Join(tempStageDir, "sent-pictures", pe.Name())
+					if os.MkdirAll(filepath.Dir(dst), 0o755) == nil && os.WriteFile(dst, raw, 0o644) == nil {
+						extras = append(extras, ".state/kazusa-go/sent-pictures/"+pe.Name())
+					}
+				}
+			}
+		}
+	}
 	if len(extras) > 0 {
 		nulList := []byte(strings.Join(extras, "\x00"))
 		if _, err := runGitWithIndex(git, worldDir, index, nulList, "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"); err != nil {
@@ -316,6 +495,12 @@ func AutosaveStart(git GitBinary, worldDir, kazusaVersion string) (bool, error) 
 
 // LoadGame mirrors `loadGame` in `world/saves.ts`.
 func LoadGame(git GitBinary, worldDir, ref string) ([]string, error) {
+	return LoadGameWithDataDir(git, worldDir, "", ref)
+}
+
+// LoadGameWithDataDir restores a git save commit into `worldDir` and (when set) `dataDir`,
+// preserving this machine's provider keys, model/context/provider settings, and Discord links.
+func LoadGameWithDataDir(git GitBinary, worldDir, dataDir, ref string) ([]string, error) {
 	var found *GameSave
 	for _, s := range ListSaves(git, worldDir) {
 		if s.Ref == ref {
@@ -333,6 +518,7 @@ func LoadGame(git GitBinary, worldDir, ref string) ([]string, error) {
 	}
 	LeaveSent(git, worldDir)
 	machine := readMachineState(worldDir)
+	goMachine := readKazusaGoMachineState(dataDir)
 	for _, db := range StateDatabases(worldDir) {
 		for _, suffix := range sqliteLogSuffixes {
 			_ = os.Remove(filepath.Join(worldDir, filepath.FromSlash(db)+suffix))
@@ -360,7 +546,49 @@ func LoadGame(git GitBinary, worldDir, ref string) ([]string, error) {
 		return nil, err
 	}
 	_ = os.Remove(filepath.Join(worldDir, ".state", "kazusa", "world-update", "report.json"))
-	return writeMachineState(worldDir, machine), nil
+	warnings := writeMachineState(worldDir, machine)
+
+	// Restore standalone kazusa-go databases & sent pictures atomically via `.tmp` rename
+	// (applying preserved machine state to the temp copy BEFORE rename so live open handles never hit SQLITE_BUSY).
+	stagedDir := filepath.Join(worldDir, ".state", "kazusa-go")
+	if dataDir != "" && filepath.Clean(dataDir) != filepath.Clean(worldDir) {
+		if entries, err := os.ReadDir(stagedDir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".sqlite") {
+					continue
+				}
+				dst := filepath.Join(dataDir, e.Name())
+				tmpDst := dst + ".restore.tmp"
+				_ = os.Remove(tmpDst)
+				if raw, rerr := os.ReadFile(filepath.Join(stagedDir, e.Name())); rerr == nil {
+					if os.WriteFile(tmpDst, raw, 0o644) == nil {
+						if e.Name() == "kazusa.sqlite" {
+							warnings = append(warnings, writeKazusaGoMachineStateToFile(tmpDst, goMachine)...)
+						}
+						for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+							_ = os.Remove(dst + suffix)
+						}
+						_ = os.Rename(tmpDst, dst)
+					}
+				}
+			}
+		}
+		stagedPics := filepath.Join(stagedDir, "sent-pictures")
+		if pentries, err := os.ReadDir(stagedPics); err == nil {
+			dstPics := filepath.Join(dataDir, ".state", "kazusa", "sent-pictures")
+			_ = os.MkdirAll(dstPics, 0o755)
+			for _, pe := range pentries {
+				if pe.IsDir() {
+					continue
+				}
+				if raw, rerr := os.ReadFile(filepath.Join(stagedPics, pe.Name())); rerr == nil {
+					_ = os.WriteFile(filepath.Join(dstPics, pe.Name()), raw, 0o644)
+				}
+			}
+		}
+		_ = os.RemoveAll(stagedDir)
+	}
+	return warnings, nil
 }
 
 // DeleteSave mirrors `deleteSave` in `world/saves.ts`.

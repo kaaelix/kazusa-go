@@ -37,6 +37,7 @@ type Companion struct {
 	ID       string
 	Name     string
 	Activity string
+	Doing    string
 	Huddle   string
 }
 
@@ -348,7 +349,11 @@ func RenderWhereabouts(
 		for i, c := range company {
 			var notes []string
 			if c.Activity != "" {
-				notes = append(notes, c.Activity)
+				if c.Doing != "" {
+					notes = append(notes, c.Activity+": "+c.Doing)
+				} else {
+					notes = append(notes, c.Activity)
+				}
 			}
 			if c.Huddle != "" {
 				if c.Huddle == ownHuddle {

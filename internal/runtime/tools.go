@@ -406,7 +406,13 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"monologue":   str("One or two sentences of what was running through your head"),
 		"afterwards":  desires.DelayAfterwardsParameter(),
 	}, []string{"minutesLeft", "afterwards"}, false, d.DelayTask)
-	reg("grep", "Search inside world wiki Markdown files safely.", map[string]any{"pattern": str("regex or literal pattern")}, []string{"pattern"}, true, d.Grep)
+	reg("grep", "Search inside world and repo files safely.", map[string]any{
+		"pattern":    str("regex or literal pattern"),
+		"ignoreCase": map[string]any{"type": "boolean", "description": "case-insensitive search"},
+		"path":       str("optional subdirectory or file path relative to repo root"),
+		"glob":       str("optional filename glob filter (e.g. '*.md')"),
+		"maxResults": num("maximum matching lines to return"),
+	}, []string{"pattern"}, true, d.Grep)
 	reg("knowledge_explain", "Explain who knows about a wiki page or section.", map[string]any{"id": str("wiki page id")}, []string{"id"}, true, d.KnowledgeExplain)
 	reg("map_remove_place", "Remove a place from the world map.", map[string]any{"id": str("place id")}, []string{"id"}, true, d.MapRemovePlace)
 	reg("map_rename_place", "Rename an existing place ID on the world map.", map[string]any{

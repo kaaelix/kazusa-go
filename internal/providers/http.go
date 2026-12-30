@@ -92,6 +92,7 @@ type HTTPDeps struct {
 	WriteAddress  func(entry ProviderEntry, address string) error
 	ListCustom    func() []CustomProvider
 	SaveCustom    func(p CustomProvider, key string) error
+	DeleteCustom  func(id string) error
 	Picked        func() map[string]bool
 	LookUp        func(ctx context.Context, addr, key string) LookupResult
 	GetPause      func() bool
@@ -405,6 +406,9 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			writeMu.Lock()
 			if deps.RemoveKey != nil {
 				_ = deps.RemoveKey(own.ID)
+			}
+			if deps.DeleteCustom != nil {
+				_ = deps.DeleteCustom(own.ID)
 			}
 			writeMu.Unlock()
 			httphelper.SendJSON(w, http.StatusOK, customSummary(own))

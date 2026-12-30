@@ -1,8 +1,10 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -19,9 +21,11 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/config"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
+	"github.com/f1yingbanana/kazusa-go/internal/draw"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
+	"github.com/f1yingbanana/kazusa-go/internal/milestones"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/recorder"
@@ -29,6 +33,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/sentpictures"
 	"github.com/f1yingbanana/kazusa-go/internal/sim"
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
+	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
@@ -80,8 +85,21 @@ type Server struct {
 	tts            *voices.Client
 	clipCache      *voices.ClipCache
 	clipCacheMu    sync.Mutex
+	voiceFlightMu  sync.Mutex
+	voiceFlight    map[string]*voiceFlightCall
+	speechGivenMu  sync.Mutex
+	speechGiven    map[string]string
 	voiceMoments   *voices.MomentTracker
 	voiceMomentsMu sync.Mutex
+	recordsFromMu  sync.Mutex
+	recordsFrom    map[string]int64
+	silenceMu      sync.Mutex
+	silenceTimers  map[string]*time.Timer
+	ghWorldMu      sync.Mutex
+	ghWorldAt      time.Time
+	ghWorld        *bridges.WorldOnGitHub
+	milestonesMu   sync.Mutex
+	milestones     *milestones.Manager
 	discord       *bridges.DiscordBridge
 	nextURL       string
 	wikiDir       string
@@ -98,10 +116,61 @@ func (s *Server) AttachRunLimiter(rl *perception.RunLimiter) {
 
 func (s *Server) AttachRecorder(rec *recorder.Recorder) {
 	s.rec = rec
+	if rec == nil || !rec.Enabled() {
+		return
+	}
+	var roots []recorder.MemoryRoot
+	if s.workspacesDir != "" {
+		roots = append(roots, recorder.MemoryRoot{
+			Dir:   s.workspacesDir,
+			Label: "workspaces",
+			Keep:  recorder.CharacterMemory,
+		})
+	}
+	if s.wikiDir != "" {
+		roots = append(roots, recorder.MemoryRoot{
+			Dir:   s.wikiDir,
+			Label: "wiki",
+			Keep:  recorder.Markdown,
+		})
+	}
+	if len(roots) > 0 {
+		rec.WatchMemory(roots, s.currentSimMS())
+	}
+	recorder.SetCallSink(func(call recorder.OwnCall) {
+		entry := map[string]any{
+			"wallTime": time.Now().UnixMilli(),
+			"simTime":  s.currentSimMS(),
+			"kind":     call.Kind,
+			"model":    call.Model,
+		}
+		if call.AgentID != "" {
+			entry["agentId"] = call.AgentID
+		}
+		if call.Provider != "" {
+			entry["provider"] = call.Provider
+		}
+		for k, v := range call.Extra {
+			entry[k] = v
+		}
+		rec.RecordCall(entry)
+	})
+	recorder.SetWriteSink(func(file, text string) {
+		rec.Written(file, text, s.currentSimMS())
+	})
 }
 
 func (s *Server) AttachVectorStore(vs *memory.VectorStore) {
 	s.vecStore = vs
+}
+
+func (s *Server) milestonesMgr() *milestones.Manager {
+	s.milestonesMu.Lock()
+	defer s.milestonesMu.Unlock()
+	if s.milestones == nil && s.store != nil {
+		s.milestones = milestones.NewManager(s.store)
+	}
+	return s.milestones
 }
 
 func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messaging.Service) {
@@ -141,15 +210,57 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 						"message": msgMap,
 					})
 				}
-				// Forward outbound messages to linked Discord channels (`bridges/register.ts:76`).
-				if ev.Delivery != nil && s.discord != nil && s.discord.Core() != nil && !strings.HasPrefix(ev.Delivery.Params.RequestID, "discord:") {
+				// Forward outbound messages to linked Discord channels (`bridges/bridge.ts:242-279`).
+				// Guests stay as their original Discord message (`core.IsGuest(d.Sender)` skipped);
+				// linked players' Discord messages are deleted by `Incoming` and reposted here as their character.
+				if ev.Delivery != nil && s.discord != nil && s.discord.Core() != nil {
 					d := *ev.Delivery
-					txt := strings.TrimSpace(d.Params.Text)
-					if txt != "" {
-						go s.discord.Core().Outgoing(d.ChatID, d.ID, bridges.OutgoingLine{
-							Name: d.SenderName,
-							Text: txt,
-						})
+					if !core.IsGuest(d.Sender) && len(d.Audience) >= 2 {
+						txt := strings.TrimSpace(d.Params.Text)
+						var outFile *bridges.OutgoingFile
+						switch d.Params.Type {
+						case "voice":
+							if txt != "" {
+								txt = "🎤 " + txt
+							}
+						case "action":
+							if txt != "" {
+								txt = "*" + txt + "*"
+							}
+						case "sticker":
+							if d.Params.Sticker != nil && d.Params.Sticker.Name != "" {
+								if ws := s.safeWorkspaceDir(d.Sender); ws != "" {
+									sset := stickers.ReadStickers(ws)
+									if st, ok := sset.Stickers[d.Params.Sticker.Name]; ok {
+										if data, ok := draw.PictureBytes(draw.PictureSource{File: st.File, Patch: st.Patch, Cut: st.Cut}); ok && len(data) > 0 {
+											ext := ".webp"
+											if !draw.IsDrawn(draw.PictureSource{File: st.File, Patch: st.Patch, Cut: st.Cut}) && filepath.Ext(st.File) != "" {
+												ext = filepath.Ext(st.File)
+											}
+											outFile = &bridges.OutgoingFile{Name: st.Name + ext, Data: data}
+											txt = ""
+										}
+									}
+								}
+							}
+						case "picture":
+							if d.Params.Picture != "" {
+								if ref, ok := sentpictures.ParseSentPictureName(d.Params.Picture); ok {
+									pdir := filepath.Join(s.cfg.DataDir, ".state", "kazusa", "sent-pictures")
+									if data, err := os.ReadFile(sentpictures.SentPictureFile(ref, pdir)); err == nil && len(data) > 0 {
+										outFile = &bridges.OutgoingFile{Name: d.Params.Picture, Data: data}
+									}
+								}
+							}
+						}
+						if txt != "" || outFile != nil {
+							go s.discord.Core().Outgoing(d.ChatID, d.ID, bridges.OutgoingLine{
+								Name:      d.SenderName,
+								AvatarURL: s.avatarURLForDiscord(d.Sender),
+								Text:      txt,
+								File:      outFile,
+							})
+						}
 					}
 				}
 			case "typing":
@@ -157,6 +268,11 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 					s.world.Broadcast("typing", ev.Audience, map[string]any{"typing": ev.Typing})
 					if ev.Typing.SenderID != "" {
 						s.world.Broadcast("status", []string{ev.Typing.SenderID}, map[string]any{"id": ev.Typing.SenderID})
+					}
+					if ev.Typing.IsTyping && s.discord != nil && ev.Typing.ChatID != "" {
+						if chID := s.discord.LinksByChat()[ev.Typing.ChatID]; chID != "" {
+							go s.discord.SendTyping(chID)
+						}
 					}
 				}
 			case "read":
@@ -190,6 +306,16 @@ func (s *Server) voiceProviderConfig(provider string) (baseURL, apiKey string) {
 			apiKey = k
 			baseURL = addr
 		}
+		if baseURL == "" {
+			var addrs map[string]string
+			if s.store.GetWorldJSON("provider_addresses", &addrs) {
+				if a := strings.TrimSpace(addrs[prov]); a != "" {
+					baseURL = a
+				} else if prov == "speechcpp" && strings.TrimSpace(addrs["speech-cpp"]) != "" {
+					baseURL = strings.TrimSpace(addrs["speech-cpp"])
+				}
+			}
+		}
 		var cps []providers.CustomProvider
 		if s.store.GetWorldJSON("custom_providers", &cps) {
 			for _, cp := range cps {
@@ -208,14 +334,102 @@ func (s *Server) voiceProviderConfig(provider string) (baseURL, apiKey string) {
 	if baseURL == "" {
 		switch prov {
 		case "openrp":
-			baseURL = "https://api.openrp.ai/v1"
+			baseURL = "https://openrp.ai/api/v1"
 		case "openai":
 			baseURL = "https://api.openai.com/v1"
-		case "speech-cpp", "irodori":
+		case "google", "gemini":
+			baseURL = "https://generativelanguage.googleapis.com/v1beta"
+		case "speechcpp", "speech-cpp", "irodori":
 			baseURL = s.cfg.TTSBaseURL
 		}
 	}
 	return baseURL, apiKey
+}
+
+// avatarURLForDiscord resolves a character's public raw GitHub avatar URL, cached 60s
+// matching kazusa-ref `bridges/pictures.ts:44-70`.
+func (s *Server) avatarURLForDiscord(agentID string) string {
+	ws := s.safeWorkspaceDir(agentID)
+	if ws == "" || s.wikiDir == "" {
+		return ""
+	}
+	worldDir := filepath.Dir(filepath.Dir(s.wikiDir))
+	s.ghWorldMu.Lock()
+	if s.ghWorldAt.IsZero() || time.Since(s.ghWorldAt) > time.Minute {
+		if w, ok := bridges.LookupWorldOnGitHub(worldDir); ok {
+			cp := w
+			s.ghWorld = &cp
+		} else {
+			s.ghWorld = nil
+		}
+		s.ghWorldAt = time.Now()
+	}
+	gh := s.ghWorld
+	s.ghWorldMu.Unlock()
+	if gh == nil {
+		return ""
+	}
+	for _, ext := range []string{"png", "jpg", "jpeg", "webp", "avif"} {
+		cand := filepath.Join(ws, "avatar."+ext)
+		if _, err := os.Stat(cand); err == nil {
+			return bridges.RawGitHubURL(*gh, cand)
+		}
+	}
+	return ""
+}
+
+// fetchAndDescribeDiscordPicture fetches an attached image from Discord CDN, saves it into
+// `.state/kazusa/sent-pictures`, and describes it via `s.picDescriber` (`bridges/register.ts:103-130,223-233`).
+func (s *Server) fetchAndDescribeDiscordPicture(ctx context.Context, pic *bridges.IncomingPicture, caption string) (string, string, error) {
+	if pic == nil || strings.TrimSpace(pic.URL) == "" {
+		return "", "", nil
+	}
+	if s.picDescriber == nil {
+		return "", "", fmt.Errorf("picture description is not configured")
+	}
+	u, err := url.Parse(strings.TrimSpace(pic.URL))
+	if err != nil || u.Scheme != "https" || (u.Hostname() != "cdn.discordapp.com" && u.Hostname() != "media.discordapp.net") {
+		return "", "", fmt.Errorf("not a Discord attachment host")
+	}
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", fmt.Errorf("Discord answered %d", resp.StatusCode)
+	}
+	const maxBytes = 10 << 20
+	if resp.ContentLength > maxBytes {
+		return "", "", fmt.Errorf("the picture is too big")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return "", "", err
+	}
+	if len(data) > maxBytes {
+		return "", "", fmt.Errorf("the picture is too big")
+	}
+	pdir := filepath.Join(s.cfg.DataDir, ".state", "kazusa", "sent-pictures")
+	ref, ok, err := sentpictures.KeepSentPicture(data, "", pdir)
+	if err != nil || !ok {
+		return "", "", fmt.Errorf("that isn't a picture Kazusa takes")
+	}
+	desc, err := s.picDescriber.Describe(ctx, ref, caption)
+	if err != nil {
+		return "", "", err
+	}
+	return sentpictures.SentPictureName(ref), desc, nil
 }
 
 func (s *Server) initDiscordBridge() {
@@ -234,13 +448,15 @@ func (s *Server) initDiscordBridge() {
 			_ = s.store.SetWorldJSON("discord_bridge_links", map[string]string{})
 		}
 	}
-	deliverInbound := func(chatID, senderID, senderName, text, reqID string, byPlayer bool) (string, error) {
+	deliverInbound := func(chatID, senderID, senderName, text, reqID, msgType, picture string, byPlayer bool) (string, error) {
 		simMS := s.currentSimMS()
 		sk := s.canonicalSendSessionKey(senderID, chatID)
 		res, err := s.msgSvc.Send(senderID, senderName, messaging.SendRequest{
 			RequestID:  reqID,
 			SessionKey: sk,
 			Text:       text,
+			Type:       msgType,
+			Picture:    picture,
 		}, s.allRosterMap(), byPlayer)
 		if err != nil {
 			return "", err
@@ -251,15 +467,26 @@ func (s *Server) initDiscordBridge() {
 		}
 		_, _ = s.store.AppendMessage(float64(simMS)/1000.0, bChat, senderID, text)
 		aud := s.msgSvc.MembersOf(bChat)
+		msgPayload := map[string]any{
+			"id": res.Message.ID, "requestId": reqID, "sequence": res.Message.Sequence,
+			"senderId": senderID, "senderName": senderName, "text": text, "timestamp": simMS,
+		}
+		if msgType != "" {
+			msgPayload["type"] = msgType
+		}
+		if picture != "" {
+			msgPayload["picture"] = picture
+		}
 		s.world.Broadcast("message.sent", aud, map[string]any{
-			"chatId": bChat,
-			"message": map[string]any{
-				"id": res.Message.ID, "requestId": reqID, "sequence": res.Message.Sequence,
-				"senderId": senderID, "senderName": senderName, "text": text, "timestamp": simMS,
-			},
+			"chatId":  bChat,
+			"message": msgPayload,
 		})
 		bURL, key, mdl := s.loadLLMConfig("")
 		isGrp := !strings.HasPrefix(bChat, "direct:")
+		stimText := text
+		if msgType == "picture" && text != "" {
+			stimText = "[picture: " + text + "]"
+		}
 		for idx, member := range aud {
 			if member == senderID || strings.HasPrefix(member, "user:") || strings.HasPrefix(member, "guest:") || member == "owner" {
 				continue
@@ -267,7 +494,7 @@ func (s *Server) initDiscordBridge() {
 			peerSK := s.canonicalSendSessionKey(member, bChat)
 			item := perception.PendingItem{
 				ID: res.Message.ID, SessionKey: peerSK, Sender: senderID, SenderName: senderName,
-				Text: text, Timestamp: simMS, ByPlayer: byPlayer, OneToOne: !isGrp,
+				Text: stimText, Timestamp: simMS, ByPlayer: byPlayer, OneToOne: !isGrp,
 			}
 			if s.perception != nil {
 				s.perception.Receive(member, item)
@@ -278,7 +505,7 @@ func (s *Server) initDiscordBridge() {
 			if s.turnQ != nil && bURL != "" && mdl != "" && s.llm != nil {
 				s.turnQ.enqueue(queuedStimulus{
 					chatID: bChat, sessionKey: peerSK, deliveryIDs: []string{res.Message.ID},
-					charID: member, planID: reqID, senderID: senderID, senderName: senderName, text: text,
+					charID: member, planID: reqID, senderID: senderID, senderName: senderName, text: stimText,
 					simMS: simMS, isGroup: isGrp, byPlayer: byPlayer,
 					baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
 				}, s.coalesceDelayFor(member, item))
@@ -298,6 +525,13 @@ func (s *Server) initDiscordBridge() {
 			if !ok || personID == "" {
 				return nil
 			}
+			// Match bridges/register.ts:212-215: check collaborator still has world play access (`core.MayPlay`).
+			meta := s.loadWorldMeta()
+			if personID != "owner" && personID != meta.UserID {
+				if wr := s.worldRootDir(); wr != "" && !core.MayPlay(wr, personID) {
+					return nil
+				}
+			}
 			lp := &bridges.LinkedPerson{Person: personID}
 			if played := s.playingActorFor(personID); played != nil && played.ID != "" {
 				lp.ActorID = played.ID
@@ -309,6 +543,12 @@ func (s *Server) initDiscordBridge() {
 			if s.userSettings == nil || person == "" {
 				return false
 			}
+			// Match bridges/register.ts:296-305: one Discord account belongs to one person; unlink previous owner first.
+			if prev, ok := s.userSettings.ByDiscord(acc.ID); ok && prev != "" && prev != person {
+				prevSet := s.userSettings.Get(prev)
+				prevSet.Discord = nil
+				s.userSettings.Set(prev, prevSet)
+			}
 			cur := s.userSettings.Get(person)
 			cur.Discord = &core.LinkedAccount{
 				ID:       acc.ID,
@@ -318,24 +558,98 @@ func (s *Server) initDiscordBridge() {
 			s.userSettings.Set(person, cur)
 			return true
 		},
-		PostAsCharacter: func(chatID string, linked bridges.LinkedPerson, text, requestID string, _ *bridges.IncomingPicture) (string, error) {
-			return deliverInbound(chatID, linked.ActorID, linked.ActorName, text, requestID, true)
+		PostAsCharacter: func(chatID string, linked bridges.LinkedPerson, text, requestID string, pic *bridges.IncomingPicture) (string, error) {
+			// Match bridges/register.ts:251-282: collaborator activity mark, console chat refusal, membership & auto-join.
+			meta := s.loadWorldMeta()
+			members := s.msgSvc.MembersOf(chatID)
+			if linked.Person != "owner" && linked.Person != meta.UserID {
+				if s.absence != nil {
+					s.absence.Here(linked.Person)
+				}
+				cMem := s.consoleIDs().Member
+				hasOp, hasCon := false, false
+				for _, m := range members {
+					if m == meta.UserID || m == "owner" {
+						hasOp = true
+					}
+					if m == cMem || m == meta.SystemAgent {
+						hasCon = true
+					}
+				}
+				if hasOp && hasCon && len(members) == 2 {
+					return "", fmt.Errorf("Only the world's owner can write in the chat this channel is linked to, so nobody heard that.")
+				}
+			}
+			isMember := false
+			for _, m := range members {
+				if m == linked.ActorID {
+					isMember = true
+					break
+				}
+			}
+			if !isMember {
+				if strings.HasPrefix(chatID, "group:") {
+					if _, jerr := s.msgSvc.ManageChat(linked.ActorID, messaging.ManageChatParams{
+						Action:     "join",
+						SessionKey: "chat:" + chatID,
+					}, s.allRosterMap()); jerr != nil {
+						return "", fmt.Errorf("%s, whom you play in Kazusa, isn't in the chat this channel is linked to, and it isn't open to join", linked.ActorName)
+					}
+				} else {
+					return "", fmt.Errorf("%s, whom you play in Kazusa, isn't in the chat this channel is linked to", linked.ActorName)
+				}
+			}
+			if pic != nil && strings.TrimSpace(pic.URL) != "" {
+				pctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				picName, desc, perr := s.fetchAndDescribeDiscordPicture(pctx, pic, text)
+				cancel()
+				if perr != nil {
+					return "", perr
+				}
+				return deliverInbound(chatID, linked.ActorID, linked.ActorName, desc, requestID, "picture", picName, true)
+			}
+			return deliverInbound(chatID, linked.ActorID, linked.ActorName, text, requestID, "", "", true)
 		},
-		PostAsGuest: func(chatID, guestID, guestName, text, requestID string, _ *bridges.IncomingPicture) error {
-			msgID, err := s.msgSvc.PostAsGuest(chatID, guestID, guestName, text, requestID, "")
+		PostAsGuest: func(chatID, guestID, guestName, text, requestID string, pic *bridges.IncomingPicture) error {
+			picName := ""
+			msgType := ""
+			sendText := text
+			if pic != nil && strings.TrimSpace(pic.URL) != "" {
+				pctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				pn, desc, perr := s.fetchAndDescribeDiscordPicture(pctx, pic, text)
+				cancel()
+				if perr != nil {
+					return perr
+				}
+				picName = pn
+				msgType = "picture"
+				sendText = desc
+			}
+			msgID, err := s.msgSvc.PostAsGuest(chatID, guestID, guestName, sendText, requestID, picName)
 			if err != nil {
 				return err
 			}
 			simMS := s.currentSimMS()
-			_, _ = s.store.AppendMessage(float64(simMS)/1000.0, chatID, guestID, text)
+			_, _ = s.store.AppendMessage(float64(simMS)/1000.0, chatID, guestID, sendText)
 			aud := s.msgSvc.MembersOf(chatID)
+			msgPayload := map[string]any{
+				"id": msgID, "requestId": requestID, "senderId": guestID, "senderName": guestName,
+				"text": sendText, "timestamp": simMS,
+			}
+			if msgType != "" {
+				msgPayload["type"] = msgType
+			}
+			if picName != "" {
+				msgPayload["picture"] = picName
+			}
 			s.world.Broadcast("message.sent", aud, map[string]any{
-				"chatId": chatID,
-				"message": map[string]any{
-					"id": msgID, "requestId": requestID, "senderId": guestID, "senderName": guestName,
-					"text": text, "timestamp": simMS,
-				},
+				"chatId":  chatID,
+				"message": msgPayload,
 			})
+			stimText := sendText
+			if msgType == "picture" && sendText != "" {
+				stimText = "[picture: " + sendText + "]"
+			}
 			bURL, key, mdl := s.loadLLMConfig("")
 			for idx, member := range aud {
 				if member == guestID || strings.HasPrefix(member, "user:") || strings.HasPrefix(member, "guest:") || member == "owner" {
@@ -344,7 +658,7 @@ func (s *Server) initDiscordBridge() {
 				peerSK := s.canonicalSendSessionKey(member, chatID)
 				item := perception.PendingItem{
 					ID: msgID, SessionKey: peerSK, Sender: guestID, SenderName: guestName,
-					Text: text, Timestamp: simMS, ByPlayer: false, OneToOne: false,
+					Text: stimText, Timestamp: simMS, ByPlayer: false, OneToOne: false,
 				}
 				if s.perception != nil {
 					s.perception.Receive(member, item)
@@ -355,7 +669,7 @@ func (s *Server) initDiscordBridge() {
 				if s.turnQ != nil && bURL != "" && mdl != "" && s.llm != nil {
 					s.turnQ.enqueue(queuedStimulus{
 						chatID: chatID, sessionKey: peerSK, deliveryIDs: []string{msgID},
-						charID: member, planID: requestID, senderID: guestID, senderName: guestName, text: text,
+						charID: member, planID: requestID, senderID: guestID, senderName: guestName, text: stimText,
 						simMS: simMS, isGroup: true, byPlayer: false,
 						baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
 					}, s.coalesceDelayFor(member, item))

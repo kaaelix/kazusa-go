@@ -84,6 +84,14 @@ type DecisionContextRequest struct {
 	PersonalWiki         []string
 	PendingQueue         []string
 	IncomingBundle       []string
+	StructuredIncoming   []map[string]any
+	CurrentActivity      map[string]any
+	Conversations        []map[string]any
+	Phone                map[string]any
+	QuietIn              map[string]any
+	CurrentSpeech        map[string]any
+	Speech               map[string]any
+	QueuedReview         bool
 	Config               DecisionBudgetConfig
 }
 
@@ -110,6 +118,10 @@ func AssembleDecisionContext(req DecisionContextRequest) (map[string]any, error)
 	if req.BrainStatus == "busy_thinking" {
 		curAttn = TruncateText(req.CurrentAttention, minInt(cfg.DecisionBrainMaxTokens, budget/8))
 	}
+	var incoming any = req.IncomingBundle
+	if len(req.StructuredIncoming) > 0 {
+		incoming = req.StructuredIncoming
+	}
 	result := map[string]any{
 		"character": map[string]any{
 			"id":       req.AgentID,
@@ -123,7 +135,28 @@ func AssembleDecisionContext(req DecisionContextRequest) (map[string]any, error)
 		"recentChannelContext": hist,
 		"personalWiki":         wiki,
 		"pendingQueue":         pending,
-		"incomingBundle":       req.IncomingBundle,
+		"incomingBundle":       incoming,
+	}
+	if req.CurrentActivity != nil {
+		result["currentActivity"] = req.CurrentActivity
+	}
+	if len(req.Conversations) > 0 {
+		result["conversations"] = req.Conversations
+	}
+	if req.Phone != nil {
+		result["phone"] = req.Phone
+	}
+	if req.QuietIn != nil {
+		result["quietIn"] = req.QuietIn
+	}
+	if req.CurrentSpeech != nil {
+		result["currentSpeech"] = req.CurrentSpeech
+	}
+	if req.Speech != nil {
+		result["speech"] = req.Speech
+	}
+	if req.QueuedReview {
+		result["queuedReview"] = true
 	}
 	fits := func() bool {
 		b, _ := json.Marshal(result)

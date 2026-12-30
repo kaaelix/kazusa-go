@@ -4,9 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 )
 
 const maxTraceTextChars = 8000
+
+// BrainRunView mirrors `BrainRun` in `@kazusa/client` (#272).
+type BrainRunView struct {
+	Phase string `json:"phase"` // "waiting" | "working" | "thinking"
+	Since int64  `json:"since,omitempty"`
+	Model string `json:"model,omitempty"`
+}
 
 type RunFailure struct {
 	Error    string `json:"error"`
@@ -45,16 +53,18 @@ type BrainCall struct {
 	Error      string      `json:"error,omitempty"`
 	Usage      *BrainUsage `json:"usage,omitempty"`
 	Steps      []BrainStep `json:"steps"`
+	Closing    string      `json:"closing,omitempty"` // "note" | "typed" | "silent"
 }
 
 type BrainTurn struct {
-	ID      string      `json:"id"`
-	At      int64       `json:"at,omitempty"`
-	Prompts []string    `json:"prompts"`
-	Calls   []BrainCall `json:"calls"`
-	Usage   *BrainUsage `json:"usage,omitempty"`
-	Error   string      `json:"error,omitempty"`
-	Failure *RunFailure `json:"failure,omitempty"`
+	ID      string        `json:"id"`
+	At      int64         `json:"at,omitempty"`
+	Prompts []string      `json:"prompts"`
+	Calls   []BrainCall   `json:"calls"`
+	Usage   *BrainUsage   `json:"usage,omitempty"`
+	Run     *BrainRunView `json:"run,omitempty"`
+	Error   string        `json:"error,omitempty"`
+	Failure *RunFailure   `json:"failure,omitempty"`
 }
 
 type TranscriptRow struct {
@@ -223,6 +233,24 @@ func BrainTurns(rows []TranscriptRow) []BrainTurn {
 				promptAt = 0
 			}
 			steps := traceStepsOf(row.Content)
+			hasTool := false
+			for _, st := range steps {
+				if st.Type == "tool" {
+					hasTool = true
+					break
+				}
+			}
+			closing := ""
+			if !hasTool {
+				closing = taskman.ClosingOf(traceTextOf(row.Content))
+				if closing == "note" || closing == "typed" {
+					for si := range steps {
+						if steps[si].Type == "text" {
+							steps[si].Text = taskman.WithoutSilent(steps[si].Text)
+						}
+					}
+				}
+			}
 			call := BrainCall{
 				ID:         row.EntryID,
 				At:         row.TS,
@@ -232,6 +260,7 @@ func BrainTurns(rows []TranscriptRow) []BrainTurn {
 				Error:      row.ErrMsg,
 				Usage:      row.Usage,
 				Steps:      steps,
+				Closing:    closing,
 			}
 			turns[ti].Calls = append(turns[ti].Calls, call)
 			ci := len(turns[ti].Calls) - 1

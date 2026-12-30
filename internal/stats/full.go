@@ -810,16 +810,21 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 	})
 	mux.HandleFunc("POST /kazusa/stats/set", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Subject string `json:"subject"`
-			Name    string `json:"name"`
-			Toward  string `json:"toward"`
-			Value   any    `json:"value"`
+			CharacterID string `json:"characterId"`
+			Subject     string `json:"subject"`
+			Name        string `json:"name"`
+			Toward      string `json:"toward"`
+			Value       any    `json:"value"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 64_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := deps.SetValue(body.Subject, body.Name, body.Toward, body.Value, "user"); err != nil {
+		subj := body.CharacterID
+		if subj == "" {
+			subj = body.Subject
+		}
+		if err := deps.SetValue(subj, body.Name, body.Toward, body.Value, "user"); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

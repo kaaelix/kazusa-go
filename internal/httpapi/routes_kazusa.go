@@ -391,6 +391,12 @@ func (s *Server) handleOwnerAuth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSavesGet(w http.ResponseWriter, _ *http.Request) {
+	if s.worldRootDir() != "" {
+		if resp, err := s.readSavesWire(); err == nil {
+			writeJSON(w, http.StatusOK, resp)
+			return
+		}
+	}
 	savesDir := filepath.Join(s.cfg.DataDir, "saves")
 	entries, err := os.ReadDir(savesDir)
 	if err != nil {
@@ -408,9 +414,29 @@ func (s *Server) handleSavesGet(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleSavesPost(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Name string `json:"name"`
+		Op           string `json:"op"`
+		Name         string `json:"name"`
+		Ref          string `json:"ref"`
+		BeforeUpdate bool   `json:"beforeUpdate"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name == "" || strings.Contains(body.Name, "..") || strings.ContainsAny(body.Name, "/\\") {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid save request required"})
+		return
+	}
+	if s.worldRootDir() != "" {
+		op := strings.TrimSpace(body.Op)
+		if op == "" {
+			op = "save"
+		}
+		res, status, err := s.executeSaveAction(op, body.Name, strings.TrimSpace(body.Ref), body.BeforeUpdate)
+		if err != nil {
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, status, res)
+		return
+	}
+	if body.Name == "" || strings.Contains(body.Name, "..") || strings.ContainsAny(body.Name, "/\\") {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid save name required"})
 		return
 	}

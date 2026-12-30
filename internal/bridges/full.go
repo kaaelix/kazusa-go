@@ -455,6 +455,10 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 	if b.deps.PersonOf != nil {
 		linked = b.deps.PersonOf(line.AuthorID)
 	}
+	pics := line.Pictures
+	if len(pics) > 4 {
+		pics = pics[:4]
+	}
 	if linked != nil {
 		if linked.ActorID == "" {
 			if tr != nil {
@@ -463,11 +467,35 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 			return
 		}
 		if b.deps.PostAsCharacter != nil {
-			if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
-				if tr != nil {
-					tr.MarkUndelivered(line, err.Error())
+			if len(pics) > 0 {
+				for i := range pics {
+					capText := ""
+					if len(pics) == 1 {
+						capText = text
+					}
+					reqID := fmt.Sprintf("discord:%s:p%d", line.MessageID, i)
+					if _, err := b.deps.PostAsCharacter(chatID, *linked, capText, reqID, &pics[i]); err != nil {
+						if tr != nil {
+							tr.MarkUndelivered(line, err.Error())
+						}
+						return
+					}
 				}
-				return
+				if len(pics) > 1 && text != "" {
+					if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
+						if tr != nil {
+							tr.MarkUndelivered(line, err.Error())
+						}
+						return
+					}
+				}
+			} else {
+				if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
+					if tr != nil {
+						tr.MarkUndelivered(line, err.Error())
+					}
+					return
+				}
 			}
 		}
 		if tr != nil {
@@ -487,7 +515,22 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 	}
 	if b.deps.PostAsGuest != nil {
 		oneLine := strings.ReplaceAll(strings.TrimSpace(reWhitespace.ReplaceAllString(text, " ")), "\n", " ")
-		_ = b.deps.PostAsGuest(chatID, GuestID("discord", line.AuthorID), GuestName(line.Author), oneLine, "discord:"+line.MessageID, nil)
+		gID := GuestID("discord", line.AuthorID)
+		gName := GuestName(line.Author)
+		if len(pics) > 0 {
+			for i := range pics {
+				capText := ""
+				if len(pics) == 1 {
+					capText = oneLine
+				}
+				_ = b.deps.PostAsGuest(chatID, gID, gName, capText, fmt.Sprintf("discord:%s:p%d", line.MessageID, i), &pics[i])
+			}
+			if len(pics) > 1 && oneLine != "" {
+				_ = b.deps.PostAsGuest(chatID, gID, gName, oneLine, "discord:"+line.MessageID, nil)
+			}
+		} else {
+			_ = b.deps.PostAsGuest(chatID, gID, gName, oneLine, "discord:"+line.MessageID, nil)
+		}
 	}
 }
 
@@ -510,7 +553,7 @@ func (b *CoreBridge) MarkOutgoingDedup(deliveryID string) bool {
 
 // Outgoing forwards an in-world message to its linked external bridge channel if linked and not already posted.
 func (b *CoreBridge) Outgoing(chatID, deliveryID string, line OutgoingLine) {
-	if chatID == "" || strings.TrimSpace(line.Text) == "" {
+	if chatID == "" || (strings.TrimSpace(line.Text) == "" && line.File == nil) {
 		return
 	}
 	if deliveryID != "" && !b.MarkOutgoingDedup(deliveryID) {

@@ -140,12 +140,32 @@ type RunFailure struct {
 
 // FailureTracker mirrors `decisionFailures` in `decisions/failures.ts`.
 type FailureTracker struct {
-	mu     sync.Mutex
-	failed map[string]RunFailure
+	mu       sync.Mutex
+	failed   map[string]RunFailure
+	onChange []func(agentID string)
 }
 
 func NewFailureTracker() *FailureTracker {
 	return &FailureTracker{failed: make(map[string]RunFailure)}
+}
+
+func (ft *FailureTracker) OnChange(fn func(agentID string)) {
+	if fn == nil {
+		return
+	}
+	ft.mu.Lock()
+	ft.onChange = append(ft.onChange, fn)
+	ft.mu.Unlock()
+}
+
+func (ft *FailureTracker) emit(agentID string) {
+	ft.mu.Lock()
+	cbs := make([]func(string), len(ft.onChange))
+	copy(cbs, ft.onChange)
+	ft.mu.Unlock()
+	for _, cb := range cbs {
+		cb(agentID)
+	}
 }
 
 func (ft *FailureTracker) Of(agentID string) (RunFailure, bool) {
@@ -157,18 +177,33 @@ func (ft *FailureTracker) Of(agentID string) (RunFailure, bool) {
 
 func (ft *FailureTracker) Note(agentID string, f *RunFailure) {
 	ft.mu.Lock()
-	defer ft.mu.Unlock()
+	changed := false
 	if f == nil {
-		delete(ft.failed, agentID)
-		return
+		if _, had := ft.failed[agentID]; had {
+			delete(ft.failed, agentID)
+			changed = true
+		}
+	} else {
+		ft.failed[agentID] = *f
+		changed = true
 	}
-	ft.failed[agentID] = *f
+	ft.mu.Unlock()
+	if changed {
+		ft.emit(agentID)
+	}
 }
 
 func (ft *FailureTracker) Clear() {
 	ft.mu.Lock()
-	defer ft.mu.Unlock()
+	ids := make([]string, 0, len(ft.failed))
+	for id := range ft.failed {
+		ids = append(ids, id)
+	}
 	ft.failed = make(map[string]RunFailure)
+	ft.mu.Unlock()
+	for _, id := range ids {
+		ft.emit(id)
+	}
 }
 
 // CircuitBreaker mirrors `sharedHealth` / `trip` in `decisions/direct.ts`.

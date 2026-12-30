@@ -19,12 +19,13 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
+	"github.com/f1yingbanana/kazusa-go/internal/reposearch"
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
+	"github.com/f1yingbanana/kazusa-go/internal/skills"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
-	"github.com/f1yingbanana/kazusa-go/internal/voices"
 )
 
 func mustJSON(v any) string {
@@ -188,7 +189,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	if cardID == "" {
 		cardID = charID
 	}
-	outsideWorld := isOp && selfID == charID
+	// Console turns (including wearing a character's face) are ALWAYS outsideWorld (`context-engine/register.ts:293-370`).
+	outsideWorld := isOp
 	st := s.skillTextLoader(charID)
 	if !isOp {
 		s.noteTurnStarted(charID, curSimMS)
@@ -612,7 +614,11 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 			text, _ := args["text"].(string)
 			roster := s.allRosterMap()
-			bubbles := s.parseCharacterBubbles(charID, text, false)
+			bubbles, berr := s.parseCharacterBubblesStrict(charID, text, false, "")
+			if berr != nil {
+				toolErr = berr
+				break
+			}
 			if targetID == "" || len(bubbles) == 0 {
 				toolErr = fmt.Errorf("sessionKey and text required")
 			} else if strings.HasPrefix(targetID, "huddle:") {
@@ -729,24 +735,18 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 								"message": clientMessageMap(lm),
 							})
 							if lm.Type == "voice" && lm.Text != "" && s.tts != nil && s.store != nil {
-								var vs map[string]any
-								when := "players"
-								if s.store.GetWorldJSON("voice_settings", &vs) {
-									if wv, ok := vs["when"].(string); ok && wv != "" {
-										when = wv
+								vs := s.readVoiceSettingsMap()
+								if vs["when"] != "asked" {
+									mood := ""
+									if lm.Voice != nil {
+										mood = lm.Voice.Sound
 									}
-								}
-								sel := s.readModelSelection()
-								if when != "asked" && sel.Voice != "" && sel.Voice != "off" {
-									if prov, model, ok := strings.Cut(sel.Voice, "/"); ok {
-										if ws := s.safeWorkspaceDir(senderActor); ws != "" {
-											vf, ver := voices.ReadVoiceProfile(ws)
-											if vp, ok := voices.VoiceFor(vf, ver, prov, true, senderActor); ok && vp.ID != "" {
-												vBase, vKey := s.voiceProviderConfig(prov)
-												s.sharedClipCache().PreSynthesizeWithCredsAsync(s.tts, prov, model, vp.ID, lm.Text, vBase, vKey)
-											}
-										}
-									}
+									s.synthesizeCharacterVoiceAsync(voiceSpeakInput{
+										ID:      senderActor,
+										Text:    lm.Text,
+										Mood:    mood,
+										Message: true,
+									})
 								}
 							}
 						}
@@ -844,13 +844,66 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							}
 						}
 					}
+					// Arm silence follow-up for non-console direct messages (`perception/perception.ts:1950,2218`).
+					if !isGrpMsg && !isOp && charID != meta.SystemAgent && strings.HasPrefix(lastChat, "direct:") {
+						silMsgID := fmt.Sprintf("msg-%d", lastSeq)
+						if len(speechRes.MessageIDs) > 0 {
+							silMsgID = speechRes.MessageIDs[len(speechRes.MessageIDs)-1]
+						}
+						s.scheduleSilenceFollowup(charID, lastChat, s.canonicalSendSessionKey(charID, lastChat), silMsgID, lastText, tsMS, 0, perception.FirstSilenceMS)
+					}
 				}
 			}
 		case "speak":
+			if isOp {
+				toolErr = fmt.Errorf("speak is only for characters in the world, not the console operator.")
+				break
+			}
 			text, _ := args["text"].(string)
-			bubbles := s.parseCharacterBubbles(charID, text, true)
-			if len(bubbles) == 0 {
-				toolErr = fmt.Errorf("text required")
+			shownFace := ""
+			if s.msgSvc != nil && charLoc != "" {
+				huddleChat := cid
+				if strings.HasPrefix(cid, "tasks:") || strings.HasPrefix(cid, "direct:") {
+					// Resolve the character's actual active huddle at charLoc instead of nonexistent `"huddle:"+charLoc`.
+					huddleChat = ""
+					for _, h := range s.msgSvc.HuddlesAt(charLoc) {
+						for _, m := range h.Members {
+							if m == charID {
+								huddleChat = h.Address
+								break
+							}
+						}
+						if huddleChat != "" {
+							break
+						}
+					}
+				}
+				if huddleChat != "" {
+					if hist := s.msgSvc.ObserveChatHistory(huddleChat, nil, 20); len(hist.Messages) > 0 {
+						for i := len(hist.Messages) - 1; i >= 0; i-- {
+							if hist.Messages[i].SenderID == charID && hist.Messages[i].Face != nil && hist.Messages[i].Face.Name != "" {
+								shownFace = hist.Messages[i].Face.Name
+								break
+							}
+						}
+					}
+				}
+			}
+			bubbles, berr := s.parseCharacterBubblesStrict(charID, text, true, shownFace)
+			if berr != nil {
+				toolErr = berr
+			} else if len(bubbles) == 0 {
+				if strings.Contains(text, "[sticker=") {
+					if m, ok, _ := st.Maybe("kazusa-results#speak-sticker", nil); ok && m != "" {
+						toolErr = fmt.Errorf("%s", m)
+					} else {
+						toolErr = fmt.Errorf("Stickers are for phone texts, not speaking aloud.")
+					}
+				} else if m, ok, _ := st.Maybe("kazusa-results#speak-empty", nil); ok && m != "" {
+					toolErr = fmt.Errorf("%s", m)
+				} else {
+					toolErr = fmt.Errorf("Nothing to say.")
+				}
 			} else {
 				huddleChat := cid
 				if charLoc != "" && (strings.HasPrefix(cid, "tasks:") || strings.HasPrefix(cid, "direct:")) {
@@ -916,6 +969,20 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 									"chatId":  bChat,
 									"message": clientMessageMap(lm),
 								})
+								// Match voices/register.ts:1293-1307 (`followLines`): pre-synthesize aloud speech when `when == "always"`.
+								if (lm.Type == "" || lm.Type == "speech") && lm.Text != "" && s.tts != nil && s.store != nil {
+									if s.readVoiceSettingsMap()["when"] == "always" {
+										faceName := ""
+										if lm.Face != nil {
+											faceName = lm.Face.Name
+										}
+										s.synthesizeCharacterVoiceAsync(voiceSpeakInput{
+											ID:   lm.SenderID,
+											Text: lm.Text,
+											Face: faceName,
+										})
+									}
+								}
 							}
 						}
 					}
@@ -1199,7 +1266,11 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					}
 				}
 				if !isHuddleLeave && s.turns != nil && !s.turns.MeansToLeave(charID, targetChat) {
-					outStr = "Are you sure you want to leave " + targetChat + "? Call manage_chat(action=\"leave\") once more if you truly mean to leave."
+					if txt, ok, _ := st.Maybe("kazusa-results#chat-leave", map[string]any{"chat": targetChat}); ok && txt != "" {
+						outStr = txt
+					} else {
+						outStr = "Are you sure you want to leave " + targetChat + "? Call manage_chat(action=\"leave\") once more if you truly mean to leave."
+					}
 					break
 				}
 			}
@@ -1423,17 +1494,25 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			note, _ := args["note"].(string)
 			note = strings.TrimSpace(note)
 			source, _ := args["source"].(string)
-			if strings.TrimSpace(source) == "" {
+			source = strings.TrimSpace(source)
+			if source == "" {
 				source = "seen it"
 			}
 			certainty, _ := args["certainty"].(string)
-			if strings.TrimSpace(certainty) == "" {
+			certainty = strings.TrimSpace(certainty)
+			if certainty == "" {
 				certainty = "sure"
 			}
+			validCertainty := map[string]bool{"sure": true, "think so": true, "suspect": true, "doubt it": true}
+			validSource := source == "seen it" || source == "read it" || source == "my guess" ||
+				strings.HasPrefix(source, "told by ") || strings.HasPrefix(source, "overheard ")
 			if about == "" || note == "" {
 				toolErr = fmt.Errorf("about and note are required")
+			} else if !validSource {
+				toolErr = fmt.Errorf("source must be 'seen it', 'read it', 'my guess', 'told by <who>', or 'overheard <who>'")
+			} else if !validCertainty[certainty] {
+				toolErr = fmt.Errorf("certainty must be one of: sure, think so, suspect, doubt it")
 			} else {
-				_ = s.store.AppendMemory(charID, about, note, tsMS)
 				sleepSvc := s.ensureSleepService()
 				dayStr := time.UnixMilli(tsMS).UTC().Format("2006-01-02")
 				if nd, ok := sleepSvc.Day(charID); ok && nd != "" {
@@ -1442,8 +1521,13 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				if ws := s.safeWorkspaceDir(charID); ws != "" {
 					if strings.EqualFold(about, "me") || strings.EqualFold(about, "myself") {
 						onDate, _ := args["on"].(string)
-						if strings.TrimSpace(onDate) == "" {
+						onDate = strings.TrimSpace(onDate)
+						if onDate == "" {
 							onDate = dayStr
+						}
+						if matched, _ := regexp.MatchString(`^\d{4}-\d{2}-\d{2}$`, onDate); !matched {
+							toolErr = fmt.Errorf("on must be YYYY-MM-DD")
+							break
 						}
 						_ = sleepSvc.Write(charID, filepath.Join(ws, "MEMORY.md"), func(cur string, _ bool) string {
 							return memory.WithPlan(cur, onDate, note)
@@ -1452,12 +1536,12 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					} else {
 						wm := s.buildWorldModelFromWiki()
 						slug, _ := wm.Resolve(about)
-						subDir := "concepts"
+						wikiKind := memory.WikiKindConcept
 						displayName := about
 						if slug != "" {
 							if pg, ok := wm.Pages[slug]; ok {
 								if pg.Kind == "person" {
-									subDir = "people"
+									wikiKind = memory.WikiKindPerson
 								}
 								if pg.Name != "" {
 									displayName = pg.Name
@@ -1466,7 +1550,25 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						} else {
 							slug = sanitizeNoteSlug(about)
 						}
-						p := filepath.Join(ws, "wiki", subDir, slug+".md")
+						// Resolve speaker in `told by <name>` / `overheard <name>` via `wm.Resolve` (`memory/register.ts`).
+						for _, pfx := range []string{"told by ", "overheard "} {
+							if strings.HasPrefix(strings.ToLower(source), pfx) {
+								rest := strings.TrimSpace(source[len(pfx):])
+								if spkSlug, ok := wm.Resolve(rest); ok && spkSlug != "" {
+									source = pfx + spkSlug
+								}
+								break
+							}
+						}
+						// Match memory/register.ts:1200: use ReadSource so person pages go to `entities/characters/<slug>.md` (never `people/`).
+						wikiPersonal := filepath.Join(ws, "wiki")
+						src := memory.ReadSource(wikiPersonal, slug, wikiKind)
+						if !src.Exists && wikiKind == memory.WikiKindConcept {
+							if alt := memory.ReadSource(wikiPersonal, slug, memory.WikiKindPerson); alt.Exists {
+								src = alt
+							}
+						}
+						p := filepath.Join(wikiPersonal, src.Path)
 						var finalRaw string
 						if err := sleepSvc.Write(charID, p, func(cur string, exists bool) string {
 							base := cur
@@ -1478,13 +1580,14 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							})
 							return finalRaw
 						}, slug, true); err == nil && s.memIndex != nil && finalRaw != "" {
-							pg := markdown.ParsePage(finalRaw, slug+".md")
+							pg := markdown.ParsePage(finalRaw, src.Path)
 							if pg.ID == "" {
 								pg.ID = slug
 							}
 							_ = s.memIndex.UpsertPage("agent:"+charID, pg)
 						}
 						s.recordFamiliarityUse(charID, []string{slug}, tsMS)
+						s.embedPendingMemoriesAsync()
 						outStr = "Noted, about " + displayName + "."
 					}
 				} else {
@@ -1511,6 +1614,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			skName = strings.TrimSpace(skName)
 			if skName == "" {
 				toolErr = fmt.Errorf("skill name is required")
+			} else if skills.EngineSkills()[skName] {
+				toolErr = fmt.Errorf("skill not found: %s", skName)
 			} else if body, ok := s.skillTextLoader(charID).LoadBody(skName); ok && body != "" {
 				outStr = body
 			} else {
@@ -1523,10 +1628,10 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				wr := s.worldRootDir()
 				rel, _ := args["path"].(string)
 				rel = strings.TrimSpace(rel)
-				if strings.Contains(rel, "..") {
-					toolErr = fmt.Errorf("path outside world folder is not allowed")
-				} else if wr == "" {
+				if wr == "" {
 					toolErr = fmt.Errorf("world directory not configured")
+				} else if ref := reposearch.Refusal("ls", map[string]any{"path": rel}, wr, wr); ref != nil {
+					toolErr = fmt.Errorf("access denied (%s): %s", ref.Result, ref.Path)
 				} else {
 					entries, err := os.ReadDir(filepath.Join(wr, filepath.FromSlash(rel)))
 					if err != nil {
@@ -1551,10 +1656,12 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				wr := s.worldRootDir()
 				rel, _ := args["path"].(string)
 				rel = strings.TrimSpace(rel)
-				if rel == "" || strings.Contains(rel, "..") || strings.HasSuffix(rel, ".sqlite") {
+				if rel == "" || strings.HasSuffix(strings.ToLower(rel), ".sqlite") {
 					toolErr = fmt.Errorf("invalid or disallowed path")
 				} else if wr == "" {
 					toolErr = fmt.Errorf("world directory not configured")
+				} else if ref := reposearch.Refusal("read", map[string]any{"path": rel}, wr, wr); ref != nil {
+					toolErr = fmt.Errorf("access denied (%s): %s", ref.Result, ref.Path)
 				} else if raw, err := os.ReadFile(filepath.Join(wr, filepath.FromSlash(rel))); err != nil {
 					toolErr = err
 				} else {
@@ -1573,10 +1680,12 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				content, _ := args["content"].(string)
 				rel = strings.TrimSpace(rel)
 				clean := filepath.Clean(filepath.FromSlash(rel))
-				if rel == "" || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") || strings.Contains(rel, "..") || strings.HasSuffix(strings.ToLower(rel), ".sqlite") || strings.HasSuffix(strings.ToLower(rel), ".db") {
+				if rel == "" || strings.HasSuffix(strings.ToLower(rel), ".sqlite") || strings.HasSuffix(strings.ToLower(rel), ".db") {
 					toolErr = fmt.Errorf("invalid or disallowed path")
 				} else if wr == "" {
 					toolErr = fmt.Errorf("world directory not configured")
+				} else if ref := reposearch.Refusal("write", map[string]any{"path": rel}, wr, wr); ref != nil {
+					toolErr = fmt.Errorf("access denied (%s): %s", ref.Result, ref.Path)
 				} else {
 					dst := filepath.Join(wr, clean)
 					if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -1607,8 +1716,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					toolErr = fmt.Errorf("world directory not configured")
 				} else {
 					dst := filepath.Join(wr, clean)
-					raw, err := os.ReadFile(dst)
-					if err != nil {
+					if ref := reposearch.Refusal("edit", map[string]any{"path": rel}, wr, wr); ref != nil {
+						toolErr = fmt.Errorf("%s", ref.Result)
+					} else if raw, err := os.ReadFile(dst); err != nil {
 						toolErr = err
 					} else if !strings.Contains(string(raw), oldText) {
 						toolErr = fmt.Errorf("oldText not found in %s", filepath.ToSlash(clean))
@@ -1904,6 +2014,11 @@ func (s *Server) characterExpressionLists(charID string) (moods []string, sticke
 // `[face=...]`, `[sticker=...]`, and `*action*` lines into structured SpeechBubbles
 // matching kazusa-ref `messaging/conversations.ts`.
 func (s *Server) parseCharacterBubbles(charID, rawText string, aloud bool) []messaging.SpeechBubble {
+	b, _ := s.parseCharacterBubblesStrict(charID, rawText, aloud, "")
+	return b
+}
+
+func (s *Server) parseCharacterBubblesStrict(charID, rawText string, aloud bool, shownFace string) ([]messaging.SpeechBubble, error) {
 	rawLines := messaging.Lines(rawText)
 	cleaned := make([]string, 0, len(rawLines))
 	for _, line := range rawLines {
@@ -1918,27 +2033,46 @@ func (s *Server) parseCharacterBubbles(charID, rawText string, aloud bool) []mes
 		cleaned = append(cleaned, t)
 	}
 	if len(cleaned) == 0 {
-		return nil
+		return nil, nil
 	}
 	tidied := messaging.TidyBubbles(cleaned, aloud)
-	moods, _ := s.characterExpressionLists(charID)
+	const maxAllowedBubbles = 15
+	if len(tidied) > maxAllowedBubbles {
+		if msg, ok, _ := s.skillTextLoader(charID).Maybe("kazusa-results#speech-lines", map[string]any{"max": maxAllowedBubbles, "count": len(tidied)}); ok && msg != "" {
+			return nil, fmt.Errorf("%s", msg)
+		}
+		return nil, fmt.Errorf("Too many lines (%d); send at most %d lines at once.", len(tidied), maxAllowedBubbles)
+	}
+	// Match messaging/register.ts:810: accept any known mood across all outfits (`KnownMoods`).
+	var moods []string
 	var sset stickers.StickerSet
 	if ws := s.safeWorkspaceDir(charID); ws != "" {
+		ps := scene.ReadPortraits(ws)
+		mSet := messaging.PortraitSet{Default: ps.Default, Portraits: make(map[string]messaging.PortraitInfo, len(ps.Portraits))}
+		for k, p := range ps.Portraits {
+			mSet.Portraits[k] = messaging.PortraitInfo{Mood: p.Mood, Outfit: p.Outfit}
+		}
+		moods = messaging.KnownMoods(mSet)
 		sset = stickers.ReadStickers(ws)
 	}
 	out := make([]messaging.SpeechBubble, 0, len(tidied))
+	lastFace := shownFace
 	for _, line := range tidied {
 		wb := messaging.Written(line, moods, aloud)
 		txt := strings.TrimSpace(reInlineFaceTag.ReplaceAllString(wb.Text, ""))
 		if wb.Type == "sticker" {
+			if aloud {
+				continue
+			}
 			if st, ok := sset.Stickers[wb.Sticker]; ok {
 				out = append(out, messaging.SpeechBubble{
 					Type:    "sticker",
 					Text:    stickers.StickerText(s.actorName(charID), st),
 					Sticker: &messaging.MessageSticker{Name: st.Name, V: st.Version},
 				})
+				continue
 			}
-			continue
+			return nil, fmt.Errorf("You have no sticker %q.", wb.Sticker)
 		}
 		txt = strings.TrimSpace(reInlineStickerTag.ReplaceAllString(txt, ""))
 		if txt == "" || isNoReplyText(txt) {
@@ -1947,34 +2081,35 @@ func (s *Server) parseCharacterBubbles(charID, rawText string, aloud bool) []mes
 		if wb.Type == "voice" {
 			spoken := messaging.SpokenWords(txt)
 			if spoken == "" {
-				continue
-			}
-			out = append(out, messaging.SpeechBubble{
-				Type:  "voice",
-				Text:  spoken,
-				Voice: &messaging.MessageVoice{Sound: wb.Sound},
-			})
-			if len(out) >= messaging.MaxBubbles {
-				break
+				out = append(out, messaging.SpeechBubble{Type: "speech", Text: txt})
+			} else {
+				out = append(out, messaging.SpeechBubble{
+					Type:  "voice",
+					Text:  spoken,
+					Voice: &messaging.MessageVoice{Sound: wb.Sound},
+				})
 			}
 			continue
 		}
-		bub := messaging.SpeechBubble{
-			Type: wb.Type,
-			Text: txt,
-		}
+		bub := messaging.SpeechBubble{Type: wb.Type, Text: txt}
 		if bub.Type == "" {
 			bub.Type = "speech"
 		}
 		if aloud && wb.Face != "" {
-			bub.Face = &messaging.MessageFace{Name: wb.Face}
+			// Match `sayFaces` in kazusa-ref `messaging/faces.ts`: emit `Seen: [face=<mood>]` whenever face changes.
+			faced := messaging.SayFaces([]struct {
+				Text string
+				Type string
+				Face string
+			}{{Text: bub.Text, Type: bub.Type, Face: wb.Face}}, lastFace)
+			if len(faced) > 0 && faced[0].Face != nil {
+				bub.Face = &messaging.MessageFace{Name: faced[0].Face.Name, Seen: faced[0].Face.Seen}
+			}
+			lastFace = wb.Face
 		}
 		out = append(out, bub)
-		if len(out) >= messaging.MaxBubbles {
-			break
-		}
 	}
-	return out
+	return out, nil
 }
 
 func clientMessageMap(lm messaging.ClientMessageView) map[string]any {
@@ -2000,7 +2135,11 @@ func clientMessageMap(lm messaging.ClientMessageView) map[string]any {
 		m["picture"] = map[string]string{"url": lm.Picture.URL}
 	}
 	if lm.Voice != nil {
-		m["voice"] = map[string]string{"sound": lm.Voice.Sound}
+		if lm.Voice.Sound != "" {
+			m["voice"] = map[string]string{"sound": lm.Voice.Sound}
+		} else {
+			m["voice"] = map[string]string{}
+		}
 	}
 	return m
 }

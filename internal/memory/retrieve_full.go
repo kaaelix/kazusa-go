@@ -626,6 +626,145 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 	}
 	lists[SigSemantic] = interleave(semGroups)
 
+	// 6. Familiarity signal (`memory/retrieve.ts`): rank eligible pages by current activation.
+	if len(req.Familiarity) > 0 {
+		type famPair struct {
+			id  string
+			val float64
+		}
+		var fp []famPair
+		for id, val := range req.Familiarity {
+			if val <= 0 || !eligible(id) {
+				continue
+			}
+			if _, ok := pageOf(id); ok {
+				fp = append(fp, famPair{id: id, val: val})
+			}
+		}
+		sort.Slice(fp, func(i, j int) bool {
+			if fp[i].val != fp[j].val {
+				return fp[i].val > fp[j].val
+			}
+			return fp[i].id < fp[j].id
+		})
+		famIDs := make([]string, 0, len(fp))
+		for _, p := range fp {
+			famIDs = append(famIDs, p.id)
+		}
+		lists[SigFamiliarity] = famIDs
+	}
+
+	// 7. Salience signal (`memory/retrieve.ts`): personal pages with open threads or recent notes.
+	{
+		type salPair struct {
+			id    string
+			score int
+		}
+		cutoffDay := ""
+		if req.Now > 0 {
+			cutoffDay = time.UnixMilli(req.Now - RecentMS).UTC().Format("2006-01-02")
+		}
+		var sp []salPair
+		for id, pg := range personal {
+			if pg.Kind == "day" || !eligible(id) {
+				continue
+			}
+			sc := len(pg.OpenThreads) * 2
+			if cutoffDay != "" {
+				for _, nt := range pg.Notes {
+					if nt.Date >= cutoffDay {
+						sc++
+					}
+				}
+			}
+			if sc > 0 {
+				sp = append(sp, salPair{id: id, score: sc})
+			}
+		}
+		sort.Slice(sp, func(i, j int) bool {
+			if sp[i].score != sp[j].score {
+				return sp[i].score > sp[j].score
+			}
+			return sp[i].id < sp[j].id
+		})
+		salIDs := make([]string, 0, len(sp))
+		for _, p := range sp {
+			salIDs = append(salIDs, p.id)
+		}
+		lists[SigSalience] = salIDs
+	}
+
+	// 8. News signal (`memory/retrieve.ts`): recent world history news lines within RecentMS.
+	if req.Now > 0 {
+		cutoffDay := time.UnixMilli(req.Now - RecentMS).UTC().Format("2006-01-02")
+		type newsPair struct {
+			id   string
+			date string
+		}
+		var np []newsPair
+		for id, pg := range world.Pages {
+			if !eligible(id) {
+				continue
+			}
+			newest := ""
+			for _, h := range pg.History {
+				if h.News && h.Date >= cutoffDay && heardOf(id, h) && h.Date > newest {
+					newest = h.Date
+				}
+			}
+			if newest != "" {
+				np = append(np, newsPair{id: id, date: newest})
+			}
+		}
+		sort.Slice(np, func(i, j int) bool {
+			if np[i].date != np[j].date {
+				return np[i].date > np[j].date
+			}
+			return np[i].id < np[j].id
+		})
+		if len(np) > MaxNewsPages {
+			np = np[:MaxNewsPages]
+		}
+		newsIDs := make([]string, 0, len(np))
+		for _, p := range np {
+			newsIDs = append(newsIDs, p.id)
+		}
+		lists[SigNews] = newsIDs
+	}
+
+	// 9. Graph / associations signal (`memory/retrieve.ts`): 1-hop links from top direct cues.
+	if req.Associations == nil || *req.Associations {
+		graphSeen := map[string]bool{}
+		var graphIDs []string
+		directCueSources := append(append([]string(nil), seeds...), mentions...)
+		if len(lists[SigKeyword]) > 0 {
+			capK := len(lists[SigKeyword])
+			if capK > 4 {
+				capK = 4
+			}
+			directCueSources = append(directCueSources, lists[SigKeyword][:capK]...)
+		}
+		for _, srcID := range directCueSources {
+			var links []string
+			if o, ok := personal[srcID]; ok {
+				links = append(links, o.Links...)
+			}
+			if c, ok := world.Pages[srcID]; ok {
+				links = append(links, c.Links...)
+			}
+			for _, target := range links {
+				if target == "" || target == srcID || graphSeen[target] || !eligible(target) {
+					continue
+				}
+				if _, ok := pageOf(target); ok {
+					graphSeen[target] = true
+					graphIDs = append(graphIDs, target)
+				}
+			}
+		}
+		lists[SigGraph] = graphIDs
+	}
+
 	scores := map[string]float64{}
 	sigMap := map[string][]RetrievalSignal{}
 	for sig, ids := range lists {
@@ -670,8 +809,23 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			canonPtr = &cp
 		}
 		var reachedList []string
+		var passages []ScoredPassage
 		for txt := range reached[id] {
 			reachedList = append(reachedList, txt)
+			passages = append(passages, ScoredPassage{Text: txt, Score: scores[id]})
+		}
+		var groups []string
+		if canonPtr != nil && canonPtr.Kind == "person" {
+			for _, gr := range canonPtr.Frontmatter.In {
+				if gr.Ref != "" {
+					groups = append(groups, gr.Ref)
+				}
+			}
+			for _, gr := range canonPtr.Frontmatter.LegacyGroups {
+				if gr.Ref != "" {
+					groups = append(groups, gr.Ref)
+				}
+			}
 		}
 		var hist []markdown.HistoryLine
 		if canonPtr != nil {
@@ -688,8 +842,10 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			World:     canonPtr,
 			Knowledge: knowledgeOf(id),
 			Signals:   sigMap[id],
+			Groups:    groups,
 			History:   hist,
 			Reached:   reachedList,
+			Passages:  passages,
 		})
 	}
 	return out

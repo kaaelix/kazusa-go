@@ -21,6 +21,8 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/schale"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
+	"github.com/f1yingbanana/kazusa-go/internal/voices"
+	"github.com/f1yingbanana/kazusa-go/internal/world"
 )
 
 func (s *Server) authoredNameOf() func(id string) (string, bool) {
@@ -101,11 +103,14 @@ func (s *Server) assembleKazusaContext(
 	d := contextengine.Dialogue
 
 	var worldLang string
-	if s.store != nil {
+	if wr := s.worldRootDir(); wr != "" {
+		worldLang = world.SpokenByCharacters(wr)
+	}
+	if worldLang == "" && s.store != nil {
 		var gs map[string]any
 		if s.store.GetWorldJSON("general_settings", &gs) {
-			if lang, ok := gs["language"].(string); ok {
-				worldLang = strings.TrimSpace(lang)
+			if lang, ok := gs["language"].(string); ok && strings.TrimSpace(lang) != "" {
+				worldLang = voices.LanguageDisplayName(lang)
 			}
 		}
 	}
@@ -243,13 +248,34 @@ func (s *Server) assembleKazusaContext(
 				latelyChats[tk] = true
 			}
 		}
+		// Match context-engine/register.ts:388-396: include other recent phone chats (last 60m) in chat-tail.
+		if !outsideWorld {
+			latelyCutoff := curSimMS - int64(d.TailOtherChatsMinutes)*60_000
+			for _, row := range s.msgSvc.Inbox(selfID, latelyCutoff, latelyCutoff) {
+				if strings.Contains(row.SessionKey, ":chat:direct:user:") || strings.Contains(row.SessionKey, ":chat:direct:guest:") {
+					continue
+				}
+				if row.Last.Timestamp >= latelyCutoff && !seenKey[row.SessionKey] {
+					seenKey[row.SessionKey] = true
+					tailKeys = append(tailKeys, row.SessionKey)
+					latelyChats[row.SessionKey] = true
+				}
+			}
+		}
 		lines := s.msgSvc.RecentLines(selfID, tailKeys, curSimMS, nil, messaging.TailShape{
 			ClosedChunks: d.TailClosedChunks,
 			Minutes:      int64(d.TailMinutes),
 			MaxTokens:    d.TailChatTokens,
 		})
+		normUserText := strings.TrimSpace(userText)
 		for _, cl := range lines {
-			shownText[strings.TrimSpace(cl.Text)] = true
+			ct := strings.TrimSpace(cl.Text)
+			// Avoid duplicating the triggering stimulus line in both chat-tail and turn prompt.
+			if normUserText != "" && ct != "" && (ct == normUserText || strings.HasSuffix(normUserText, ": "+ct)) {
+				shownText[ct] = true
+				continue
+			}
+			shownText[ct] = true
 			tailLines = append(tailLines, contextengine.RecordLine{
 				SessionKey: cl.SessionKey,
 				Timestamp:  cl.Timestamp,
@@ -303,6 +329,10 @@ func (s *Server) assembleKazusaContext(
 			return ti < tj
 		})
 		for _, ep := range eps {
+			// Match context-engine/register.ts `turnChats`: exclude active turn chat from recalled episodes.
+			if cid != "" && ep.ChatID == cid {
+				continue
+			}
 			var recs []contextengine.RecordLine
 			for _, ln := range ep.Lines {
 				if ln.ID != "" {
@@ -342,6 +372,10 @@ func (s *Server) assembleKazusaContext(
 		var inboxRows []string
 		if s.msgSvc != nil {
 			for _, row := range s.msgSvc.Inbox(selfID, inboxCutoff, ownCutoff) {
+				// Filter console `:chat:direct:user:` out of in-world inbox (`context-engine/register.ts:212,353-360`).
+				if strings.Contains(row.SessionKey, ":chat:direct:user:") {
+					continue
+				}
 				if tailChats[row.SessionKey] {
 					continue
 				}
@@ -391,6 +425,28 @@ func (s *Server) assembleKazusaContext(
 			inboxHdr := s.deliveryTemplate(st, "inbox", nil, "Your other chats")
 			inboxMsg = inboxHdr + "\n\n" + strings.Join(inboxRows, "\n")
 		}
+	}
+
+	// Resolve ContextSettings (`context-engine/settings.ts:30-45`) before assembling situation & mind.
+	base := contextengine.DefaultContextSettings(s.cfg.MaxConcurrent)
+	eff := base
+	if s.store != nil {
+		_, eff, _ = contextengine.NewSettingsStore(s.store).Resolve(base, selfID)
+	}
+	unlimitedBudget := isOp || eff.MaxContextTokens == contextengine.UnlimitedContextTokens
+	maxContextToks = eff.MaxContextTokens
+	if unlimitedBudget {
+		maxContextToks = 128_000
+	} else if maxContextToks < 6_000 {
+		maxContextToks = 6_000
+	}
+	budget := maxContextToks - 1_536
+	if budget < 4_000 {
+		budget = 4_000
+	}
+	onYourMindMaxTok := eff.OnYourMindTokens
+	if onYourMindMaxTok <= 0 {
+		onYourMindMaxTok = 8_000
 	}
 
 	// 4. Situation block (`context-engine.ts:358-417`): exact headings, Status/Activity/Description/Since, with-you, noted, whereabouts, feelings, states.
@@ -463,7 +519,7 @@ func (s *Server) assembleKazusaContext(
 				sitLines = append(sitLines, "", fmt.Sprintf("SCHALE Office Duty: %s (%s)", ds.Name, ds.Shift))
 			}
 		}
-		if wb := s.whereaboutsFor(charID, charLoc, curSimMS); wb != "" {
+		if wb := s.whereaboutsForWithLimit(charID, charLoc, curSimMS, eff.PlacesLimit, userText, nil); wb != "" {
 			sitLines = append(sitLines, "", "### Where you are", wb)
 		}
 		if s.store != nil {
@@ -507,32 +563,6 @@ func (s *Server) assembleKazusaContext(
 	}
 	situationMsg := strings.Join(sitLines, "\n")
 
-	// Resolve ContextSettings (`context-engine/settings.ts`).
-	baseCfg := contextengine.DefaultConfig()
-	base := contextengine.ContextSettings{
-		MaxContextTokens:    baseCfg.MaxContextTokens,
-		OnYourMindTokens:    2_000,
-		PeopleLimit:         12,
-		PlacesLimit:         12,
-		MaxConcurrentBrains: 4,
-	}
-	eff := base
-	if s.store != nil {
-		_, eff, _ = contextengine.NewSettingsStore(s.store).Resolve(base, selfID)
-	}
-	maxContextToks = eff.MaxContextTokens
-	if maxContextToks < 6_000 {
-		maxContextToks = 6_000
-	}
-	budget := maxContextToks - 1_536
-	if budget < 4_000 {
-		budget = 4_000
-	}
-	onYourMindMaxTok := eff.OnYourMindTokens
-	if onYourMindMaxTok <= 0 {
-		onYourMindMaxTok = 2_000
-	}
-
 	// 5. Mind block (`context-engine.ts:419-452`):
 	//    `### On your mind` (associative recall + `mind-chats` episodes + `mind-more`) + `### People you know` (roster).
 	var mindMsg string
@@ -553,7 +583,7 @@ func (s *Server) assembleKazusaContext(
 			}
 			mindSections = append(mindSections, strings.Join(sec, "\n\n"))
 		}
-		if rosterStr := s.knownPeopleRoster(selfID, curSimMS, hereSet); rosterStr != "" {
+		if rosterStr := s.knownPeopleRosterWithLimit(selfID, curSimMS, hereSet, eff.PeopleLimit); rosterStr != "" {
 			mindSections = append(mindSections, "### People you know\n\n"+rosterStr)
 		}
 		if skSum := strings.TrimSpace(s.characterSkillSummary(selfID)); skSum != "" {
@@ -565,10 +595,13 @@ func (s *Server) assembleKazusaContext(
 	}
 
 	// 6. Voice-anchor block (`context-engine.ts:456-473`):
-	//    `voice-anchor` (with `renderAuthoredPage(voice.Who)`) + `voice-message` (if offered) + `language-footer`.
+	//    Include `voice-anchor` & `language-footer` whenever a character card is worn (including console wearing a face),
+	//    and `voice-message` only for in-world turns.
 	var anchorMsg string
-	if !isOp {
-		s.prepareVoiceMoment(ctx, selfID, cid, userText, curSimMS)
+	{
+		if !isOp {
+			s.prepareVoiceMoment(ctx, selfID, cid, userText, curSimMS)
+		}
 		var voiceParts []string
 		if innerVoiceWho != "" {
 			if va, ok, err := st.Maybe("kazusa-deliveries#voice-anchor", map[string]any{
@@ -578,14 +611,16 @@ func (s *Server) assembleKazusaContext(
 				voiceParts = append(voiceParts, va)
 			}
 		}
-		if offer := s.ensureVoiceMoments().Offered(selfID); offer != nil && offer.To != "" {
-			if vm, ok, err := st.Maybe("kazusa-deliveries#voice-message", map[string]any{"who": offer.To}); err == nil && ok && vm != "" {
-				voiceParts = append(voiceParts, vm)
-			} else {
-				voiceParts = append(voiceParts, fmt.Sprintf("You may optionally send one voice message this turn to %s by prefixing one line with `[voice] <spoken words>`.", offer.To))
+		if !isOp {
+			if offer := s.ensureVoiceMoments().Offered(selfID); offer != nil && offer.To != "" {
+				if vm, ok, err := st.Maybe("kazusa-deliveries#voice-message", map[string]any{"who": offer.To}); err == nil && ok && vm != "" {
+					voiceParts = append(voiceParts, vm)
+				} else {
+					voiceParts = append(voiceParts, fmt.Sprintf("You may optionally send one voice message this turn to %s by prefixing one line with `[voice] <spoken words>`.", offer.To))
+				}
 			}
 		}
-		if worldLang != "" {
+		if worldLang != "" && (!isOp || innerVoiceWho != "") {
 			if lf, ok, err := st.Maybe("kazusa-deliveries#language-footer", map[string]any{"language": worldLang}); err == nil && ok && lf != "" {
 				voiceParts = append(voiceParts, lf)
 			}
@@ -650,7 +685,41 @@ func (s *Server) assembleKazusaContext(
 		actHdr := s.deliveryTemplate(st, "activities", nil, "What you did lately")
 		hdrTok := contextengine.EstimateTokens(actHdr) + 8
 		if remaining > hdrTok {
-			if actBody, actFrom := contextengine.RenderLedgerRecords(actRecs, curSimMS, actCutoff, remaining-hdrTok, d.ActivityTrimTo, nil, wordsFrom, ledgerFmt); actBody != "" {
+			var keepFromPtr *int64
+			s.recordsFromMu.Lock()
+			if s.recordsFrom != nil {
+				if v, ok := s.recordsFrom[selfID]; ok && v > 0 {
+					cp := v
+					keepFromPtr = &cp
+				}
+			}
+			s.recordsFromMu.Unlock()
+			if keepFromPtr == nil && s.store != nil {
+				var persisted int64
+				if s.store.GetAgentJSON(selfID, "records_from", &persisted) && persisted > 0 {
+					cp := persisted
+					keepFromPtr = &cp
+					s.recordsFromMu.Lock()
+					if s.recordsFrom == nil {
+						s.recordsFrom = make(map[string]int64)
+					}
+					s.recordsFrom[selfID] = persisted
+					s.recordsFromMu.Unlock()
+				}
+			}
+			if actBody, actFrom := contextengine.RenderLedgerRecords(actRecs, curSimMS, actCutoff, remaining-hdrTok, d.ActivityTrimTo, keepFromPtr, wordsFrom, ledgerFmt); actBody != "" {
+				if actFrom != nil {
+					s.recordsFromMu.Lock()
+					if s.recordsFrom == nil {
+						s.recordsFrom = make(map[string]int64)
+					}
+					changed := s.recordsFrom[selfID] != *actFrom
+					s.recordsFrom[selfID] = *actFrom
+					s.recordsFromMu.Unlock()
+					if changed && s.store != nil {
+						_ = s.store.SetAgentJSON(selfID, "records_from", *actFrom)
+					}
+				}
 				const dayMS int64 = 24 * 60 * 60 * 1000
 				stamp := curSimMS
 				if actFrom != nil {
@@ -659,6 +728,16 @@ func (s *Server) assembleKazusaContext(
 					stamp = (curSimMS / dayMS) * dayMS
 				}
 				shownActivities = fmt.Sprintf("[%s] %s\n\n%s", contextengine.FormatSimTime(stamp), actHdr, actBody)
+			}
+		}
+	}
+	// Match `kazusa-deliveries#console-compaction` when a console turn's tail is trimmed tight.
+	if isOp && len(tailLines) > 20 && remaining < 1024 {
+		if note, ok, _ := st.Maybe("kazusa-deliveries#console-compaction", nil); ok && strings.TrimSpace(note) != "" {
+			if shownTail != "" {
+				shownTail = note + "\n\n" + shownTail
+			} else {
+				shownTail = note
 			}
 		}
 	}
