@@ -23,15 +23,21 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+const IS_WIN = process.platform === "win32";
 const GO_ROOT = path.resolve(
   process.env.KAZUSA_GO_DIR ||
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
 );
-const WEB_ROOT = path.resolve(
-  process.env.KAZUSA_WEB_DIR ||
-    process.env.KAZUSA_REF_DIR ||
-    path.resolve(GO_ROOT, "..", "kazusa-ref"),
-);
+function defaultWebRoot() {
+  const envDir = process.env.KAZUSA_WEB_DIR || process.env.KAZUSA_REF_DIR;
+  if (envDir) return path.resolve(envDir);
+  for (const name of ["kazusa", "kazusa-ref"]) {
+    const candidate = path.resolve(GO_ROOT, "..", name);
+    if (existsSync(path.join(candidate, "apps", "web"))) return candidate;
+  }
+  return path.resolve(GO_ROOT, "..", "kazusa");
+}
+const WEB_ROOT = defaultWebRoot();
 const WEB_APP_DIR = path.join(WEB_ROOT, "apps", "web");
 const WEB_HOST = process.env.KAZUSA_WEB_HOST || "127.0.0.1";
 const WEB_PORT = Number(process.env.KAZUSA_WEB_PORT || "3000");
@@ -50,7 +56,7 @@ const NEXT_BIN = path.join(
   "bin",
   "next",
 );
-const GO_BIN = path.join(GO_ROOT, "bin", "kazusa");
+const GO_BIN = path.join(GO_ROOT, "bin", IS_WIN ? "kazusa.exe" : "kazusa");
 
 function log(msg) {
   const ts = new Date().toISOString().slice(11, 19);
@@ -185,6 +191,7 @@ function buildNextFrontend() {
   log("Building Next.js production bundle (@kazusa/web)...");
   runCmd("npm", ["--workspace", "@kazusa/web", "run", "build"], {
     cwd: WEB_ROOT,
+    shell: IS_WIN,
   });
   log("Next.js build complete.");
 }
@@ -211,7 +218,10 @@ async function applyFrontendUpdate() {
 
   if (existsSync(REINSTALL_FILE) || !existsSync(NEXT_BIN)) {
     log("Installing frontend dependencies (npm ci)...");
-    runCmd("npm", ["ci", "--no-audit", "--no-fund"], { cwd: WEB_ROOT });
+    runCmd("npm", ["ci", "--no-audit", "--no-fund"], {
+      cwd: WEB_ROOT,
+      shell: IS_WIN,
+    });
     rmSync(REINSTALL_FILE, { force: true });
   }
 
