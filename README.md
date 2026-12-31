@@ -11,96 +11,33 @@ Go backend for [Kazusa](https://github.com/f1yingbanana/kazusa) without Node.js 
 
 ## Quick Start
 
-Requires `git`, Go 1.27 (`CGO_ENABLED=0`), and Node.js 22+ (for the upstream Next.js frontend).
+Requires `git`, Go 1.27 (`CGO_ENABLED=0`), and Node.js 22+.
 
-### 1. Install `kazusa-go` (backend)
-
-Linux / macOS:
+**Linux / macOS:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kaaelix/kazusa-go/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kaaelix/kazusa-go/main/install.sh | sh && cd kazusa-go && node scripts/supervise.mjs
 ```
 
-Windows (PowerShell):
+**Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/kaaelix/kazusa-go/main/install.ps1 | iex
-```
-
-Edit `kazusa-go/.env.local` (set `KAZUSA_OWNER_TOKEN`, your provider/API key, and world paths).
-
-### 2. Clone the upstream frontend (`apps/web`)
-
-Clone [f1yingbanana/kazusa](https://github.com/f1yingbanana/kazusa) next to `kazusa-go` (full clone, not `--depth 1`, so in-app updates can read tags and fast-forward):
-
-```sh
-git clone https://github.com/f1yingbanana/kazusa.git
-cd kazusa
-npm ci
-```
-
-Create `kazusa/apps/web/.env.local` (set `OPENCLAW_GATEWAY_TOKEN` to the same value as `KAZUSA_OWNER_TOKEN`; for public hosting, set `KAZUSA_AUTH_MODE=public`):
-
-```env
-KAZUSA_GATEWAY_URL=http://127.0.0.1:18789
-OPENCLAW_GATEWAY_TOKEN=your-owner-token
-KAZUSA_AUTH_MODE=local
-KAZUSA_WORLD_DIR=/path/to/world
-```
-
-### 3. Run both with one command (recommended)
-
-From `kazusa-go`:
-
-```sh
-cd kazusa-go
-node scripts/supervise.mjs
+irm https://raw.githubusercontent.com/kaaelix/kazusa-go/main/install.ps1 | iex; cd kazusa-go; node scripts\supervise.mjs
 ```
 
 Open `http://127.0.0.1:3000`.
 
-The supervisor builds `apps/web` if needed, starts both `kazusa-go` (`:18789`) and `apps/web` (`:3000`) with `KAZUSA_SUPERVISED=1`, and watches for updates staged from **Settings -> Updates**. When the owner clicks **Update** in the UI:
+### What It Does
 
-1. Frontend updates from `f1yingbanana/kazusa` (runs upstream `applyPending`, `npm ci` if needed, and `next build`) without modifying any file in the upstream repo.
-2. Backend updates from `kaaelix/kazusa-go` (`git fetch` + `git merge --ff-only`, then rebuilds `bin/kazusa` if HEAD changed).
-3. Both restart automatically and the Settings page reloads.
+1. Clones & builds `kazusa-go` (`bin/kazusa`), plus clones [f1yingbanana/kazusa](https://github.com/f1yingbanana/kazusa) (`--filter=blob:none`, fast partial clone) and builds `apps/web`.
+2. Auto-generates `.env.local` for both with a matching owner token (existing `.env.local` files are kept untouched).
+3. Starts both under `scripts/supervise.mjs` (`KAZUSA_SUPERVISED=1`) so **Settings -> Updates** updates `apps/web` from `f1yingbanana/kazusa` and `kazusa-go` from `kaaelix/kazusa-go` automatically, without modifying the upstream frontend repo.
 
-Optional environment variables for `scripts/supervise.mjs`:
+### Options
 
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `KAZUSA_WEB_DIR` | `../kazusa` (or `../kazusa-ref`) | Path to the cloned `f1yingbanana/kazusa` repo |
-| `KAZUSA_WEB_HOST` | `127.0.0.1` | Host for Next.js (`0.0.0.0` for direct external access) |
-| `KAZUSA_WEB_PORT` | `3000` | Port for Next.js |
-| `KAZUSA_GO_REMOTE` | `origin` | Git remote for backend updates |
-| `KAZUSA_GO_BRANCH` | `main` | Git branch for backend updates |
-
-Verify paths without starting anything:
-
-```sh
-node scripts/supervise.mjs --check
-```
-
-### Running Backend Only
-
-Linux / macOS:
-
-```sh
-cd kazusa-go
-set -a && . ./.env.local && set +a
-./bin/kazusa
-```
-
-Windows (PowerShell):
-
-```powershell
-cd kazusa-go
-Get-Content .env.local | Where-Object { $_ -match '^[A-Za-z_]' } | ForEach-Object {
-  $k, $v = $_ -split '=', 2
-  [Environment]::SetEnvironmentVariable($k, $v, 'Process')
-}
-.\bin\kazusa.exe
-```
+- **Backend only:** `curl -fsSL https://raw.githubusercontent.com/kaaelix/kazusa-go/main/install.sh | KAZUSA_BACKEND_ONLY=1 sh`
+- **Public hosting:** set `KAZUSA_AUTH_MODE=public` in `kazusa/apps/web/.env.local` (and `KAZUSA_WEB_HOST=0.0.0.0` if exposing directly).
+- **Supervisor env vars:** `KAZUSA_WEB_DIR` (default `../kazusa` or `../kazusa-ref`), `KAZUSA_WEB_HOST` (`127.0.0.1`), `KAZUSA_WEB_PORT` (`3000`), `KAZUSA_GO_REMOTE` (`origin`), `KAZUSA_GO_BRANCH` (`main`). Run `node scripts/supervise.mjs --check` to verify paths.
 
 ## Minimum Specs
 
