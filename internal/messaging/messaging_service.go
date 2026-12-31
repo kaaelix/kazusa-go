@@ -78,7 +78,7 @@ func MakeChatSummary(chat ChatConversation, agentID string) ChatSummary {
 		SessionKey: sk,
 		Kind:       chat.Kind,
 		Title:      title,
-		Members:    append([]string(nil), chat.Members...),
+		Members:    nonNilStrings(chat.Members),
 		PlaceID:    chat.PlaceID,
 		Joinable:   chat.Joinable,
 	}

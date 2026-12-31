@@ -148,6 +148,12 @@ func ObservedPage(listed []ObservedConversation, before string, limit int) Obser
 	return resp
 }
 
+func nonNilStrings(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 // ClientChat maps a ChatSummary into the client API shape.
 func ClientChat(s ChatSummary, viewer string) ClientChatView {
 	id, err := CanonicalConversationID(viewer, s.SessionKey)
@@ -159,7 +165,7 @@ func ClientChat(s ChatSummary, viewer string) ClientChatView {
 		SessionKey: s.SessionKey,
 		Type:       s.Kind,
 		Name:       s.Title,
-		Members:    append([]string(nil), s.Members...),
+		Members:    nonNilStrings(s.Members),
 		PlaceID:    s.PlaceID,
 		Joinable:   s.Joinable,
 	}
@@ -171,7 +177,7 @@ func ObservedChat(oc ObservedConversation) ObservedChatView {
 		ID:       oc.Chat.ID,
 		Type:     oc.Chat.Kind,
 		Name:     oc.Chat.Title,
-		Members:  append([]string(nil), oc.Members...),
+		Members:  nonNilStrings(oc.Members),
 		PlaceID:  oc.Chat.PlaceID,
 		Joinable: oc.Chat.Joinable,
 		Ended:    oc.Ended,
