@@ -235,14 +235,68 @@ type WorldHandlers struct {
 
 // SharedWorld mirrors `sharedWorld` in kazusa-ref `location/world.ts`.
 type SharedWorld struct {
-	mu       sync.Mutex
-	wikiDir  string
-	world    *WorldFull
-	handlers WorldHandlers
-	pending  map[string]string
-	logged   string
-	stopCh   chan struct{}
-	closed   bool
+	mu         sync.Mutex
+	wikiDir    string
+	world      *WorldFull
+	handlers   WorldHandlers
+	pending    map[string]string
+	logged     string
+	lastStatFP string
+	stopCh     chan struct{}
+	closed     bool
+}
+
+// worldStatFingerprint computes a fast metadata-only (mtime + size) fingerprint of
+// place pages, character pages, and backdrop sets so background polling skips full
+// file reads, YAML parsing, and graph rebuilds when nothing on disk changed.
+func worldStatFingerprint(wikiDir string) string {
+	h := sha256.New()
+	writeDirMDs := func(dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+		fmt.Fprintf(h, "d:%s\n", dir)
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			if info, err := e.Info(); err == nil {
+				fmt.Fprintf(h, "f:%s:%d:%d\n", e.Name(), info.ModTime().UnixNano(), info.Size())
+			}
+		}
+	}
+	for _, dir := range wikilayout.PlaceDirs(wikiDir) {
+		writeDirMDs(dir)
+	}
+	writeDirMDs(wikilayout.CharactersDir(wikiDir))
+	bdDir := scene.BackdropsBeside(wikiDir)
+	if bdEntries, err := os.ReadDir(bdDir); err == nil {
+		sort.Slice(bdEntries, func(i, j int) bool { return bdEntries[i].Name() < bdEntries[j].Name() })
+		fmt.Fprintf(h, "b:%s\n", bdDir)
+		for _, e := range bdEntries {
+			if !e.IsDir() {
+				continue
+			}
+			subDir := filepath.Join(bdDir, e.Name())
+			subEntries, serr := os.ReadDir(subDir)
+			if serr != nil {
+				continue
+			}
+			sort.Slice(subEntries, func(i, j int) bool { return subEntries[i].Name() < subEntries[j].Name() })
+			fmt.Fprintf(h, "bs:%s\n", e.Name())
+			for _, se := range subEntries {
+				if se.IsDir() {
+					continue
+				}
+				if info, ierr := se.Info(); ierr == nil {
+					fmt.Fprintf(h, "bf:%s:%d:%d\n", se.Name(), info.ModTime().UnixNano(), info.Size())
+				}
+			}
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // OpenSharedWorld loads the world immediately and optionally polls for on-disk changes.
@@ -263,12 +317,24 @@ func OpenSharedWorld(wikiDir string, handlers WorldHandlers, pollInterval time.D
 				case <-sw.stopCh:
 					return
 				case <-t.C:
-					sw.Reload()
+					sw.pollReload()
 				}
 			}
 		}()
 	}
 	return sw
+}
+
+// pollReload checks a lightweight metadata fingerprint before triggering a full LoadWorld.
+func (sw *SharedWorld) pollReload() {
+	fp := worldStatFingerprint(sw.wikiDir)
+	sw.mu.Lock()
+	unchanged := sw.world != nil && fp == sw.lastStatFP
+	sw.mu.Unlock()
+	if unchanged {
+		return
+	}
+	sw.reloadWithFP(fp)
 }
 
 // Close stops background polling.
@@ -304,6 +370,10 @@ func (sw *SharedWorld) ExpectRename(from, to string) func() {
 
 // Reload rereads the wiki directory, keeping the previous map on fatal parse errors.
 func (sw *SharedWorld) Reload() {
+	sw.reloadWithFP(worldStatFingerprint(sw.wikiDir))
+}
+
+func (sw *SharedWorld) reloadWithFP(statFP string) {
 	sw.mu.Lock()
 	before := sw.world
 	handlers := sw.handlers
@@ -331,6 +401,7 @@ func (sw *SharedWorld) Reload() {
 
 	sw.mu.Lock()
 	sw.world = after
+	sw.lastStatFP = statFP
 	shouldWarn := joined != "" && joined != sw.logged
 	sw.logged = joined
 	renames := RenamesBetween(before, after, sw.pending)

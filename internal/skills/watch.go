@@ -162,12 +162,12 @@ func WatchSkills(roots []SkillRoot, onChange func(), warn func(string), settle t
 	activeWch = cell
 	watchMu.Unlock()
 
-	pollInterval := settle
-	if pollInterval < 100*time.Millisecond {
-		pollInterval = 100 * time.Millisecond
-	}
-	if pollInterval > time.Second {
-		pollInterval = time.Second
+	pollInterval := 5 * time.Second
+	if settle < DefaultSettleMS {
+		pollInterval = settle
+		if pollInterval < 50*time.Millisecond {
+			pollInterval = 50 * time.Millisecond
+		}
 	}
 
 	go func() {

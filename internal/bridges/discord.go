@@ -45,8 +45,10 @@ type DiscordBridge struct {
 	webhooks map[string]*discordgo.Webhook  // discordChannelID -> Kazusa webhook
 	speakers map[string]*rememberedChannel  // discordChannelID -> remembered names (500 LRU)
 	posters  map[string]map[string]bool     // discordChannelID -> lowercase character names posted here
-	lastErr  string
-	onLost   func(reason string)
+	lastErr      string
+	token        string
+	reconnecting bool
+	onLost       func(reason string)
 }
 
 // SetOnLost registers a post-connect fatal disconnect callback matching `handlers.lost(reason)` in `bridges/discord.ts:494`.
@@ -88,15 +90,45 @@ func (b *DiscordBridge) onDisconnect(s *discordgo.Session, _ *discordgo.Disconne
 	b.mu.Lock()
 	last := b.lastErr
 	cb := b.onLost
-	b.mu.Unlock()
+	same := b.session == s
+	tok := b.token
+	alreadyReconn := b.reconnecting
 	for code, msg := range discordRefusals {
 		if strings.Contains(last, fmt.Sprintf("%d", code)) || last == msg {
+			b.mu.Unlock()
 			if cb != nil {
 				cb(msg)
 			}
 			return
 		}
 	}
+	if !same || tok == "" || alreadyReconn {
+		b.mu.Unlock()
+		return
+	}
+	b.reconnecting = true
+	b.mu.Unlock()
+
+	// Guard against discordgo zombie heartbeat loops (`websocket: close sent`):
+	// if discordgo hasn't recovered the session within 10s, reopen cleanly.
+	go func() {
+		defer func() {
+			b.mu.Lock()
+			b.reconnecting = false
+			b.mu.Unlock()
+		}()
+		time.Sleep(10 * time.Second)
+		b.mu.Lock()
+		stillSame := b.session == s && b.token == tok
+		b.mu.Unlock()
+		if !stillSame || s.DataReady {
+			return
+		}
+		log.Println("[discord] gateway still disconnected after 10s; reopening session cleanly")
+		if err := b.Start(tok); err != nil {
+			log.Printf("[discord] reconnect failed: %v", err)
+		}
+	}()
 }
 
 func NewDiscordBridge(st *store.Store, w *sim.World) *DiscordBridge {
@@ -193,6 +225,7 @@ func (b *DiscordBridge) Start(token string) error {
 		})
 	}
 	b.session = dg
+	b.token = token
 	log.Println("[discord] bridge connected (CoreBridge transport active)")
 	return nil
 }
@@ -200,6 +233,7 @@ func (b *DiscordBridge) Start(token string) error {
 func (b *DiscordBridge) Stop() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.token = ""
 	if b.session != nil {
 		_ = b.session.Close()
 		b.session = nil

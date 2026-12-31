@@ -235,7 +235,7 @@ func (s *Server) startSharedWorldWatcher() {
 				s.world.Broadcast("places", nil, nil)
 			}
 		},
-	}, 2*time.Second)
+	}, 5*time.Second)
 	s.sharedWorld = sw
 	if cur := sw.Current(); cur != nil && cur.Map != nil {
 		s.fullMapMu.Lock()
