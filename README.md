@@ -79,7 +79,22 @@ Open `http://127.0.0.1:3000`.
 - Backend + `apps/web` (with 1 GB swap): 1-2 vCPU, 512 MB RAM (pre-build `apps/web` elsewhere, run with `NODE_OPTIONS="--max-old-space-size=128"`)
 - Backend + `apps/web` (no swap): 1-2 vCPU, 1 GB RAM
 
-Measured on 2 vCPU Linux with Kivotos (239 active characters, ~500 MB world files): `kazusa-go` ~190 MB RAM, `next-server` ~200 MB RAM.
+### RAM Comparison: `kazusa-go` vs Node.js + OpenClaw
+
+Warm steady-state backend RSS on Kivotos (239 characters, ~18k workspace markdown files, ~300 MB SQLite DBs, `maxLLM=16`; lower is better):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/ram-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/ram-light.png">
+  <img alt="Backend RAM Usage: kazusa-go vs Node.js + OpenClaw" src="docs/ram-light.png">
+</picture>
+
+| Backend | Startup | Warm (239 chars) | Peak | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| **`kazusa-go`** (measured) | ~150 MB | ~300 MB | ~320 MB | Single static binary (`CGO_ENABLED=0`), disk-backed FTS5 (`memory_fts.sqlite`), default `GOGC=100` |
+| **`kazusa-go` + `GOMEMLIMIT=180MiB`** | ~140 MB | ~190 MB | ~220 MB | Tighter GC ceiling for small VPS |
+| **Node.js + OpenClaw** (typical) | ~350 MB | ~800 MB | ~1,200+ MB | V8 heap overhead + OpenClaw runtime + `sharp`/`libvips` |
+| **`next-server` (`apps/web`, measured)** | ~180 MB | ~185–210 MB | ~250 MB | Frontend process (shared by both backends) |
 
 ## Ports
 
