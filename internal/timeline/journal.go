@@ -26,6 +26,7 @@ type JournalEvent struct {
 	SimTime float64        `json:"simTime"`
 	Kind    string         `json:"kind"`
 	ChatID  string         `json:"chatId,omitempty"`
+	PlaceID string         `json:"placeId,omitempty"`
 	Actors  []string       `json:"actors,omitempty"`
 	Payload map[string]any `json:"payload,omitempty"`
 }

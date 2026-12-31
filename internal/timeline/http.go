@@ -190,7 +190,60 @@ func normalizeTimelineEvent(e JournalEvent) JournalEvent {
 	case "attention.decided":
 		e.Payload = ensureArray(e.Payload, "lines")
 	case "location.noticed":
-		e.Payload = ensureArray(e.Payload, "subjects")
+		p := make(map[string]any, len(e.Payload)+6)
+		for mk, mv := range e.Payload {
+			p[mk] = mv
+		}
+		// Migrate legacy pre-parity SQLite ledger rows (`place`/`kind`/`others`) into
+		// upstream `LocationNoticedEventSchema` (`packages/client/src/index.ts:2700-2720`).
+		if v, _ := p["placeId"].(string); v == "" {
+			if legacy, _ := p["place"].(string); legacy != "" {
+				p["placeId"] = legacy
+			} else if e.PlaceID != "" {
+				p["placeId"] = e.PlaceID
+			} else {
+				p["placeId"] = ""
+			}
+		}
+		if e.PlaceID == "" {
+			if v, _ := p["placeId"].(string); v != "" {
+				e.PlaceID = v
+			}
+		}
+		if v, _ := p["moment"].(string); v == "" {
+			if legacy, _ := p["kind"].(string); legacy != "" {
+				p["moment"] = legacy
+			} else {
+				p["moment"] = "arrive"
+			}
+		}
+		if sub, ok := p["subjects"]; !ok || sub == nil {
+			if legacy, ok := p["others"]; ok && legacy != nil {
+				p["subjects"] = legacy
+			} else {
+				p["subjects"] = []any{}
+			}
+		} else if arr, ok := sub.([]any); ok && len(arr) == 0 {
+			if legacy, ok := p["others"].([]any); ok && len(legacy) > 0 {
+				p["subjects"] = legacy
+			}
+		}
+		if _, ok := p["word"].(string); !ok {
+			p["word"] = "unlikely"
+		}
+		if _, ok := p["probability"].(float64); !ok {
+			p["probability"] = 0.15
+		}
+		if _, ok := p["roll"].(float64); !ok {
+			p["roll"] = 0.0
+		}
+		if _, ok := p["source"].(string); !ok {
+			p["source"] = "fallback"
+		}
+		delete(p, "place")
+		delete(p, "kind")
+		delete(p, "others")
+		e.Payload = p
 	case "chat.created":
 		e.Payload = ensureArray(e.Payload, "members")
 	case "chat.members_changed":

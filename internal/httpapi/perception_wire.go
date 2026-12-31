@@ -16,6 +16,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
+	"github.com/f1yingbanana/kazusa-go/internal/timeline"
 )
 
 type msgSpeechAdapter struct {
@@ -235,6 +236,7 @@ func (s *Server) initPerceptionWiring() {
 			// Match location/register.ts:843-866: group huddle members on arrive/cross, suppress self-huddle.
 			present := []string{subjID}
 			inGroupHuddle := false
+			huddleAddr := ""
 			if kind != "comes" && betweenID == "" && s.msgSvc != nil && obsPlace != "" {
 				for _, h := range s.msgSvc.HuddlesAt(obsPlace) {
 					hasSubj := false
@@ -268,6 +270,7 @@ func (s *Server) initPerceptionWiring() {
 						}
 						present = hPresent
 						inGroupHuddle = len(hPresent) > 1
+						huddleAddr = h.Address
 					}
 					break
 				}
@@ -345,7 +348,8 @@ func (s *Server) initPerceptionWiring() {
 				text = fmt.Sprintf("On your way through %s, you notice %s there.", pName, whoLabel)
 			}
 			// Judge sighting via `location-judgment` (`notice` likelihood + seeded roll, `location/register.ts:868-941`).
-			if !s.judgeSightingNotice(agentID, present, obsPlace, kind, inGroupHuddle, at) {
+			judgment := s.judgeSightingNotice(agentID, present, obsPlace, kind, inGroupHuddle, at)
+			if !judgment.Happens {
 				return "", false
 			}
 			if !obsPassing && !subjPassing {
@@ -361,21 +365,33 @@ func (s *Server) initPerceptionWiring() {
 				}
 				_ = s.store.SetAgentJSON(agentID, "location", obsLoc)
 			}
-			// Append `location.noticed` ledger row and broadcast `journal` SSE event (`location/register.ts:925-941`).
-			s.appendTaskLedger(agentID, text, at, "location.noticed", map[string]any{
-				"place":  obsPlace,
-				"kind":   kind,
-				"others": present,
-			})
+			// Append `location.noticed` ledger row and broadcast `journal` SSE event (`location/register.ts:932-958`).
+			payload := map[string]any{
+				"subjects":    present,
+				"placeId":     obsPlace,
+				"moment":      kind,
+				"word":        string(judgment.Word),
+				"probability": judgment.Probability,
+				"roll":        judgment.Roll,
+				"source":      judgment.Source,
+			}
+			if betweenID != "" {
+				payload["between"] = betweenID
+			}
+			if huddleAddr != "" {
+				payload["huddle"] = huddleAddr
+			}
+			s.appendTaskLedger(agentID, text, at, "location.noticed", payload)
 			if s.world != nil {
-				actors := append([]string{agentID}, present...)
-				s.world.Broadcast("journal", actors, map[string]any{
-					"event": map[string]any{
-						"simTime": at,
-						"kind":    "location.noticed",
-						"actors":  actors,
-						"payload": map[string]any{"place": obsPlace, "kind": kind, "others": present, "text": text},
-					},
+				ev := timeline.WithJournalSeq(timeline.JournalEvent{
+					SimTime: float64(at),
+					Kind:    "location.noticed",
+					Actors:  []string{agentID},
+					PlaceID: obsPlace,
+					Payload: payload,
+				})
+				s.world.Broadcast("journal", []string{agentID}, map[string]any{
+					"event": ev,
 				})
 			}
 			return text, true
@@ -409,15 +425,15 @@ func (s *Server) initPerceptionWiring() {
 }
 
 // judgeSightingNotice mirrors `location/judgment.ts:62-138` (`location-judgment` `notice` rubric + `SeededRoll`).
-func (s *Server) judgeSightingNotice(observerID string, others []string, placeID, moment string, talkingTogether bool, simMS int64) bool {
+func (s *Server) judgeSightingNotice(observerID string, others []string, placeID, moment string, talkingTogether bool, simMS int64) location.Judgment {
 	seed := []any{observerID, placeID, moment, strings.Join(others, ","), simMS / 60_000}
 	cfg := s.pluginLocationConfig()
 	fbWord := location.Likelihood(cfg.FallbackLikelihood["notice"])
 	if fbWord == "" {
 		fbWord = location.LikelihoodUnlikely
 	}
-	fallbackRoll := func(note string) bool {
-		return location.DecideJudgment(fbWord, location.DefaultLikelihoodProbabilities, seed, "fallback", note).Happens
+	fallbackRoll := func(note string) location.Judgment {
+		return location.DecideJudgment(fbWord, location.DefaultLikelihoodProbabilities, seed, "fallback", note)
 	}
 	bURL, key, mdl := s.loadDecisionLLMConfig()
 	if bURL == "" || mdl == "" || !decisionCB.Allow(time.Now()) {
@@ -511,7 +527,7 @@ func (s *Server) judgeSightingNotice(observerID string, others []string, placeID
 	} else {
 		return fallbackRoll("no decision runtime")
 	}
-	return location.DecideJudgment(word, location.DefaultLikelihoodProbabilities, seed, "model", "").Happens
+	return location.DecideJudgment(word, location.DefaultLikelihoodProbabilities, seed, "model", "")
 }
 
 // evaluatePerceptionDecision bridges `PerceptionEngine.Classify` / `DrainState` to our rubric v30 decision gate.

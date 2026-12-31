@@ -64,4 +64,32 @@ func TestTimelineHTTP(t *testing.T) {
 	if !strings.Contains(body, `"pages":[]`) || !strings.Contains(body, `"newPages":[]`) {
 		t.Fatalf("expected normalized empty arrays in memory.consolidated, got %s", body)
 	}
+
+	// Legacy location.noticed rows (`place`/`kind`/`others`) must normalize to @kazusa/client LocationNoticedEventSchema.
+	locMux := http.NewServeMux()
+	RegisterHTTP(locMux, func(*http.Request) bool { return true }, Sources{
+		Ledger: func(QueryWindow) []JournalEvent {
+			return []JournalEvent{
+				{
+					SimTime: 500,
+					Kind:    "location.noticed",
+					Actors:  []string{"asuna-ichinose"},
+					Payload: map[string]any{"place": "schale_cafe", "kind": "comes", "others": []any{"sof"}},
+				},
+			}
+		},
+	})
+	lrec := httptest.NewRecorder()
+	locMux.ServeHTTP(lrec, httptest.NewRequest("GET", "/kazusa/timeline", nil))
+	var locResp TimelineResponse
+	if err := json.Unmarshal(lrec.Body.Bytes(), &locResp); err != nil || len(locResp.Events) != 1 {
+		t.Fatalf("expected 1 normalized location.noticed event, got err=%v body=%s", err, lrec.Body.String())
+	}
+	lp := locResp.Events[0].Payload
+	if lp["placeId"] != "schale_cafe" || lp["moment"] != "comes" || locResp.Events[0].PlaceID != "schale_cafe" {
+		t.Fatalf("unexpected location.noticed normalization: %+v", locResp.Events[0])
+	}
+	if _, hasLegacy := lp["place"]; hasLegacy {
+		t.Fatalf("legacy key 'place' should be stripped, got %+v", lp)
+	}
 }
