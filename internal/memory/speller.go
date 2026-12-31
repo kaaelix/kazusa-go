@@ -132,11 +132,16 @@ func (s *Speller) Forget() {
 	s.hasT = false
 }
 
+const maxSpellerEntries = 2048
+
 func (s *Speller) vocabCount(query string) int {
 	if c, ok := s.count[query]; ok {
 		return c
 	}
 	c := s.source.Count(query, SpellCap)
+	if len(s.count) >= maxSpellerEntries {
+		s.count = make(map[string]int)
+	}
 	s.count[query] = c
 	return c
 }
@@ -277,6 +282,9 @@ func (s *Speller) Spell(text string, words []string) SpelledQuery {
 				if sp, has := s.splitOf(word); has {
 					own = append(own, sp)
 				}
+			}
+			if len(s.cache) >= maxSpellerEntries {
+				s.cache = make(map[string][]Alternative)
 			}
 			s.cache[word] = own
 		}

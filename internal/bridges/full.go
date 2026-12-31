@@ -364,8 +364,9 @@ type cachedCheck struct {
 }
 
 type channelQueue struct {
-	ch chan func()
-	wg sync.WaitGroup
+	ch      chan func()
+	wg      sync.WaitGroup
+	pending int
 }
 
 // CoreBridge mirrors the platform-agnostic state machine in `bridges/bridge.ts`.
@@ -544,13 +545,25 @@ func (b *CoreBridge) enqueue(channelID string, fn func()) {
 	if !ok {
 		q = &channelQueue{ch: make(chan func(), 128)}
 		b.queues[channelID] = q
-		go func(cq *channelQueue) {
+		go func(chID string, cq *channelQueue) {
 			for job := range cq.ch {
 				job()
 				cq.wg.Done()
+				b.mu.Lock()
+				cq.pending--
+				if cq.pending == 0 {
+					if b.queues[chID] == cq {
+						delete(b.queues, chID)
+					}
+					close(cq.ch)
+					b.mu.Unlock()
+					return
+				}
+				b.mu.Unlock()
 			}
-		}(q)
+		}(channelID, q)
 	}
+	q.pending++
 	q.wg.Add(1)
 	b.mu.Unlock()
 	q.ch <- fn

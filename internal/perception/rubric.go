@@ -27,8 +27,23 @@ type PerceptionRubric struct {
 	Questions      map[string]RubricQuestion
 	LatencyAnchors []LatencyAnchor
 	Habit          Habit
+	Habits         map[string]Habit
 	Weights        ReplyWeights
 	Again          AgainConfig
+}
+
+// ForAgent returns a rubric view with any per-agent habit override applied without duplicating the shared rubric maps.
+func (pr *PerceptionRubric) ForAgent(agentID string) *PerceptionRubric {
+	if pr == nil || agentID == "" || len(pr.Habits) == 0 {
+		return pr
+	}
+	h, ok := pr.Habits[agentID]
+	if !ok || h == pr.Habit {
+		return pr
+	}
+	cp := *pr
+	cp.Habit = h
+	return &cp
 }
 
 type perceptionSkillFrontmatter struct {
@@ -110,6 +125,15 @@ func ParsePerceptionRubric(raw, agentID string) (*PerceptionRubric, error) {
 	habits := fm.Rubric.Reply.Habits
 	if len(habits) == 0 {
 		habits = fm.Reply.Habits
+	}
+	if len(habits) > 0 {
+		pr.Habits = make(map[string]Habit, len(habits))
+		for id, rawH := range habits {
+			switch h := Habit(strings.ToUpper(strings.TrimSpace(rawH))); h {
+			case HabitSlow, HabitOrdinary, HabitFloods:
+				pr.Habits[id] = h
+			}
+		}
 	}
 	if agentID != "" && len(habits) > 0 {
 		if ah := strings.ToUpper(strings.TrimSpace(habits[agentID])); ah != "" {

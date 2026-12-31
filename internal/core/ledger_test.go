@@ -52,3 +52,19 @@ func TestLedgerStoreAppendReadCacheJournalAndForget(t *testing.T) {
 		t.Fatalf("expected empty rows after forget, got %+v", got)
 	}
 }
+
+func TestLedgerStoreJournalCapped(t *testing.T) {
+	ls := NewLedgerStore(nil)
+	for i := 0; i < maxLedgerRowsPerAgent+50; i++ {
+		if err := ls.Append("arona", "tasks", "tick", int64(i), "task.started", map[string]any{"n": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	j := ls.Journal("arona")
+	if len(j) != maxLedgerRowsPerAgent {
+		t.Fatalf("expected journal capped at %d, got %d", maxLedgerRowsPerAgent, len(j))
+	}
+	if j[0].SimTime != 50 || j[len(j)-1].SimTime != int64(maxLedgerRowsPerAgent+49) {
+		t.Fatalf("unexpected journal bounds: first=%d last=%d", j[0].SimTime, j[len(j)-1].SimTime)
+	}
+}

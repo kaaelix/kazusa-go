@@ -417,8 +417,10 @@ func (s *Server) ensureFullMemoryIndex() *memory.MemoryIndex {
 		}
 	}
 	localVec := ""
+	ftsPath := ""
 	if s.cfg.DataDir != "" {
 		localVec = filepath.Join(s.cfg.DataDir, "memory-vectors.sqlite")
+		ftsPath = filepath.Join(s.cfg.DataDir, "memory_fts.sqlite")
 	}
 	vecModel := ""
 	if s.embedSvc != nil {
@@ -428,6 +430,7 @@ func (s *Server) ensureFullMemoryIndex() *memory.MemoryIndex {
 	}
 	mi, err := memory.NewMemoryIndex(memory.MemoryIndexOptions{
 		WorldDir:          s.wikiDir,
+		FTSPath:           ftsPath,
 		VectorsPath:       localVec,
 		SharedVectorsPath: sharedVec,
 		Model:             vecModel,

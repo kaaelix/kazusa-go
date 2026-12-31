@@ -218,6 +218,7 @@ func decodeFloat32s(b []byte) ([]float32, bool) {
 // MemoryIndexOptions mirrors `MemoryIndexOptions` in `memory/index.ts`.
 type MemoryIndexOptions struct {
 	WorldDir          string
+	FTSPath           string // optional on-disk SQLite path for FTS5 chunks (reduces RAM vs :memory:)
 	VectorsPath       string
 	SharedVectorsPath string
 	Model             string
@@ -267,13 +268,23 @@ type MemoryIndex struct {
 }
 
 func NewMemoryIndex(opts MemoryIndexOptions) (*MemoryIndex, error) {
-	db, err := sql.Open("sqlite", ":memory:")
+	ftsDSN := ":memory:"
+	if opts.FTSPath != "" {
+		if err := os.MkdirAll(filepath.Dir(opts.FTSPath), 0o755); err != nil {
+			return nil, err
+		}
+		ftsDSN = fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-2000)&_pragma=temp_store(FILE)", opts.FTSPath)
+	}
+	db, err := sql.Open("sqlite", ftsDSN)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(0)
+	if opts.FTSPath != "" {
+		_, _ = db.Exec(`DROP TABLE IF EXISTS chunks`)
+	}
 	if _, err := db.Exec(fmt.Sprintf(
 		`CREATE VIRTUAL TABLE chunks USING fts5(scope UNINDEXED, page UNINDEXED, layer UNINDEXED, date UNINDEXED, news UNINDEXED, text, tokenize = '%s')`,
 		FTSTokenizer,
@@ -329,7 +340,7 @@ func NewMemoryIndex(opts MemoryIndexOptions) (*MemoryIndex, error) {
 			}
 			return out
 		},
-	}, 0)
+	}, 10*time.Minute)
 	mi.UseVectors(opts.Model)
 	return mi, nil
 }
@@ -852,6 +863,8 @@ func (mi *MemoryIndex) Passages(agentID, pageID string) []SearchHit {
 	return out
 }
 
+const maxEmbeddedCacheScopes = 32
+
 func (mi *MemoryIndex) embeddedChunksLocked(scope string) []embeddedChunk {
 	key := fmt.Sprintf("%d:%d", mi.scopeGen[scope], mi.vectorGen)
 	if c, ok := mi.embeddedCache[scope]; ok && c.key == key {
@@ -869,6 +882,14 @@ func (mi *MemoryIndex) embeddedChunksLocked(scope string) []embeddedChunk {
 					news:   ch.News,
 					vector: v,
 				})
+			}
+		}
+	}
+	if len(mi.embeddedCache) >= maxEmbeddedCacheScopes {
+		for k := range mi.embeddedCache {
+			if k != WorldScope && k != scope {
+				delete(mi.embeddedCache, k)
+				break
 			}
 		}
 	}

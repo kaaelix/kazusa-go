@@ -117,11 +117,15 @@ func (l *LedgerStore) Append(agentID, stream, text string, timestampMS int64, ki
 	l.versions[k]++
 	l.cache[k] = cachedLedger{version: l.versions[k], rows: rows}
 	if kind != "" && payload != nil {
-		l.journal[agentID] = append(l.journal[agentID], LedgerJournalRow{
+		j := append(l.journal[agentID], LedgerJournalRow{
 			SimTime: timestampMS,
 			Kind:    kind,
 			Payload: payload,
 		})
+		if len(j) > maxLedgerRowsPerAgent {
+			j = append([]LedgerJournalRow(nil), j[len(j)-maxLedgerRowsPerAgent:]...)
+		}
+		l.journal[agentID] = j
 	}
 	return err
 }

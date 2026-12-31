@@ -281,11 +281,10 @@ func (s *Server) loadPerceptionRubric(agentID string) *perception.PerceptionRubr
 			continue
 		}
 		mt := fi.ModTime().UnixNano()
-		cacheKey := agentID + "|" + p
 		s.rubricCacheMu.Lock()
-		if hit, ok := s.rubricCache[cacheKey]; ok && hit.mtime == mt {
+		if hit, ok := s.rubricCache[p]; ok && hit.mtime == mt {
 			s.rubricCacheMu.Unlock()
-			return hit.rubric
+			return hit.rubric.ForAgent(agentID)
 		}
 		s.rubricCacheMu.Unlock()
 
@@ -293,14 +292,14 @@ func (s *Server) loadPerceptionRubric(agentID string) *perception.PerceptionRubr
 		if err != nil {
 			continue
 		}
-		if pr, perr := perception.ParsePerceptionRubric(string(raw), agentID); perr == nil {
+		if pr, perr := perception.ParsePerceptionRubric(string(raw), ""); perr == nil {
 			s.rubricCacheMu.Lock()
 			if s.rubricCache == nil {
 				s.rubricCache = make(map[string]cachedRubric)
 			}
-			s.rubricCache[cacheKey] = cachedRubric{path: p, mtime: mt, rubric: pr}
+			s.rubricCache[p] = cachedRubric{path: p, mtime: mt, rubric: pr}
 			s.rubricCacheMu.Unlock()
-			return pr
+			return pr.ForAgent(agentID)
 		}
 	}
 	return nil
