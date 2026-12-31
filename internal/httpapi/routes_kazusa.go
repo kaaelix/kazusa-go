@@ -25,9 +25,8 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/player", s.handlePlayerTake)
 	mux.HandleFunc("POST /api/player/release", s.handlePlayerRelease)
 
-	// Memory, sleep consolidation & brain trace
+	// Memory & brain trace
 	mux.HandleFunc("GET /api/memories/{id}", s.handleMemoriesGet)
-	mux.HandleFunc("POST /api/sleep/{id}", s.handleSleepPost)
 	mux.HandleFunc("GET /api/brain/trace", s.handleBrainTrace)
 
 	// Scene assets (avatar served by characters.RegisterAvatarHTTP; stickers/portraits/backdrop in routes_full.go)
@@ -178,25 +177,6 @@ func (s *Server) handleMemoriesGet(w http.ResponseWriter, r *http.Request) {
 		mems = memory.RankMemories(q, mems, int64(simSec*1000), 12)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agentId": id, "memories": mems})
-}
-
-func (s *Server) handleSleepPost(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	var body struct {
-		Reflections []memory.Reflection `json:"reflections"`
-		Diary       string              `json:"diary"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	_, _, simSec := s.world.State()
-	run, err := memory.ConsolidateSleep(s.store, id, int64(simSec*1000), body.Reflections, body.Diary)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, run)
 }
 
 func (s *Server) handleBrainTrace(w http.ResponseWriter, _ *http.Request) {

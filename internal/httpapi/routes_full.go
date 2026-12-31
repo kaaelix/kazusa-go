@@ -773,7 +773,7 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 	}
 	defModelsCfg := s.pluginModelsConfig()
 	memCfg := s.pluginMemoryConfig()
-	s.embedSvc = memory.NewEmbeddingModelsService(memory.EmbeddingModelsDeps{
+	embSvc := memory.NewEmbeddingModelsService(memory.EmbeddingModelsDeps{
 		ReadSelection: func() string { return s.readModelSelection().Embedding },
 		UpdateSelection: func(ref string) error {
 			sel := s.readModelSelection()
@@ -820,7 +820,10 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			return out
 		},
 	})
-	s.embedSvc.RegisterHTTP(mux)
+	s.fullMemMu.Lock()
+	s.embedSvc = embSvc
+	s.fullMemMu.Unlock()
+	embSvc.RegisterHTTP(mux)
 
 	// 6. Context engine settings (world + per-character overrides, live BrainSlots updates)
 	slots := s.slots

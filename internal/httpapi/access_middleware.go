@@ -137,7 +137,6 @@ var kazusaRoutes = map[string]routePolicy{
 	"wiki/source":             {"GET", "observe"},
 	"wiki/save":               {"POST", "manage"},
 	"wiki/delete":             {"POST", "manage"},
-	"memory/runs":             {"GET", "observe"},
 	"wiki/form":               {"GET", "manage"},
 	"wiki/reach":              {"GET", "observe"},
 	"wiki/form/save":          {"POST", "manage"},
@@ -147,7 +146,6 @@ var kazusaRoutes = map[string]routePolicy{
 	"wiki/picture/remove":     {"POST", "manage"},
 	"wiki/stickers/save":      {"POST", "manage"},
 	"wiki/backdrops":          {"GET", "manage"},
-	"memory/consolidate":      {"POST", "manage"},
 }
 
 var rePersonID = regexp.MustCompile(`^user:[a-z0-9][a-z0-9_-]*$`)

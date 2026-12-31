@@ -123,7 +123,11 @@ func ChunksOf(p markdown.Page) []PageChunk {
 	l0Parts = append(l0Parts, p.Aliases...)
 	l0Parts = append(l0Parts, p.Summary)
 	out = append(out, PageChunk{Layer: LayerL0, Text: strings.Join(l0Parts, " · ")})
-	if p.Lead != "" {
+	if p.Kind == "story" {
+		for _, para := range markdown.ParagraphsOf(p.Lead) {
+			out = append(out, PageChunk{Layer: LayerL1, Text: para})
+		}
+	} else if p.Lead != "" {
 		out = append(out, PageChunk{Layer: LayerL1, Text: p.Lead})
 	}
 	for _, sec := range p.Sections {
@@ -235,6 +239,7 @@ type knownFile struct {
 }
 
 type embeddedChunk struct {
+	story  bool
 	pageID string
 	layer  ChunkLayer
 	text   string
@@ -286,7 +291,7 @@ func NewMemoryIndex(opts MemoryIndexOptions) (*MemoryIndex, error) {
 		_, _ = db.Exec(`DROP TABLE IF EXISTS chunks`)
 	}
 	if _, err := db.Exec(fmt.Sprintf(
-		`CREATE VIRTUAL TABLE chunks USING fts5(scope UNINDEXED, page UNINDEXED, layer UNINDEXED, date UNINDEXED, news UNINDEXED, text, tokenize = '%s')`,
+		`CREATE VIRTUAL TABLE chunks USING fts5(scope UNINDEXED, page UNINDEXED, layer UNINDEXED, date UNINDEXED, news UNINDEXED, story UNINDEXED, text, tokenize = '%s')`,
 		FTSTokenizer,
 	)); err != nil {
 		_ = db.Close()
@@ -394,14 +399,18 @@ func (mi *MemoryIndex) removeLocked(scope, pageID string) {
 
 func (mi *MemoryIndex) insertLocked(scope string, p markdown.Page) {
 	mi.changedLocked(scope)
+	storyFlag := 0
+	if p.Kind == "story" {
+		storyFlag = 1
+	}
 	for _, ch := range ChunksOf(p) {
 		news := 0
 		if ch.News {
 			news = 1
 		}
 		_, _ = mi.db.Exec(
-			`INSERT INTO chunks (scope, page, layer, date, news, text) VALUES (?, ?, ?, ?, ?, ?)`,
-			scope, p.ID, string(ch.Layer), ch.Date, news, ch.Text,
+			`INSERT INTO chunks (scope, page, layer, date, news, story, text) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			scope, p.ID, string(ch.Layer), ch.Date, news, storyFlag, ch.Text,
 		)
 	}
 }
@@ -530,15 +539,20 @@ func (mi *MemoryIndex) Spell(text string) SpelledQuery {
 	return mi.speller.Spell(text, SearchWords(text))
 }
 
-// Search executes typo-tolerant weighted BM25 search over world + personal scope with generation-keyed memoization.
+// Search executes typo-tolerant weighted BM25 search over world + personal non-story pages.
 func (mi *MemoryIndex) Search(agentID, text string, limit int) []SearchHit {
+	return mi.SearchStories(agentID, text, limit, false)
+}
+
+// SearchStories executes typo-tolerant weighted BM25 search; when stories is true, searches only this character's stories.
+func (mi *MemoryIndex) SearchStories(agentID, text string, limit int, stories bool) []SearchHit {
 	if limit <= 0 {
 		limit = 200
 	}
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
 	pScope := PersonalScope(agentID)
-	memoKey := fmt.Sprintf("S:%d:%d:%s:%d:%s", mi.scopeGen[WorldScope], mi.scopeGen[pScope], agentID, limit, text)
+	memoKey := fmt.Sprintf("S:%d:%d:%s:%d:%t:%s", mi.scopeGen[WorldScope], mi.scopeGen[pScope], agentID, limit, stories, text)
 	if hit, ok := mi.memo[memoKey].([]SearchHit); ok {
 		return append([]SearchHit(nil), hit...)
 	}
@@ -547,20 +561,26 @@ func (mi *MemoryIndex) Search(agentID, text string, limit int) []SearchHit {
 		return nil
 	}
 	type ftsRow struct {
-		id     int64
-		scope  string
-		page   string
-		layer  string
-		date   string
-		news   int
-		text   string
-		rank   float64
+		id    int64
+		scope string
+		page  string
+		layer string
+		date  string
+		news  int
+		text  string
+		rank  float64
+	}
+	scope1 := WorldScope
+	storyFlag := 0
+	if stories {
+		scope1 = pScope
+		storyFlag = 1
 	}
 	var weighted []WeightedRows[ftsRow]
 	for _, tier := range sq.Tiers {
 		rows, err := mi.db.Query(
-			`SELECT rowid, scope, page, layer, date, news, text, bm25(chunks) FROM chunks WHERE chunks MATCH ? AND scope IN (?, ?) ORDER BY bm25(chunks) LIMIT ?`,
-			tier.Match, WorldScope, pScope, limit,
+			`SELECT rowid, scope, page, layer, date, news, text, bm25(chunks) FROM chunks WHERE chunks MATCH ? AND scope IN (?, ?) AND story = ? ORDER BY bm25(chunks) LIMIT ?`,
+			tier.Match, scope1, pScope, storyFlag, limit,
 		)
 		if err != nil {
 			continue
@@ -875,6 +895,7 @@ func (mi *MemoryIndex) embeddedChunksLocked(scope string) []embeddedChunk {
 		for _, ch := range ChunksOf(kf.page) {
 			if v, ok := mi.vectorByHash[textHashHex(ch.Text)]; ok {
 				out = append(out, embeddedChunk{
+					story:  kf.page.Kind == "story",
 					pageID: kf.page.ID,
 					layer:  ch.Layer,
 					text:   ch.Text,
@@ -900,8 +921,13 @@ func (mi *MemoryIndex) embeddedChunksLocked(scope string) []embeddedChunk {
 	return out
 }
 
-// Nearest returns top `limit` passages by cosine similarity across world + personal scopes.
+// Nearest returns top `limit` non-story passages by cosine similarity across world + personal scopes.
 func (mi *MemoryIndex) Nearest(agentID string, query []float32, limit int) []SearchHit {
+	return mi.NearestStories(agentID, query, limit, false)
+}
+
+// NearestStories returns top `limit` passages by cosine similarity; when stories is true, searches only this character's story pages.
+func (mi *MemoryIndex) NearestStories(agentID string, query []float32, limit int, stories bool) []SearchHit {
 	if limit <= 0 {
 		limit = 200
 	}
@@ -909,11 +935,11 @@ func (mi *MemoryIndex) Nearest(agentID string, query []float32, limit int) []Sea
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
 	_ = sha1.New()
-	scoreScope := func(scope string) []SearchHit {
+	scoreScope := func(scope string, wantStory bool) []SearchHit {
 		chunks := mi.embeddedChunksLocked(scope)
 		hits := make([]SearchHit, 0, len(chunks))
 		for _, ch := range chunks {
-			if len(ch.vector) != len(toward) {
+			if ch.story != wantStory || len(ch.vector) != len(toward) {
 				continue
 			}
 			hits = append(hits, SearchHit{
@@ -929,8 +955,15 @@ func (mi *MemoryIndex) Nearest(agentID string, query []float32, limit int) []Sea
 		sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
 		return hits
 	}
-	world := scoreScope(WorldScope)
-	own := scoreScope(PersonalScope(agentID))
+	if stories {
+		own := scoreScope(PersonalScope(agentID), true)
+		if len(own) > limit {
+			own = own[:limit]
+		}
+		return own
+	}
+	world := scoreScope(WorldScope, false)
+	own := scoreScope(PersonalScope(agentID), false)
 	var out []SearchHit
 	w, o := 0, 0
 	for len(out) < limit && (w < len(world) || o < len(own)) {

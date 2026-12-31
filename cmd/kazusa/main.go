@@ -113,10 +113,16 @@ func main() {
 		}
 	}
 	if worldDir != "" {
+		type legacySleepRuns struct {
+			Runs []struct {
+				Preimages  map[string]*string `json:"preimages"`
+				Postimages map[string]string  `json:"postimages"`
+			} `json:"runs"`
+		}
 		world.ClearStaleLocks(worldDir)
 		world.RecoverStarts(worldDir,
 			func(id string) []world.KeptNight {
-				var sr memory.SleepStateRecord
+				var sr legacySleepRuns
 				if !st.GetAgentJSON(id, "sleep_runs", &sr) || len(sr.Runs) == 0 {
 					return nil
 				}
@@ -132,7 +138,7 @@ func main() {
 				return nights
 			},
 			func(id string) int {
-				var sr memory.SleepStateRecord
+				var sr legacySleepRuns
 				if !st.GetAgentJSON(id, "sleep_runs", &sr) {
 					return 0
 				}

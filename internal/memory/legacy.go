@@ -9,6 +9,7 @@ var defaultRenownByKind = map[string]string{
 	"person":  "local",
 	"concept": "known",
 	"day":     "private",
+	"story":   "private",
 }
 
 func defaultRenown(page markdown.Page) string {

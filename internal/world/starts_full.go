@@ -131,6 +131,9 @@ func RecoverStarts(worldDir string, nightsByAgent func(id string) []KeptNight, t
 		if _, err := os.Stat(filepath.Join(home, ".start")); err == nil {
 			continue
 		}
+		if _, err := os.Stat(filepath.Join(home, "wiki", "stories")); err == nil {
+			continue
+		}
 		before := BeforeNights(worldDir, id, nightsByAgent(id), turnsByAgent(id))
 		if before == nil {
 			continue

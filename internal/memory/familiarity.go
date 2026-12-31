@@ -41,9 +41,12 @@ func DefaultFamiliarityConfig() FamiliarityConfig {
 	}
 }
 
-// PageIDOf returns the wiki page id for an entity (strips leading "user:").
+// PageIDOf returns the wiki page id for an entity (strips leading "user:" or "guest:").
 func PageIDOf(id string) string {
-	return strings.TrimPrefix(id, "user:")
+	if strings.HasPrefix(id, "user:") {
+		return strings.TrimPrefix(id, "user:")
+	}
+	return strings.TrimPrefix(id, "guest:")
 }
 
 func isOutsider(id string) bool {
@@ -167,6 +170,139 @@ func Activation(u Uses, nowMS int64, decay float64) float64 {
 		return -999
 	}
 	return math.Log(sum)
+}
+
+const (
+	storyOneUse       = 15.0
+	storyTenfold      = 25.0
+	storyRecalled     = 5.0
+	storyRecalledMost = 20.0
+	storyFewestWhole  = 3
+)
+
+// StoryActivation mirrors `storyActivation` in kazusa-ref `memory/familiarity.ts`.
+func StoryActivation(page markdown.Page, uses *Uses, nowMS int64, decay float64) float64 {
+	last := page.Seen
+	if last == "" {
+		last = page.Date
+	}
+	age := 24.0
+	if len(last) >= 10 {
+		if t, err := time.Parse(time.RFC3339, last[:10]+"T12:00:00Z"); err == nil {
+			age = math.Max(1.0, float64(nowMS-t.UnixMilli())/hourMS)
+		}
+	}
+	strength := storyOneUse
+	if page.Strength != nil {
+		strength = *page.Strength
+	}
+	weight := math.Pow(10, (decay*(strength-storyOneUse))/storyTenfold)
+	recallSum := 0.0
+	if uses != nil {
+		recallSum = math.Exp(Activation(*uses, nowMS, decay))
+	}
+	total := weight*math.Pow(age, -decay) + recallSum
+	if total <= 0 {
+		return -999
+	}
+	return math.Log(total)
+}
+
+// StoriesInMind mirrors `StoriesInMind` in kazusa-ref `memory/familiarity.ts`.
+type StoriesInMind struct {
+	Ease  map[string]float64
+	Whole map[string]bool
+}
+
+// WholeStories mirrors `wholeStories` in kazusa-ref `memory/familiarity.ts`.
+func WholeStories(stories []markdown.Page, rec FamiliarityRecord, ease map[string]float64) map[string]bool {
+	if len(stories) == 0 {
+		return map[string]bool{}
+	}
+	most := int(math.Ceil(float64(len(stories)) / 3.0))
+	if most < storyFewestWhole {
+		most = storyFewestWhole
+	}
+	if most > len(stories) {
+		most = len(stories)
+	}
+	topIDs := func(valFn func(p markdown.Page) float64) []string {
+		type scored struct {
+			id  string
+			val float64
+		}
+		arr := make([]scored, len(stories))
+		for i, p := range stories {
+			arr[i] = scored{id: p.ID, val: valFn(p)}
+		}
+		sort.Slice(arr, func(i, j int) bool {
+			if arr[i].val != arr[j].val {
+				return arr[i].val > arr[j].val
+			}
+			return arr[i].id > arr[j].id
+		})
+		out := make([]string, most)
+		for i := 0; i < most; i++ {
+			out[i] = arr[i].id
+		}
+		return out
+	}
+	big := make(map[string]bool, most)
+	for _, id := range topIDs(func(p markdown.Page) float64 {
+		str := 0.0
+		if p.Strength != nil {
+			str = *p.Strength
+		}
+		cnt := 0
+		if u, ok := rec[p.ID]; ok {
+			cnt = u.Count
+		}
+		return str + math.Min(storyRecalledMost, storyRecalled*math.Log2(1+float64(cnt)))
+	}) {
+		big[id] = true
+	}
+	whole := make(map[string]bool)
+	for _, id := range topIDs(func(p markdown.Page) float64 {
+		if v, ok := ease[p.ID]; ok {
+			return v
+		}
+		return math.Inf(-1)
+	}) {
+		if big[id] {
+			whole[id] = true
+		}
+	}
+	return whole
+}
+
+// Stories mirrors `familiarity.stories` in kazusa-ref `memory/familiarity.ts`.
+func (s *FamiliarityService) Stories(agentID string, now int64, pages []markdown.Page) StoriesInMind {
+	var stories []markdown.Page
+	for _, p := range pages {
+		if p.Kind == "story" {
+			stories = append(stories, p)
+		}
+	}
+	if len(stories) == 0 {
+		return StoriesInMind{Ease: map[string]float64{}, Whole: map[string]bool{}}
+	}
+	rec, _ := s.store.Lookup(agentID)
+	if rec == nil {
+		rec = make(FamiliarityRecord)
+	}
+	ease := make(map[string]float64, len(stories))
+	for _, p := range stories {
+		var u *Uses
+		if recU, ok := rec[p.ID]; ok {
+			cp := recU
+			u = &cp
+		}
+		ease[p.ID] = StoryActivation(p, u, now, s.config.Decay)
+	}
+	return StoriesInMind{
+		Ease:  ease,
+		Whole: WholeStories(stories, rec, ease),
+	}
 }
 
 var isoDatePrefixRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)

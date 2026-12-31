@@ -103,10 +103,6 @@ func TestRunLimiterAndSleepRoom(t *testing.T) {
 	if ok, _ := rl.CheckToolCall("r1", "remember", "t3", false); !ok {
 		t.Fatal("expected remember allowed during wrap-up")
 	}
-	rl.RoomForSleep("arona")
-	if ok, _ := rl.CheckToolCall("r1", "read_wiki", "t4", false); !ok {
-		t.Fatal("expected read_wiki allowed after RoomForSleep")
-	}
 	if ctx.Err() != nil {
 		t.Fatal("expected context still alive")
 	}

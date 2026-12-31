@@ -4,11 +4,69 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
+
+// Said is a stretch of a chat a page comes from (`<chat>#<first>-<last>`).
+type Said struct {
+	ChatID string `json:"chatId"`
+	From   int64  `json:"from"`
+	To     int64  `json:"to"`
+}
+
+// Speaker identifies who said something by id and display name.
+type Speaker struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+const (
+	SectionLinked = "Linked stories"
+	SectionLately = "Lately"
+	SectionOnes   = "The ones I know"
+)
+
+var (
+	saidPattern  = regexp.MustCompile(`^(.+)#(\d+)-(\d+)$`)
+	paragraphSep = regexp.MustCompile(`\r?\n\s*\r?\n`)
+)
+
+// SaidIn parses `<chat>#<first>-<last>` entries, skipping unreadable ones.
+func SaidIn(listed []string) []Said {
+	if len(listed) == 0 {
+		return nil
+	}
+	out := make([]Said, 0, len(listed))
+	for _, one := range listed {
+		m := saidPattern.FindStringSubmatch(one)
+		if len(m) != 4 || m[1] == "" {
+			continue
+		}
+		from, err1 := strconv.ParseInt(m[2], 10, 64)
+		to, err2 := strconv.ParseInt(m[3], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		out = append(out, Said{ChatID: m[1], From: from, To: to})
+	}
+	return out
+}
+
+// ParagraphsOf splits text on blank lines into trimmed non-empty paragraphs.
+func ParagraphsOf(text string) []string {
+	parts := paragraphSep.Split(text, -1)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 type Level string
 
@@ -94,11 +152,14 @@ type Frontmatter struct {
 	PersonID     string       `yaml:"peer_id"`
 	Seen         string       `yaml:"seen"`
 	Touched      []string     `yaml:"touched"`
+	Said         []string     `yaml:"said"`
+	Date         string       `yaml:"date"`
+	Strength     *float64     `yaml:"strength"`
 }
 
 type Page struct {
 	ID            string        `json:"id"`
-	Kind          string        `json:"kind"` // "person", "concept", "day"
+	Kind          string        `json:"kind"` // "person", "concept", "day", "story"
 	RelPath       string        `json:"path"`
 	Length        int           `json:"length"`
 	Place         bool          `json:"place"`
@@ -116,6 +177,9 @@ type Page struct {
 	Frontmatter   Frontmatter   `json:"frontmatter"`
 	Seen          string        `json:"seen,omitempty"`
 	Touched       []string      `json:"touched,omitempty"`
+	Said          []Said        `json:"said,omitempty"`
+	Date          string        `json:"date,omitempty"`
+	Strength      *float64      `json:"strength,omitempty"`
 	Links         []string      `json:"links,omitempty"`
 	LinksAt       TieredLinks   `json:"linksAt"`
 	Problems      []string      `json:"problems,omitempty"`
@@ -158,12 +222,15 @@ func LevelOf(v string) (Level, bool) {
 	}
 }
 
-// PageKind returns "day", "person", or "concept" based on relative path in either wiki layout.
+// PageKind returns "day", "story", "person", or "concept" based on relative path in either wiki layout.
 func PageKind(relPath string) string {
 	norm := filepath.ToSlash(relPath)
 	parts := strings.Split(norm, "/")
 	if len(parts) > 0 && parts[0] == "days" {
 		return "day"
+	}
+	if len(parts) > 0 && parts[0] == "stories" {
+		return "story"
 	}
 	if len(parts) > 0 && parts[0] == "characters" {
 		return "person"
@@ -285,6 +352,13 @@ func ParsePage(raw string, relPath string) Page {
 		shortName = fm.ShortName
 	}
 
+	storyDate := ""
+	var storyStrength *float64
+	if kind == "story" {
+		storyDate = fm.Date
+		storyStrength = fm.Strength
+	}
+
 	// Preserve existing fallback when raw has no frontmatter name but place_id is set on a different basename.
 	// Note: kazusa-ref uses path.basename(relative, ".md") strictly as page.id.
 	return Page{
@@ -307,6 +381,9 @@ func ParsePage(raw string, relPath string) Page {
 		Frontmatter:   fm,
 		Seen:          fm.Seen,
 		Touched:       fm.Touched,
+		Said:          SaidIn(fm.Said),
+		Date:          storyDate,
+		Strength:      storyStrength,
 		Links:         allLinks,
 		LinksAt: TieredLinks{
 			Heard: summaryLinks,
@@ -421,6 +498,17 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 			}
 		case "touched":
 			fm.Touched = parseTextsNode(valNode)
+		case "said":
+			fm.Said = parseTextsNode(valNode)
+		case "date":
+			if s, ok := scalarString(valNode); ok {
+				fm.Date = s
+			}
+		case "strength":
+			var f float64
+			if err := valNode.Decode(&f); err == nil && f >= 0 && f <= 100 {
+				fm.Strength = &f
+			}
 		case "everyone":
 			if s, ok := scalarString(valNode); ok {
 				if lvl, ok := LevelOf(s); ok {

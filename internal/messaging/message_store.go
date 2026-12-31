@@ -820,6 +820,26 @@ func (s *MessageStore) LastSequence() int64 {
 	return n
 }
 
+// Since returns the next `limit` messages accepted after `sequence`, oldest first.
+func (s *MessageStore) Since(sequence int64, limit int) []MessageDelivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 {
+		return nil
+	}
+	rows, err := s.db.Query(
+		`SELECT m.id, m.sequence, m.sender, m.sender_name, c.chat_id, m.timestamp, m.settled, m.body
+		 FROM messages m JOIN chats c ON c.n = m.chat
+		 WHERE m.sequence > ? ORDER BY m.sequence, m.id LIMIT ?`,
+		sequence, limit,
+	)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	return scanDeliveries(rows)
+}
+
 func (s *MessageStore) Unsettled() []MessageDelivery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1296,6 +1316,61 @@ func (s *MessageStore) LastName(sender string) (string, bool) {
 	return name, true
 }
 
+// VisitorNamed returns the visitor (`guest:<id>`) who wrote to `participant` under `name` last,
+// or whose id matches `name`, with the name they last used.
+func (s *MessageStore) VisitorNamed(participant, name string) (memory.Speaker, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`WITH RECURSIVE visitor(id) AS (
+			SELECT min(sender) FROM messages
+				WHERE sender >= 'guest:' AND sender < 'guest;'
+			UNION ALL
+			SELECT (SELECT min(sender) FROM messages
+				WHERE sender > visitor.id AND sender < 'guest;')
+			FROM visitor WHERE visitor.id IS NOT NULL)
+		 SELECT m.sender AS id, m.sender_name AS name
+		 FROM visitor JOIN messages m ON m.n = (
+			SELECT n FROM messages WHERE sender = visitor.id
+			ORDER BY timestamp DESC LIMIT 1)
+		 WHERE m.sender = ?1
+			OR (m.sender_name = ?1 COLLATE NOCASE AND ?1 NOT LIKE 'guest:%')`,
+		name,
+	)
+	if err != nil {
+		return memory.Speaker{}, false
+	}
+	var candidates []memory.Speaker
+	for rows.Next() {
+		var sp memory.Speaker
+		if err := rows.Scan(&sp.ID, &sp.Name); err == nil {
+			candidates = append(candidates, sp)
+		}
+	}
+	rows.Close()
+
+	var best memory.Speaker
+	bestN := int64(-1)
+	for _, v := range candidates {
+		var n int64
+		err := s.db.QueryRow(
+			`SELECT m.n FROM messages m CROSS JOIN received r
+			 WHERE m.sender = ?1 AND r.participant = ?2 AND r.chat = m.chat
+				AND r.sequence = m.sequence AND r.n = m.n
+			 ORDER BY m.timestamp DESC LIMIT 1`,
+			v.ID, participant,
+		).Scan(&n)
+		if err == nil && n > bestN {
+			bestN = n
+			best = v
+		}
+	}
+	if bestN < 0 {
+		return memory.Speaker{}, false
+	}
+	return best, true
+}
+
 func (s *MessageStore) Together(one, other, chatID string, since int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1612,20 +1687,74 @@ func (s *MessageStore) ChunkHolding(chatID string, sequence int64, includeOpen b
 	if !ok {
 		return nil, false
 	}
-	openInt := 0
 	if includeOpen {
-		openInt = 1
+		c, err := scanChunkRow(s.db.QueryRow(
+			`SELECT `+chunkSelectCols+` FROM chunks k JOIN chats c ON c.n = k.chat
+			 WHERE k.chat = ?1 AND k.closed IS NULL AND k.last_sequence >= ?2 AND k.first_sequence <= ?2
+			 ORDER BY k.last_sequence DESC LIMIT 1`,
+			chat, sequence,
+		))
+		if err == nil {
+			return &c, true
+		}
 	}
 	c, err := scanChunkRow(s.db.QueryRow(
 		`SELECT `+chunkSelectCols+` FROM chunks k JOIN chats c ON c.n = k.chat
-		 WHERE k.chat = ?1 AND (k.closed IS NOT NULL OR ?2 = 1) AND k.last_sequence >= ?3 AND k.first_sequence <= ?3
+		 WHERE k.chat = ?1 AND k.closed IS NOT NULL AND k.last_sequence >= ?2 AND k.first_sequence <= ?2
 		 ORDER BY k.last_sequence DESC LIMIT 1`,
-		chat, openInt, sequence,
+		chat, sequence,
 	))
 	if err != nil {
 		return nil, false
 	}
 	return &c, true
+}
+
+// ChunksOver returns every chunk covering any part of [from, to] in chatID, including the open chunk.
+func (s *MessageStore) ChunksOver(chatID string, from, to int64) []Chunk {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	chat, ok := s.chatNumber(s.db, chatID)
+	if !ok {
+		return nil
+	}
+	var out []Chunk
+	closedRows, err := s.db.Query(
+		`SELECT `+chunkSelectCols+` FROM chunks k JOIN chats c ON c.n = k.chat
+		 WHERE k.chat = ?1 AND k.closed IS NOT NULL
+			AND k.last_sequence BETWEEN ?2 AND ifnull(
+				(SELECT max(last_sequence) FROM (
+					SELECT last_sequence FROM chunks
+					WHERE chat = ?1 AND closed IS NOT NULL AND last_sequence >= ?3
+					ORDER BY last_sequence LIMIT ?4)),
+				?3)
+			AND k.first_sequence <= ?3
+		 ORDER BY k.last_sequence`,
+		chat, from, to, ChunkOverlap+1,
+	)
+	if err == nil {
+		for closedRows.Next() {
+			if c, err := scanChunkRow(closedRows); err == nil {
+				out = append(out, c)
+			}
+		}
+		closedRows.Close()
+	}
+	openRows, err := s.db.Query(
+		`SELECT `+chunkSelectCols+` FROM chunks k JOIN chats c ON c.n = k.chat
+		 WHERE k.chat = ?1 AND k.closed IS NULL
+			AND k.last_sequence >= ?2 AND k.first_sequence <= ?3`,
+		chat, from, to,
+	)
+	if err == nil {
+		for openRows.Next() {
+			if c, err := scanChunkRow(openRows); err == nil {
+				out = append(out, c)
+			}
+		}
+		openRows.Close()
+	}
+	return out
 }
 
 const halfHeardSQL = `2 * (SELECT count(*) FROM received r

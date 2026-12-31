@@ -128,11 +128,14 @@ func AuthoredPage(raw string) (string, bool) {
 	section := ""
 	dropping := false
 	inFront := false
+	inChats := false
 	for i, line := range strings.Split(norm, "\n") {
 		if line == "---" && (i == 0 || inFront) {
 			inFront = i == 0
 		}
-		if inFront && strings.HasPrefix(line, "seen:") {
+		inChats = inFront && (strings.HasPrefix(line, "seen:") || strings.HasPrefix(line, "said:") ||
+			(inChats && (line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || line == "-" || strings.HasPrefix(line, "- "))))
+		if inChats {
 			continue
 		}
 		if hm := reHeading2.FindStringSubmatch(line); len(hm) == 2 {

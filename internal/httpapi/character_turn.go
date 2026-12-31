@@ -370,29 +370,6 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			},
 		},
 		{
-			Name:        "reflect",
-			Description: "Update your personal view, feelings, or reflection about someone or yourself.",
-			Parameters: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"about":         map[string]any{"type": "string"},
-					"view":          map[string]any{"type": "string"},
-					"add":           map[string]any{"type": "string"},
-					"replace":       map[string]any{"type": "string"},
-					"with":          map[string]any{"type": "string"},
-					"summary":       map[string]any{"type": "string"},
-					"relation":      map[string]any{"type": "string"},
-					"openThreads":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"theyThinkOfMe": map[string]any{"type": "string"},
-					"goals":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"dream":         map[string]any{"type": "string"},
-					"states":        map[string]any{"type": "object"},
-					"new":           map[string]any{"type": "boolean"},
-				},
-				"required": []string{"about"},
-			},
-		},
-		{
 			Name:        "skills_read",
 			Description: "Read a skill guide by its exact name (e.g. fight-play, world-building, world-update).",
 			Parameters: map[string]any{
@@ -1533,11 +1510,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			} else if !validCertainty[certainty] {
 				toolErr = fmt.Errorf("certainty must be one of: sure, think so, suspect, doubt it")
 			} else {
-				sleepSvc := s.ensureSleepService()
 				dayStr := time.UnixMilli(tsMS).UTC().Format("2006-01-02")
-				if nd, ok := sleepSvc.Day(charID); ok && nd != "" {
-					dayStr = nd
-				}
 				if ws := s.safeWorkspaceDir(charID); ws != "" {
 					if strings.EqualFold(about, "me") || strings.EqualFold(about, "myself") {
 						onDate, _ := args["on"].(string)
@@ -1549,115 +1522,68 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							toolErr = fmt.Errorf("on must be YYYY-MM-DD")
 							break
 						}
-						_ = sleepSvc.Write(charID, filepath.Join(ws, "MEMORY.md"), func(cur string, _ bool) string {
+						_ = s.writeOwn(charID, filepath.Join(ws, "MEMORY.md"), func(cur string, _ bool) string {
 							return memory.WithPlan(cur, onDate, note)
-						}, "", false)
+						})
 						outStr = "Noted in your plans."
 					} else {
 						wm := s.buildWorldModelFromWiki()
-						slug, _ := wm.Resolve(about)
-						wikiKind := memory.WikiKindConcept
-						displayName := about
-						if slug != "" {
-							if pg, ok := wm.Pages[slug]; ok {
-								if pg.Kind == "person" {
-									wikiKind = memory.WikiKindPerson
-								}
-								if pg.Name != "" {
-									displayName = pg.Name
-								}
-							}
-						} else {
-							slug = sanitizeNoteSlug(about)
-						}
-						// Resolve speaker in `told by <name>` / `overheard <name>` via `wm.Resolve` (`memory/register.ts`).
+						// Resolve speaker in `told by <name>` / `overheard <name>` via world or visitor (`memory/register.ts`).
 						for _, pfx := range []string{"told by ", "overheard "} {
 							if strings.HasPrefix(strings.ToLower(source), pfx) {
 								rest := strings.TrimSpace(source[len(pfx):])
+								teller := ""
 								if spkSlug, ok := wm.Resolve(rest); ok && spkSlug != "" {
-									source = pfx + spkSlug
+									teller = spkSlug
+								} else if s.msgSvc != nil {
+									if sp, ok := s.msgSvc.VisitorNamed(charID, strings.TrimSpace(strings.ReplaceAll(rest, "`", ""))); ok {
+										teller = sp.Name
+									}
 								}
+								if teller == "" {
+									toolErr = fmt.Errorf("You don't know anyone called %s.", rest)
+									break
+								}
+								source = pfx + teller
 								break
 							}
 						}
-						// Match memory/register.ts:1200: use ReadSource so person pages go to `entities/characters/<slug>.md` (never `people/`).
-						wikiPersonal := filepath.Join(ws, "wiki")
-						src := memory.ReadSource(wikiPersonal, slug, wikiKind)
-						if !src.Exists && wikiKind == memory.WikiKindConcept {
-							if alt := memory.ReadSource(wikiPersonal, slug, memory.WikiKindPerson); alt.Exists {
-								src = alt
-							}
+						if toolErr != nil {
+							break
 						}
-						// Match memory/register.ts `Similar`/`new` guard: refuse creating a duplicate page
-						// on an unknown subject when similar pages already exist unless `new: true`.
-						_, inWorld := wm.Pages[slug]
+						sub := s.subjectOf(charID, about)
 						allowNew, _ := args["new"].(bool)
-						if !inWorld && !src.Exists && !allowNew {
-							if mi := s.ensureFullMemoryIndex(); mi != nil {
-								qLow := strings.ToLower(about)
-								var sims []string
-								seenSim := map[string]bool{}
-								checkSim := func(pid, pname string) {
-									if len(sims) >= 5 || seenSim[pid] {
-										return
-									}
-									if strings.Contains(strings.ToLower(pid), qLow) || strings.Contains(strings.ToLower(pname), qLow) || (pname != "" && strings.Contains(qLow, strings.ToLower(pname))) {
-										seenSim[pid] = true
-										sims = append(sims, fmt.Sprintf("%s (`%s`)", pname, pid))
-									}
-								}
-								for pid, p := range mi.Personal(charID) {
-									checkSim(pid, p.Name)
-								}
-								for pid, p := range mi.World().Pages {
-									checkSim(pid, p.Name)
-								}
-								if len(sims) > 0 {
-									outStr = fmt.Sprintf("No page named %q yet. Similar pages: %s. Use one of those IDs or pass `new: true` to create a new page.", about, strings.Join(sims, ", "))
-									break
-								}
-							}
+						if msg, blocked := s.knownOrNew(charID, sub, about, allowNew); blocked {
+							outStr = msg
+							break
 						}
-						p := filepath.Join(wikiPersonal, src.Path)
+						wikiPersonal := filepath.Join(ws, "wiki")
+						src := memory.ReadSource(wikiPersonal, sub.ID, sub.Kind)
+						p := filepath.Join(wikiPersonal, filepath.FromSlash(src.Path))
 						var finalRaw string
-						if err := sleepSvc.Write(charID, p, func(cur string, exists bool) string {
+						if err := s.writeOwn(charID, p, func(cur string, exists bool) string {
 							base := cur
 							if !exists || strings.TrimSpace(base) == "" {
-								base = memory.NewPage(displayName, source)
+								base = memory.NewPage(sub.Name, source, sub.PersonID)
 							}
 							finalRaw = memory.WithNote(base, memory.NewNote{
 								Date: dayStr, Source: source, Certainty: certainty, Text: note,
 							})
 							return finalRaw
-						}, slug, true); err == nil && s.memIndex != nil && finalRaw != "" {
+						}); err == nil && s.memIndex != nil && finalRaw != "" {
 							pg := markdown.ParsePage(finalRaw, src.Path)
 							if pg.ID == "" {
-								pg.ID = slug
+								pg.ID = sub.ID
 							}
 							_ = s.memIndex.UpsertPage("agent:"+charID, pg)
 						}
-						s.recordFamiliarityUse(charID, []string{slug}, tsMS)
-						s.embedPendingMemoriesAsync()
-						outStr = "Noted, about " + displayName + "."
+						s.recordFamiliarityUse(charID, []string{sub.ID}, tsMS)
+						go s.embedPendingMemoriesAsync()
+						outStr = "Noted, about " + sub.Name + "."
 					}
 				} else {
 					outStr = "Noted, about " + about + "."
 				}
-			}
-		case "reflect":
-			var ref memory.SleepReflection
-			if b, err := json.Marshal(args); err == nil {
-				_ = json.Unmarshal(b, &ref)
-			}
-			if _, hasWith := args["with"]; hasWith {
-				ref.HasWith = true
-			}
-			sleepSvc := s.ensureSleepService()
-			resText, rerr := sleepSvc.Reflect(charID, ref)
-			if rerr != nil {
-				toolErr = rerr
-			} else {
-				outStr = resText
 			}
 		case "skills_read":
 			skName, _ := args["name"].(string)

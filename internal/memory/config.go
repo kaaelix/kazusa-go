@@ -1,18 +1,8 @@
 package memory
 
 import (
-	"errors"
 	"fmt"
 )
-
-// SleepConfig configures bedtime consolidation.
-type SleepConfig struct {
-	Enabled      bool     `json:"enabled" yaml:"enabled"`
-	Categories   []string `json:"categories" yaml:"categories"`
-	MinMinutes   int      `json:"minMinutes" yaml:"minMinutes"`
-	EveryMinutes int      `json:"everyMinutes" yaml:"everyMinutes"`
-	NotesPerPage int      `json:"notesPerPage" yaml:"notesPerPage"`
-}
 
 // EmbeddingConfig configures an OpenAI-compatible embedding endpoint.
 type EmbeddingConfig struct {
@@ -28,7 +18,7 @@ type MemoryConfig struct {
 	RosterLimit int               `json:"rosterLimit" yaml:"rosterLimit"`
 	Familiarity FamiliarityConfig `json:"familiarity" yaml:"familiarity"`
 	Anchors     map[string]string `json:"anchors,omitempty" yaml:"anchors,omitempty"` // deprecated, ignored
-	Sleep       SleepConfig       `json:"sleep" yaml:"sleep"`
+	Sleep       any               `json:"sleep,omitempty" yaml:"sleep,omitempty"`     // deprecated: characters look back by day now (`stories/look.ts`)
 	Embedding   EmbeddingConfig   `json:"embedding" yaml:"embedding"`
 }
 
@@ -41,13 +31,6 @@ func DefaultMemoryConfig() MemoryConfig {
 			Decay:        0.5,
 			RecentKeep:   4,
 			EpisodeHours: 24,
-		},
-		Sleep: SleepConfig{
-			Enabled:      true,
-			Categories:   []string{"sleeping"},
-			MinMinutes:   180,
-			EveryMinutes: 720,
-			NotesPerPage: 30,
 		},
 		Embedding: EmbeddingConfig{
 			BaseURL:  "https://openrouter.ai/api/v1",
@@ -80,15 +63,6 @@ func (c MemoryConfig) Validate() error {
 		default:
 			return fmt.Errorf("memory.anchors[%q] invalid depth %q", k, v)
 		}
-	}
-	if c.Sleep.MinMinutes < 0 {
-		return errors.New("memory.sleep.minMinutes must be >= 0")
-	}
-	if c.Sleep.EveryMinutes < 0 {
-		return errors.New("memory.sleep.everyMinutes must be >= 0")
-	}
-	if c.Sleep.NotesPerPage < 1 {
-		return errors.New("memory.sleep.notesPerPage must be >= 1")
 	}
 	return nil
 }

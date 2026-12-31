@@ -5,8 +5,8 @@ Go backend for [Kazusa](https://github.com/f1yingbanana/kazusa) without Node.js 
 ## Upstream Sync
 
 - **Upstream version:** `@openrp-ai/kazusa` `0.1.0`
-- **Synced to commit:** [`8c9d2cf`](https://github.com/f1yingbanana/kazusa/commit/8c9d2cf775463fd3d8c4179ea28784ffd62ef762) (2026-12-30, `#287`)
-- **Included latest PRs:** `#272` (brain trace closing classification & run status), `#273` (voice moment timeout cleanup), `#276` (clearer `left-chat` text), `#279` (`defaultStartDate` & stable journal `id`), `#280` (background pacing & `simulation` settings), `#282` (minor characters move on after activity ends), `#283` (`POST /kazusa/player/activity` & up-close companion activity descriptions), `#285` (drawn stickers for Discord), `#286` (interrupted `speak` reports who turned away or left), `#287` (`explained` AI-review link on world updates & world-update check)
+- **Synced to commit:** [`82c22ec`](https://github.com/f1yingbanana/kazusa/commit/82c22ec9e09149982c01493f8d4e1f60f9c92a2c) (2026-12-31, `#275`)
+- **Included latest PRs:** `#272` (brain trace closing classification & run status), `#273` (voice moment timeout cleanup), `#275` (stories & lessons replace bedtime `reflect`/`sleep`), `#276` (clearer `left-chat` text), `#279` (`defaultStartDate` & stable journal `id`), `#280` (background pacing & `simulation` settings), `#282` (minor characters move on after activity ends), `#283` (`POST /kazusa/player/activity` & up-close companion activity descriptions), `#285` (drawn stickers for Discord), `#286` (interrupted `speak` reports who turned away or left), `#287` (`explained` AI-review link on world updates & world-update check), `#288` (indexed `since`/`chunksOver`/`visitorNamed` & `PageLink.said`), `#289` (story wiki pages, `OwnLife`, lessons, story activation & recall), `#290` (background `stories` look-back & `story-judgment`/`story-memory` skills)
 - **Excluded:** Kazusa Cloud (`world/publish`) and OpenClaw-specific shims
 
 ## Linux / macOS
@@ -72,6 +72,16 @@ npm run start
 ```
 
 Open `http://127.0.0.1:3000`.
+
+### In-App Updates (`Settings -> Updates`)
+
+To run both the Go backend and upstream `apps/web` under one supervisor so **Settings -> Updates** updates the frontend from `f1yingbanana/kazusa` and the Go backend from `kaaelix/kazusa-go` without modifying `apps/web`:
+
+```sh
+KAZUSA_WEB_DIR=/path/to/kazusa node scripts/supervise.mjs
+```
+
+Requires a clean (non-shallow) git clone of `f1yingbanana/kazusa`.
 
 ## Minimum Specs
 

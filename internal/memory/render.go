@@ -16,6 +16,8 @@ const (
 	MoreWordsMin     = 12
 	MaxPassages      = 3
 	MaxFocusNotes    = 3
+	MaxStories       = 2
+	MaxWholeStories  = 1
 	RecallEntryWords = 120
 	PassageFloor     = 0.45
 )
@@ -34,6 +36,7 @@ type RenderOptions struct {
 	Estimate  func(text string) int
 	NameOf    func(id string) string
 	Focus     *Focus
+	Whole     map[string]bool
 	More      func(entity RenderEntityInput, words int) string
 }
 
@@ -53,6 +56,7 @@ type RenderEntityInput struct {
 	History   []markdown.HistoryLine
 	Reached   []string
 	Passages  []ScoredPassage
+	Recalled  *float64
 }
 
 // ScoredPassage represents a retrieved wiki passage with its relevance score.
@@ -86,10 +90,21 @@ func shortRenderDate(date string) string {
 	return fmt.Sprintf("%s %d", renderMonths[m-1], d)
 }
 
+// ShortDate formats `YYYY-MM-DD` as `Nov 22`.
+func ShortDate(date string) string {
+	return shortRenderDate(date)
+}
+
 func entityLabel(e RenderEntityInput) string {
 	p := e.Personal
 	if p == nil {
 		p = e.World
+	}
+	if p != nil && p.Kind == "story" {
+		if p.Date != "" {
+			return fmt.Sprintf("%s (%s)", p.Name, shortRenderDate(p.Date))
+		}
+		return p.Name
 	}
 	name := ""
 	id := e.ID
@@ -104,6 +119,17 @@ func entityLabel(e RenderEntityInput) string {
 		id = e.World.Frontmatter.PersonID
 	}
 	return fmt.Sprintf("%s `%s`", name, id)
+}
+
+func paragraphsIn(page *markdown.Page, text string) (string, []string) {
+	if page == nil || page.Kind != "story" {
+		return text, nil
+	}
+	ps := markdown.ParagraphsOf(text)
+	if len(ps) == 0 {
+		return "", nil
+	}
+	return ps[0], ps[1:]
 }
 
 func nameOrID(nameOf func(string) string, id string) string {
@@ -312,9 +338,16 @@ func RenderEntity(e RenderEntityInput, nameOf func(string) string, shown map[str
 	}
 	if own != nil {
 		for _, sec := range own.Sections {
-			line := sec.Title + ": " + flat(sec.Text)
+			first, rest := paragraphsIn(own, sec.Text)
+			line := sec.Title + ": " + flat(first)
 			if keep(line) {
 				lines = append(lines, line)
+			}
+			for _, r := range rest {
+				fr := flat(r)
+				if keep(fr) {
+					lines = append(lines, fr)
+				}
 			}
 		}
 	}
@@ -392,7 +425,11 @@ func EntityParts(e RenderEntityInput, nameOf func(string) string) []EntityPart {
 	}
 	if own != nil {
 		for _, sec := range own.Sections {
-			parts = append(parts, EntityPart{Kind: "section", Text: sec.Title + ": " + flat(sec.Text)})
+			first, rest := paragraphsIn(own, sec.Text)
+			parts = append(parts, EntityPart{Kind: "section", Text: sec.Title + ": " + flat(first)})
+			for _, r := range rest {
+				parts = append(parts, EntityPart{Kind: "account", Text: flat(r)})
+			}
 		}
 	}
 	return parts
@@ -458,6 +495,14 @@ func InFocus(e RenderEntityInput, nameOf func(string) string, f Focus) map[strin
 		}
 		return out
 	}
+	if e.Personal != nil && e.Personal.Kind == "story" && (front || (e.Recalled != nil && *e.Recalled >= PassageFloor)) {
+		for _, p := range parts {
+			if p.Kind != "account" && (p.Kind != "section" || strings.HasPrefix(p.Text, markdown.SectionLinked+":")) {
+				out[p.Text] = true
+			}
+		}
+		return out
+	}
 	var reachedNotes []EntityPart
 	for _, p := range parts {
 		if p.Kind == "note" && isPartReached(p, e, nameOf) {
@@ -476,7 +521,11 @@ func InFocus(e RenderEntityInput, nameOf func(string) string, f Focus) map[strin
 		if p.Kind == "name" ||
 			noteSet[p.Text] ||
 			(p.Kind == "thread" && isPartReached(p, e, nameOf)) ||
-			(front && (p.Kind == "summary" || p.Kind == "thread" || p.Kind == "guess")) {
+			(front && (p.Kind == "summary" ||
+				(p.Kind == "section" && strings.HasPrefix(p.Text, markdown.SectionLately+":")) ||
+				(p.Kind == "section" && strings.HasPrefix(p.Text, SectionLearned+":")) ||
+				p.Kind == "thread" ||
+				p.Kind == "guess")) {
 			out[p.Text] = true
 		}
 	}
@@ -509,6 +558,8 @@ func RenderOnYourMind(entities []RenderEntityInput, opts RenderOptions) (text st
 	passagesLeft := MaxPassages
 	recentDayLeft := 1
 	olderDayLeft := 1
+	storiesLeft := MaxStories
+	wholeLeft := MaxWholeStories
 	for _, e := range entities {
 		if opts.Focus != nil && e.Personal != nil && e.Personal.Kind == "day" {
 			if IsRecentDay(e, *opts.Focus) {
@@ -523,13 +574,17 @@ func RenderOnYourMind(entities []RenderEntityInput, opts RenderOptions) (text st
 				olderDayLeft--
 			}
 		}
+		isStory := e.Personal != nil && e.Personal.Kind == "story"
+		if opts.Focus != nil && isStory && storiesLeft <= 0 {
+			continue
+		}
 		var shown map[string]bool
 		if opts.Focus != nil {
 			shown = InFocus(e, opts.NameOf, *opts.Focus)
 		}
 		rendered := RenderEntity(e, opts.NameOf, shown)
 		passage := ""
-		if shown != nil && passagesLeft > 0 && (e.Personal == nil || e.Personal.Kind != "day") {
+		if shown != nil && passagesLeft > 0 && !isStory && (e.Personal == nil || e.Personal.Kind != "day") {
 			for _, cand := range e.Passages {
 				if cand.Score < PassageFloor {
 					continue
@@ -543,6 +598,28 @@ func RenderOnYourMind(entities []RenderEntityInput, opts RenderOptions) (text st
 		}
 		if shown != nil && len(shown) <= 1 && passage == "" {
 			continue
+		}
+		mentioned := false
+		for _, sig := range e.Signals {
+			if sig == SigMention {
+				mentioned = true
+				break
+			}
+		}
+		if shown != nil && isStory && wholeLeft > 0 && (opts.Whole[e.ID] || mentioned) {
+			whole := RenderEntity(e, opts.NameOf, nil)
+			cost := opts.Estimate(whole)
+			if len(parts) > 0 {
+				cost += opts.Estimate("\n")
+			}
+			if cost <= remaining {
+				parts = append(parts, whole)
+				ids = append(ids, e.ID)
+				remaining -= cost
+				storiesLeft--
+				wholeLeft--
+				continue
+			}
 		}
 		entry := rendered
 		if passage != "" {
@@ -573,6 +650,9 @@ func RenderOnYourMind(entities []RenderEntityInput, opts RenderOptions) (text st
 		if passage != "" {
 			passagesLeft--
 		}
+		if isStory {
+			storiesLeft--
+		}
 	}
 	return strings.Join(parts, "\n"), ids
 }
@@ -581,7 +661,11 @@ func RenderOnYourMind(entities []RenderEntityInput, opts RenderOptions) (text st
 func RenderRoster(pages []markdown.Page, limit int, worldName func(id string) string, scores map[string]float64, exclude map[string]bool) string {
 	var people []markdown.Page
 	for _, p := range pages {
-		if p.Kind != "person" || exclude[p.ID] {
+		personKey := p.Frontmatter.PersonID
+		if personKey == "" {
+			personKey = p.ID
+		}
+		if p.Kind != "person" || strings.HasPrefix(personKey, "guest:") || exclude[p.ID] {
 			continue
 		}
 		if p.Frontmatter.PersonID != "" && exclude[p.Frontmatter.PersonID] {
@@ -627,14 +711,14 @@ func RenderRoster(pages []markdown.Page, limit int, worldName func(id string) st
 }
 
 // RecallEntry mirrors `recallEntry` in kazusa-ref `memory/render.ts`.
-func RecallEntry(e RenderEntityInput, nameOf func(string) string, query string, more func(words int) string) string {
+func RecallEntry(e RenderEntityInput, nameOf func(string) string, query string, more func(words int) string, isSought ...bool) string {
 	whole := RenderEntity(e, nameOf, nil)
 	page := e.World
 	if page == nil {
 		page = e.Personal
 	}
 	asked := strings.ToLower(query)
-	named := false
+	named := len(isSought) > 0 && isSought[0]
 	names := []string{e.ID}
 	if page != nil {
 		names = append(names, page.Name)

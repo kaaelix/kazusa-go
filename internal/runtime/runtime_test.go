@@ -16,8 +16,8 @@ func TestRuntimeHooksServicesToolsAndRPC(t *testing.T) {
 	if len(AllRPCMethods) != 7 {
 		t.Fatalf("expected 7 RPC methods, got %d", len(AllRPCMethods))
 	}
-	if len(AllPluginTools) != 21 {
-		t.Fatalf("expected 21 plugin tools, got %d", len(AllPluginTools))
+	if len(AllPluginTools) != 19 {
+		t.Fatalf("expected 19 plugin tools, got %d", len(AllPluginTools))
 	}
 
 	var order []string
@@ -39,8 +39,8 @@ func TestRuntimeHooksServicesToolsAndRPC(t *testing.T) {
 			return `{"simTime":123}`, nil
 		},
 	})
-	if len(rt.Tools().Names()) != 21 {
-		t.Fatalf("expected 21 registered tools, got %d", len(rt.Tools().Names()))
+	if len(rt.Tools().Names()) != 19 {
+		t.Fatalf("expected 19 registered tools, got %d", len(rt.Tools().Names()))
 	}
 
 	out, err := rt.Tools().Execute(context.Background(), rt.Bus, ToolContext{AgentID: "arona"}, "clock_now", "{}")

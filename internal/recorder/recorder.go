@@ -28,10 +28,7 @@ type PromptRecord struct {
 }
 
 // PurposeOf mirrors `purposeOf` in kazusa-ref `recorder/register.ts`.
-func PurposeOf(sessionKeys []string, night bool) string {
-	if night {
-		return "night"
-	}
+func PurposeOf(sessionKeys []string) string {
 	for _, key := range sessionKeys {
 		if len(key) > 0 && containsSubstr(key, ":chat:") {
 			return "chat"

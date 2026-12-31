@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 )
 
@@ -985,6 +986,13 @@ func (m *Service) LastName(id string) (string, bool) {
 		return "", false
 	}
 	return m.deps.Store.LastName(id)
+}
+
+func (m *Service) VisitorNamed(agentID, name string) (memory.Speaker, bool) {
+	if m.deps.Store == nil {
+		return memory.Speaker{}, false
+	}
+	return m.deps.Store.VisitorNamed(agentID, name)
 }
 
 func (m *Service) EverMet(id string) []string {

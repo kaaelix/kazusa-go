@@ -31,12 +31,13 @@ func WriteStart(workspace string, before map[string]*string) error {
 	}
 	wikiSrc := filepath.Join(workspace, "wiki")
 	diaryDir := filepath.Join(wikiSrc, "days")
+	storiesDir := filepath.Join(wikiSrc, "stories")
 	if info, err := os.Stat(wikiSrc); err == nil && info.IsDir() {
 		if err := filepath.WalkDir(wikiSrc, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if p == diaryDir {
+			if p == diaryDir || p == storiesDir {
 				return filepath.SkipDir
 			}
 			rel, err := filepath.Rel(wikiSrc, p)

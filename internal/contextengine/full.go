@@ -464,11 +464,8 @@ func isWordChar(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
 }
 
-// AddressesThem mirrors `addressesThem` in `context-engine/decision-context.ts`.
-func AddressesThem(text, chatKind string, memberCount int, names []string) bool {
-	if chatKind == "direct" || memberCount <= 2 {
-		return true
-	}
+// NamesThem mirrors `namesThem` in `context-engine/decision-context.ts`.
+func NamesThem(text string, names []string) bool {
 	lower := strings.ToLower(text)
 	lr := []rune(lower)
 	for _, name := range names {
@@ -502,6 +499,14 @@ func AddressesThem(text, chatKind string, memberCount int, names []string) bool 
 		}
 	}
 	return false
+}
+
+// AddressesThem mirrors `addressesThem` in `context-engine/decision-context.ts`.
+func AddressesThem(text, chatKind string, memberCount int, names []string) bool {
+	if chatKind == "direct" || memberCount <= 2 {
+		return true
+	}
+	return NamesThem(text, names)
 }
 
 // SplitCharacterCard splits a World Wiki page into opening `identity` and `## ` sections `soul` (`decision-sources.ts`).

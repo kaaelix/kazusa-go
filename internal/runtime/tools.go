@@ -13,7 +13,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 )
 
-// AllPluginTools lists all 21 plugin tools extracted from kazusa-ref/apps/kazusa/plugins/kazusa/src.
+// AllPluginTools lists all 19 plugin tools extracted from kazusa-ref/apps/kazusa/plugins/kazusa/src.
 var AllPluginTools = []string{
 	"change_state",
 	"character_voice",
@@ -27,9 +27,7 @@ var AllPluginTools = []string{
 	"map_remove_place",
 	"map_rename_place",
 	"map_route",
-	"memory_consolidate",
 	"memory_preview",
-	"memory_restore",
 	"refresh_skills",
 	"set_state",
 	"start_task",
@@ -339,13 +337,11 @@ type ToolDeps struct {
 	DelayTask         ToolHandler
 	Grep              ToolHandler
 	KnowledgeExplain  ToolHandler
-	MapRemovePlace    ToolHandler
-	MapRenamePlace    ToolHandler
-	MapRoute          ToolHandler
-	MemoryConsolidate ToolHandler
-	MemoryPreview     ToolHandler
-	MemoryRestore     ToolHandler
-	RefreshSkills     ToolHandler
+	MapRemovePlace   ToolHandler
+	MapRenamePlace   ToolHandler
+	MapRoute         ToolHandler
+	MemoryPreview    ToolHandler
+	RefreshSkills    ToolHandler
 	SetState          ToolHandler
 	StartTask         ToolHandler
 	WikiLint          ToolHandler
@@ -422,9 +418,7 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"name": str("display name when updating title"),
 	}, nil, true, d.MapRenamePlace)
 	reg("map_route", "Find routes and connected places from a place id.", map[string]any{"from": str("origin place id"), "to": str("destination place id")}, []string{"from"}, true, d.MapRoute)
-	reg("memory_consolidate", "Run sleep memory consolidation for a character.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryConsolidate)
 	reg("memory_preview", "Preview a character's recent stored memories.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryPreview)
-	reg("memory_restore", "Restore a character's last saved memory snapshot.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryRestore)
 	reg("refresh_skills", "Rescan world and character skills from disk.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.RefreshSkills)
 	reg("set_state", "Set a structured stat entry for a character.", map[string]any{
 		"characterId": str("target character id (optional)"),

@@ -37,6 +37,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
+	"github.com/f1yingbanana/kazusa-go/internal/stories"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
 	"github.com/f1yingbanana/kazusa-go/internal/world"
@@ -61,8 +62,12 @@ type Server struct {
 	embedSvc      *memory.EmbeddingModelsService
 	picDescriber  *sentpictures.Describer
 	vecStore      *memory.VectorStore
-	sleepSvc      *memory.SleepService
-	sleepMu       sync.Mutex
+	storiesRunner *stories.Runner
+	storiesMu     sync.Mutex
+	startKeptMu   sync.Mutex
+	startKept     map[string]bool
+	askedMu       sync.Mutex
+	askedUnknown  map[string]map[string]bool
 	perception    *perception.PerceptionEngine
 	decDB         *perception.DecisionDatabase
 	rt            *krt.Runtime
@@ -320,6 +325,9 @@ func (s *Server) milestonesMgr() *milestones.Manager {
 func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messaging.Service) {
 	s.msgStore = ms
 	s.msgSvc = svc
+	if ms != nil {
+		s.ensureStoriesRunner()
+	}
 	if svc != nil {
 		s.initSpeechHooks()
 		go svc.FlushOutbox(context.Background(), s.castRosterMap())

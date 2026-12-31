@@ -12,7 +12,7 @@ var (
 	reDataFile     = regexp.MustCompile(`(?i)\.(?:md|txt|json|jsonl|csv|tsv|ya?ml|toml|sqlite|webp|png|jpe?g|gif|avif|wav|mp3|ogg|opus|flac|m4a|mp4|webm)$`)
 	reSkillsPath   = regexp.MustCompile(`(?i)^(?:shared|workspaces/[^/]+)/(?:\.agents/)?skills/.`)
 	reInstructPath = regexp.MustCompile(`(?i)^workspaces/[^/]+/(?:[^/]+\.md)$`)
-	rePrivatePath  = regexp.MustCompile(`(?i)^workspaces/[^/]+/wiki/days/|^shared/stats\.json$|(?:^|/)openclaw\.json[^/]*$|\.(?:sqlite|db)(?:-\w+)?$`)
+	rePrivatePath  = regexp.MustCompile(`(?i)^workspaces/[^/]+/wiki/(?:days|stories)/|^shared/stats\.json$|(?:^|/)openclaw\.json[^/]*$|\.(?:sqlite|db)(?:-\w+)?$`)
 )
 
 const vectorsSQLitePath = "shared/memory-vectors.sqlite"

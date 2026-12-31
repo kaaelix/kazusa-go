@@ -561,7 +561,7 @@ func TestToolRegistrySchemaValidationRejectsEmptyOrInvalidStartTask(t *testing.T
 	}
 }
 
-func TestSleepReflectStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
+func TestStoriesOwnLifeStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "s.db"))
 	if err != nil {
@@ -572,9 +572,11 @@ func TestSleepReflectStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
 		t.Fatal(err)
 	}
 	wsDir := filepath.Join(dir, "workspaces")
-	_ = os.MkdirAll(filepath.Join(wsDir, "kazusa-kyouyama", "wiki", "people"), 0o755)
+	wikiDir := filepath.Join(dir, "shared", "wiki")
+	_ = os.MkdirAll(filepath.Join(wikiDir, "characters"), 0o755)
+	_ = os.WriteFile(filepath.Join(wikiDir, "characters", "kazusa-kyouyama.md"), []byte("---\nname: Kazusa\n---\n# Kazusa\nLikes sweets.\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(wsDir, "kazusa-kyouyama", "wiki", "characters"), 0o755)
 	_ = os.WriteFile(filepath.Join(wsDir, "kazusa-kyouyama", "MEMORY.md"), []byte("# Memory\n"), 0o644)
-	_ = os.MkdirAll(filepath.Join(dir, "shared"), 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "shared", "stats.json"), []byte(`[
 		{"name":"trust","description":"How much you trust them","on":"pair","kind":"number","changedBy":"reviewed","shown":"self","min":0,"max":10,"initial":5,"bands":[{"name":"low","min":0},{"name":"warm","min":5},{"name":"high","min":8}]},
 		{"name":"mood","description":"Inner poise","on":"character","kind":"choice","changedBy":"reviewed","shown":"self","initial":"calm","values":[{"name":"calm"},{"name":"guarded"}]}
@@ -587,53 +589,44 @@ func TestSleepReflectStatsSpeechReplyAndContextBudgetParity(t *testing.T) {
 		cfg:           config.Config{DataDir: dir},
 		store:         st,
 		world:         w,
+		wikiDir:       wikiDir,
 		workspacesDir: wsDir,
 	}
 
-	// 1. Bedtime SleepService opens a Night, surfaces reviewed states in Aside, reflects to wiki/MEMORY.md + stats, and supports Restore.
-	sleepSvc := srv.ensureSleepService()
-	aside, commit := sleepSvc.PrepareSleepTask("kazusa-kyouyama", now, now+480*60_000, "sleeping", 480)
-	if commit == nil || !strings.Contains(aside, "States you can review tonight") {
-		t.Fatalf("expected bedtime offer with reviewed states, got aside=%q commit=%v", aside, commit != nil)
-	}
-	commit()
-	resMe, err := sleepSvc.Reflect("kazusa-kyouyama", memory.SleepReflection{
-		About:  "me",
-		View:   "Quiet night after baking.",
-		Goals:  []string{"Keep the strawberry cake safe from Yoshimi"},
-		States: map[string]any{"mood": "guarded"},
+	// 1. OwnLife writes stories, lessons, MEMORY.md Lately, and serverStatesReview applies reviewed states.
+	strength := 55.0
+	life := srv.ownLife()
+	life.Keep("kazusa-kyouyama", memory.KeepLook{
+		Lately: "Quiet night after baking.",
+		Stories: []memory.StoryPart{{
+			Title:    "guarded the strawberry cake",
+			What:     "Kept Yoshimi away from the last strawberry cake.",
+			Told:     "I hid the cake box behind the milk cartons before she looked.",
+			Date:     "2026-12-28",
+			Seen:     "2026-12-28",
+			Strength: &strength,
+			Learned:  "Always hide strawberry cake behind the milk.",
+			Said:     []memory.Said{{ChatID: "huddle:h1", From: 1, To: 4}},
+		}},
 	})
-	if err != nil || !strings.Contains(resMe, "mood") {
-		t.Fatalf("expected self reflect + reviewed stat update, got res=%q err=%v", resMe, err)
+	rev := serverStatesReview{s: srv}
+	if txt, err := rev.Text("kazusa-kyouyama", nil); err != nil || !strings.Contains(txt, "mood") {
+		t.Fatalf("expected reviewed states text with mood, got txt=%q err=%v", txt, err)
 	}
-	resDay, err := sleepSvc.Reflect("kazusa-kyouyama", memory.SleepReflection{
-		About:   "today",
-		View:    "Ate cake in peace.",
-		Summary: "Good evening.",
-	})
-	if err != nil || resDay == "" {
-		t.Fatalf("expected day reflection to succeed, got res=%q err=%v", resDay, err)
+	if err := rev.Apply("kazusa-kyouyama", nil, map[string]any{"own": map[string]any{"mood": "guarded"}}); err != nil {
+		t.Fatalf("expected reviewed stat apply to succeed: %v", err)
 	}
-	sleepSvc.RunEnded("kazusa-kyouyama")
-
 	memRaw, _ := os.ReadFile(filepath.Join(wsDir, "kazusa-kyouyama", "MEMORY.md"))
-	if !strings.Contains(string(memRaw), "Quiet night after baking.") || !strings.Contains(string(memRaw), "Keep the strawberry cake safe") {
-		t.Fatalf("expected MEMORY.md updated by reflect, got %q", string(memRaw))
+	if !strings.Contains(string(memRaw), "Quiet night after baking.") || !strings.Contains(string(memRaw), "What I learned") {
+		t.Fatalf("expected MEMORY.md updated with Lately + What I learned, got %q", string(memRaw))
 	}
 	var stRec stats.FullRecord
 	if !st.GetAgentJSON("kazusa-kyouyama", "stats", &stRec) || stRec.Own["mood"].Value != "guarded" {
 		t.Fatalf("expected reviewed stat mood=guarded persisted, got %+v", stRec)
 	}
-	runs := sleepSvc.Runs("kazusa-kyouyama")
-	if len(runs) != 1 {
-		t.Fatalf("expected 1 saved sleep run for undo, got %d", len(runs))
-	}
-	if ok, err := sleepSvc.Restore("kazusa-kyouyama", runs[0].ID); err != nil || !ok {
-		t.Fatalf("expected Restore to succeed, ok=%v err=%v", ok, err)
-	}
-	restoredMem, _ := os.ReadFile(filepath.Join(wsDir, "kazusa-kyouyama", "MEMORY.md"))
-	if strings.Contains(string(restoredMem), "Quiet night after baking.") {
-		t.Fatalf("expected MEMORY.md reverted after Restore, got %q", string(restoredMem))
+	storiesInMind := srv.storiesOf("kazusa-kyouyama", now)
+	if len(storiesInMind.Ease) != 1 || len(storiesInMind.Whole) != 1 {
+		t.Fatalf("expected 1 story in mind, got ease=%v whole=%v", storiesInMind.Ease, storiesInMind.Whole)
 	}
 
 	// 2. formatSpeechReply reproduces speechReply + meanwhile + unheard + ended identically to messaging/register.ts.

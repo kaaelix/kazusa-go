@@ -22,12 +22,19 @@ const (
 	MaxSemanticPages = 6
 	RecentMS         = int64(3 * 86_400_000)
 	MaxNewsPages     = 2
+
+	StoryActivationWeight = 0.03
+	StoryCompanyWeight    = 0.03
+	StoryWordsWeight      = 0.05
+	StoryWordsAloneWeight = 0.55
+	StoryWordShare        = 0.4
+	StoryMaxCount         = 4
 )
 
 var (
 	reStimulusLine = regexp.MustCompile(`^\s*-\s*\[[^\]]*\]\s*(?:\([^)]*\))?:?\s*`)
-	reSenderLine   = regexp.MustCompile("(?m)^\\s*-\\s*\\[[^\\]`]*`((?:user:)?[^`]+)`[^\\]]*\\]")
-	reBacktickSlug = regexp.MustCompile("`((?:user:)?[a-z0-9][a-z0-9_-]*)`")
+	reSenderLine   = regexp.MustCompile("(?m)^\\s*-\\s*\\[[^\\]`]*`((?:user:|guest:)?[^`]+)`[^\\]]*\\]")
+	reBacktickSlug = regexp.MustCompile("`((?:user:|guest:)?[a-z0-9][a-z0-9_-]*)`")
 	reEnvelopeChat = regexp.MustCompile(`\]\s*\(([^)]*)\)`)
 	reEnvelopeName = regexp.MustCompile("\\[\\s*([^`\\]]*?)\\s*`")
 	reNonAlnumSp   = regexp.MustCompile(`[^\p{L}\p{N}]+`)
@@ -154,6 +161,7 @@ type FullRetrievalRequest struct {
 	Contact      []string
 	Plans        []string
 	Familiarity  map[string]float64
+	Stories      map[string]float64
 	QueryVector  []float32
 	QueryVectors [][]float32
 	Now          int64
@@ -387,6 +395,71 @@ func MentionsIn(text string, candidates []markdown.Page, mode string) []string {
 	return ids
 }
 
+// Sight mirrors `Sight` in kazusa-ref `memory/retrieve.ts`.
+type Sight struct {
+	KnowledgeOf func(id string) Knowledge
+	Eligible    func(id string) bool
+	Candidates  map[string]markdown.Page
+}
+
+// SightOf mirrors `sightOf` in kazusa-ref `memory/retrieve.ts`.
+func SightOf(mi *MemoryIndex, req FullRetrievalRequest) Sight {
+	world := mi.World()
+	personal := mi.Personal(req.AgentID)
+	contact := map[string]bool{}
+	for _, c := range req.Contact {
+		contact[PageIDOf(c)] = true
+	}
+	knowledgeOf := func(id string) Knowledge {
+		_, hasOwn := personal[id]
+		k := world.Depth(req.AgentID, id, hasOwn)
+		if contact[id] && depthOrder[k.Depth] < 2 {
+			return Knowledge{Depth: DepthFamiliar, Why: "it is right in front of them"}
+		}
+		return k
+	}
+	eligible := func(id string) bool {
+		if id == req.AgentID {
+			return false
+		}
+		if _, hasOwn := personal[id]; hasOwn {
+			return true
+		}
+		_, inW := world.Pages[id]
+		return inW && knowledgeOf(id).Depth != DepthNone
+	}
+	cands := make(map[string]markdown.Page, len(world.Pages)+len(personal))
+	for id, p := range world.Pages {
+		if eligible(id) {
+			cands[id] = p
+		}
+	}
+	for id, p := range personal {
+		if wp, ok := world.Pages[id]; ok {
+			merged := p
+			if merged.ShortName == "" {
+				merged.ShortName = wp.ShortName
+			}
+			aSeen := map[string]bool{}
+			var aliases []string
+			for _, a := range append(append(append([]string{}, p.Aliases...), wp.Aliases...), wp.Name) {
+				if !aSeen[a] {
+					aSeen[a] = true
+					aliases = append(aliases, a)
+				}
+			}
+			merged.Aliases = aliases
+			p = merged
+		}
+		cands[id] = p
+	}
+	return Sight{
+		KnowledgeOf: knowledgeOf,
+		Eligible:    eligible,
+		Candidates:  cands,
+	}
+}
+
 // RetrieveFull mirrors `retrieve` in kazusa-ref `memory/retrieve.ts` using `MemoryIndex`.
 func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput {
 	world := mi.World()
@@ -394,7 +467,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 	scope := PersonalScope(req.AgentID)
 	contact := map[string]bool{}
 	for _, c := range req.Contact {
-		contact[strings.TrimPrefix(c, "user:")] = true
+		contact[PageIDOf(c)] = true
 	}
 	knowledgeOf := func(id string) Knowledge {
 		_, hasOwn := personal[id]
@@ -506,7 +579,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 	var seeds []string
 	seedSet := map[string]bool{}
 	for _, s := range req.Seeds {
-		id := strings.TrimPrefix(s, "user:")
+		id := PageIDOf(s)
 		if _, ok := pageOf(id); ok && eligible(id) && !seedSet[id] {
 			seedSet[id] = true
 			seeds = append(seeds, id)
@@ -531,7 +604,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		addMention(id)
 	}
 	for _, m := range reBacktickSlug.FindAllStringSubmatch(req.Stimulus+"\n"+req.Background, -1) {
-		id := strings.TrimPrefix(m[1], "user:")
+		id := PageIDOf(m[1])
 		if _, ok := pageOf(id); ok && eligible(id) {
 			addMention(id)
 		}
@@ -573,14 +646,73 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		return out
 	}
 
+	isStory := func(id string) bool {
+		p, ok := personal[id]
+		return ok && p.Kind == "story"
+	}
+	hasStories := false
+	for _, p := range personal {
+		if p.Kind == "story" {
+			hasStories = true
+			break
+		}
+	}
+	storyWords := map[string]float64{}
+	storyNear := map[string]float64{}
+	raiseScore := func(m map[string]float64, id string, val float64) {
+		if cur, ok := m[id]; !ok || val > cur {
+			m[id] = val
+		}
+	}
+
 	var kwGroups [][]string
 	for _, q := range concernTexts {
 		rawHits := mi.Search(req.AgentID, q, 200)
-		var hits []SearchHit
+		var found []SearchHit
 		for _, h := range rawHits {
-			if !visible(h) {
-				continue
+			if visible(h) {
+				found = append(found, h)
 			}
+		}
+		var storyHits []SearchHit
+		if hasStories {
+			for _, h := range mi.SearchStories(req.AgentID, q, 200, true) {
+				if visible(h) {
+					storyHits = append(storyHits, h)
+				}
+			}
+		}
+		topAll := 0.0
+		if len(found) > 0 && found[0].Score > topAll {
+			topAll = found[0].Score
+		}
+		if len(storyHits) > 0 && storyHits[0].Score > topAll {
+			topAll = storyHits[0].Score
+		}
+		asked := float64(len(SearchWords(q)))
+		if len(storyHits) > 0 && topAll > 0 {
+			var told []SearchHit
+			toldSeen := map[string]bool{}
+			var toldIDs []string
+			for _, h := range storyHits {
+				if h.Score >= topAll*KeywordFloor {
+					told = append(told, h)
+					if !toldSeen[h.PageID] {
+						toldSeen[h.PageID] = true
+						toldIDs = append(toldIDs, h.PageID)
+					}
+				}
+			}
+			shared := mi.WordsMatched(req.AgentID, q, toldIDs)
+			needed := math.Min(asked, math.Max(float64(MinKeywordWords), asked*StoryWordShare))
+			for _, h := range told {
+				if float64(shared[h.PageID]) >= needed {
+					raiseScore(storyWords, h.PageID, h.Score/topAll)
+				}
+			}
+		}
+		var hits []SearchHit
+		for _, h := range found {
 			if h.Scope == scope {
 				h.Score *= PersonalBoost
 			}
@@ -600,7 +732,6 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			}
 		}
 		wm := mi.WordsMatched(req.AgentID, q, ids)
-		asked := float64(len(SearchWords(q)))
 		var kept []string
 		keptSet := map[string]bool{}
 		for _, id := range ids {
@@ -636,6 +767,13 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 	}
 	var semGroups [][]string
 	for _, vec := range vectors {
+		if hasStories {
+			for _, h := range mi.NearestStories(req.AgentID, vec, 200, true) {
+				if visible(h) {
+					raiseScore(storyNear, h.PageID, h.Score)
+				}
+			}
+		}
 		var ids []string
 		seen := map[string]bool{}
 		for _, h := range mi.Nearest(req.AgentID, vec, 200) {
@@ -696,8 +834,8 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		}
 		unansSet := make(map[string]bool, len(req.Unanswered))
 		for _, u := range req.Unanswered {
-			if u != "" {
-				unansSet[u] = true
+			if id := PageIDOf(u); id != "" {
+				unansSet[id] = true
 			}
 		}
 		cutoffDay := ""
@@ -825,7 +963,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 				}
 			}
 			for _, target := range links {
-				if target == "" || target == srcID || !eligible(target) {
+				if target == "" || target == srcID || isStory(target) || !eligible(target) {
 					continue
 				}
 				if _, ok := pageOf(target); ok {
@@ -835,7 +973,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		}
 		// Reverse personal backlinks: personal pages that link to one of the direct cues.
 		for pid, op := range personal {
-			if cueSet[pid] || !eligible(pid) {
+			if cueSet[pid] || isStory(pid) || !eligible(pid) {
 				continue
 			}
 			for _, lk := range op.Links {
@@ -856,6 +994,83 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			return graphIDs[i] < graphIDs[j]
 		})
 		lists[SigGraph] = graphIDs
+	}
+
+	// 10. Stories signal (`memory/retrieve.ts`): near the moment first, then ease of recall + company.
+	recalled := map[string]float64{}
+	{
+		company := map[string]bool{}
+		for _, id := range seeds {
+			company[id] = true
+		}
+		for _, id := range mentions {
+			company[id] = true
+		}
+		storyIDs := map[string]bool{}
+		for id := range storyWords {
+			storyIDs[id] = true
+		}
+		for id := range storyNear {
+			storyIDs[id] = true
+		}
+		for id := range storyIDs {
+			pg, ok := personal[id]
+			if !ok {
+				continue
+			}
+			words := storyWords[id]
+			var near float64
+			if cos, hasCos := storyNear[id]; hasCos {
+				near = cos + words*StoryWordsWeight
+			} else {
+				near = words * StoryWordsAloneWeight
+			}
+			if near < SemanticFloor {
+				continue
+			}
+			theirs := false
+			for _, ref := range append(append([]string(nil), pg.Touched...), pg.Links...) {
+				resolved := ref
+				if r, ok := world.Resolve(ref); ok {
+					resolved = r
+				}
+				if company[resolved] {
+					theirs = true
+					break
+				}
+			}
+			act := 0.0
+			if req.Stories != nil {
+				act = req.Stories[id]
+			}
+			score := near + act*StoryActivationWeight
+			if theirs {
+				score += StoryCompanyWeight
+			}
+			recalled[id] = score
+		}
+		type storyRank struct {
+			id    string
+			score float64
+		}
+		sr := make([]storyRank, 0, len(recalled))
+		for id, sc := range recalled {
+			sr = append(sr, storyRank{id: id, score: sc})
+		}
+		sort.Slice(sr, func(i, j int) bool {
+			if sr[i].score != sr[j].score {
+				return sr[i].score > sr[j].score
+			}
+			return sr[i].id > sr[j].id
+		})
+		if len(sr) > StoryMaxCount {
+			sr = sr[:StoryMaxCount]
+		}
+		sList := make([]string, len(sr))
+		for i, item := range sr {
+			sList[i] = item.id
+		}
+		lists[SigStory] = sList
 	}
 
 	scores := map[string]float64{}
@@ -934,6 +1149,11 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			}
 			sort.SliceStable(hist, func(i, j int) bool { return hist[i].Date > hist[j].Date })
 		}
+		var recPtr *float64
+		if rVal, ok := recalled[id]; ok {
+			cp := rVal
+			recPtr = &cp
+		}
 		out = append(out, RenderEntityInput{
 			ID:        id,
 			Personal:  ownPtr,
@@ -944,6 +1164,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			History:   hist,
 			Reached:   reachedList,
 			Passages:  passages,
+			Recalled:  recPtr,
 		})
 	}
 	return out

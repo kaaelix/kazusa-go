@@ -168,12 +168,6 @@ type persistedChat struct {
 	PlaceID    string   `json:"placeId,omitempty"`
 }
 
-type sleepRunRecord struct {
-	ID    string `json:"id"`
-	At    int64  `json:"at"`
-	Files []any  `json:"files"`
-}
-
 var chatsMu sync.Mutex
 
 func (s *Server) loadChats() []persistedChat {
@@ -1472,101 +1466,6 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			return findings[i]["page"].(string) < findings[j]["page"].(string)
 		})
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"findings": findings})
-	})
-
-	// ---- real memory/runs & memory/consolidate (`memory/register.ts:1818-1843`) ----
-	mux.HandleFunc("GET /kazusa/memory/runs", func(w http.ResponseWriter, r *http.Request) {
-		agent := strings.TrimSpace(r.URL.Query().Get("agent"))
-		if agent == "" {
-			agent = strings.TrimSpace(r.URL.Query().Get("agentId"))
-		}
-		if agent != "" && s.refuseSystemAgent(w, r, agent) {
-			return
-		}
-		if agent != "" {
-			sleepSvc := s.ensureSleepService()
-			if sruns := sleepSvc.Runs(agent); len(sruns) > 0 {
-				// Match memory/register.ts:1831-1843: `{ runs: [{ id, at, files: [{ path, before, after }] }] }`.
-				formatted := make([]map[string]any, 0, len(sruns))
-				for _, sr := range sruns {
-					seenPaths := map[string]bool{}
-					var paths []string
-					for p := range sr.Preimages {
-						if !seenPaths[p] {
-							seenPaths[p] = true
-							paths = append(paths, p)
-						}
-					}
-					for p := range sr.Postimages {
-						if !seenPaths[p] {
-							seenPaths[p] = true
-							paths = append(paths, p)
-						}
-					}
-					sort.Strings(paths)
-					files := make([]map[string]any, 0, len(paths))
-					for _, p := range paths {
-						var before, after any
-						if b, ok := sr.Preimages[p]; ok && b != nil {
-							before = *b
-						}
-						if a, ok := sr.Postimages[p]; ok {
-							after = a
-						}
-						files = append(files, map[string]any{"path": p, "before": before, "after": after})
-					}
-					formatted = append(formatted, map[string]any{"id": sr.ID, "at": sr.At, "files": files})
-				}
-				httphelper.SendJSON(w, http.StatusOK, map[string]any{"runs": formatted})
-				return
-			}
-		}
-		var runs []sleepRunRecord
-		if agent != "" {
-			_ = s.store.GetAgentJSON(agent, "memory_runs", &runs)
-		}
-		if len(runs) == 0 {
-			_ = s.store.GetWorldJSON("memory_runs", &runs)
-		}
-		if runs == nil {
-			runs = []sleepRunRecord{}
-		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"runs": runs})
-	})
-	mux.HandleFunc("POST /kazusa/memory/consolidate", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Agent   string `json:"agent"`
-			AgentID string `json:"agentId"`
-		}
-		_ = httphelper.ReadJSONBody(r, &body, 8_000)
-		targetAgent := strings.TrimSpace(body.Agent)
-		if targetAgent == "" {
-			targetAgent = strings.TrimSpace(body.AgentID)
-		}
-		if targetAgent == "" {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "agent is required"})
-			return
-		}
-		_, _, simSec := s.world.State()
-		simMS := int64(simSec * 1000)
-		// Prefer SleepService manual night so preimages & memory_restore work cleanly (`memory/register.ts:1343-1357`).
-		sleepSvc := s.ensureSleepService()
-		night := sleepSvc.BeginManualNight(targetAgent, false)
-		bURL, key, mdl := s.loadLLMConfig("")
-		if night != nil && bURL != "" && mdl != "" && s.llm != nil {
-			offer := sleepSvc.BuildOffer(targetAgent, night, "")
-			if offer != "" {
-				go s.runCharacterTurn("tasks:"+targetAgent, targetAgent, fmt.Sprintf("sleep-manual-%s-%d", targetAgent, time.Now().UnixNano()), offer, bURL, key, mdl, simMS, false, false)
-				httphelper.SendJSON(w, http.StatusOK, map[string]any{"asked": targetAgent, "ok": true, "started": true, "agent": targetAgent})
-				return
-			}
-		}
-		run, err := s.runSleepConsolidation(r.Context(), targetAgent, simMS)
-		if err != nil {
-			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
-			return
-		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true, "run": run})
 	})
 
 	// GET /kazusa/character/past is registered via characters.RegisterCharactersHTTP in routes_wired.go.

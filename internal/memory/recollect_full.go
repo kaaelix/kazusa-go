@@ -25,6 +25,7 @@ type RecallMode struct {
 	EpisodePages *bool
 	Associations *bool
 	NoteSources  *bool
+	StorySources bool
 }
 
 // ActiveRecall mirrors `ACTIVE_RECALL` in kazusa-ref `memory/recollect.ts`.
@@ -35,8 +36,9 @@ var ActiveRecall = RecallMode{
 		Weights:   map[string]float64{"text": 1},
 		Diversity: 1,
 	},
-	Signals:     []RetrievalSignal{SigMention, SigKeyword, SigSemantic},
-	MaxEntities: 5,
+	Signals:      []RetrievalSignal{SigMention, SigKeyword, SigSemantic, SigStory},
+	MaxEntities:  5,
+	StorySources: true,
 }
 
 // RecollectedEpisode is the minimal episode shape used by `Recollect`.

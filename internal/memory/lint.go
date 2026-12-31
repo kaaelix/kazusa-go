@@ -239,7 +239,7 @@ func LintPersonal(agentID string, pages []markdown.Page, wm *WorldModel) []LintF
 				Message: long,
 			})
 		}
-		if (page.Kind == "person" || page.Place) {
+		if (page.Kind == "person" || page.Place) && page.Frontmatter.PersonID == "" {
 			if _, ok := wm.Pages[page.ID]; !ok {
 				findings = append(findings, LintFinding{
 					Level:   "warning",

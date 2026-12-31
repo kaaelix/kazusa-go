@@ -215,9 +215,6 @@ func TestWaves123AuthPrivacyAndPlayAsParity(t *testing.T) {
 	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": nil}, ownerH); rec.Code != http.StatusOK {
 		t.Fatalf("clear thinking failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(t, h, "POST", "/kazusa/memory/consolidate", map[string]any{"agent": "alice"}, ownerH); rec.Code != http.StatusOK {
-		t.Fatalf("memory/consolidate with agent failed: %d %s", rec.Code, rec.Body.String())
-	}
 
 	// 5. Wave 3 validation guards: friends, wiki/page, wiki/reach, wiki/delete, picture/upload, voice/record, voice/speak.
 	if rec := doReq(t, h, "GET", "/kazusa/friends", nil, ownerH); rec.Code != http.StatusBadRequest {

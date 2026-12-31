@@ -48,7 +48,6 @@ type TaskTransition struct {
 
 type TaskCommitReport struct {
 	Note    string
-	Aside   string
 	Payload map[string]any
 	EndAtMS int64 // optional override (e.g. location trip arrival time)
 }
@@ -79,7 +78,6 @@ type StartTaskResult struct {
 	Success bool
 	Task    *TaskLease
 	Message string
-	Aside   string
 	Payload map[string]any
 	SimTime int64
 }
@@ -140,14 +138,14 @@ func formatClock(ms int64) string {
 	return time.UnixMilli(ms).UTC().Format("15:04")
 }
 
-func commitExtensions(ctx ToolExecContext, tr *TaskTransition) (notes, aside string, payload map[string]any, refusal string) {
+func commitExtensions(ctx ToolExecContext, tr *TaskTransition) (notes string, payload map[string]any, refusal string) {
 	payload = make(map[string]any)
 	if ctx.Prepare == nil {
-		return "", "", payload, ""
+		return "", payload, ""
 	}
 	prepared, err := ctx.Prepare(*tr)
 	if err != nil {
-		return "", "", nil, err.Error()
+		return "", nil, err.Error()
 	}
 	for _, p := range prepared {
 		if p.Report.EndAtMS > 0 {
@@ -155,13 +153,12 @@ func commitExtensions(ctx ToolExecContext, tr *TaskTransition) (notes, aside str
 			tr.Task.Duration = math.Max(1, float64(p.Report.EndAtMS-tr.Task.StartedAtMS())/60_000)
 		}
 	}
-	var asideParts []string
 	var noteParts []string
 	for _, p := range prepared {
 		rep := p.Report
 		if p.Commit != nil {
 			if r2, err := p.Commit(tr.Task); err != nil {
-				return "", "", nil, err.Error()
+				return "", nil, err.Error()
 			} else if r2 != nil {
 				rep = *r2
 				if rep.EndAtMS > 0 {
@@ -173,14 +170,11 @@ func commitExtensions(ctx ToolExecContext, tr *TaskTransition) (notes, aside str
 		if n := strings.TrimSpace(rep.Note); n != "" {
 			noteParts = append(noteParts, " "+n)
 		}
-		if a := strings.TrimSpace(p.Report.Aside); a != "" {
-			asideParts = append(asideParts, a)
-		}
 		for k, v := range rep.Payload {
 			payload[k] = v
 		}
 	}
-	return strings.Join(noteParts, ""), strings.Join(asideParts, "\n\n"), payload, ""
+	return strings.Join(noteParts, ""), payload, ""
 }
 
 // ExecuteStartTask mirrors `executeStartTask` in kazusa-ref `taskman/taskman.ts`.
@@ -228,7 +222,7 @@ func ExecuteStartTask(params StartTaskParams, ctx ToolExecContext) StartTaskResu
 	tr := TaskTransition{
 		Kind: "started", AgentID: ctx.AgentID, AtMS: ts, Task: lease, Params: params.Extra,
 	}
-	extNotes, extAside, extPayload, refusal := commitExtensions(ctx, &tr)
+	extNotes, extPayload, refusal := commitExtensions(ctx, &tr)
 	if refusal != "" {
 		return StartTaskResult{Success: false, Message: "Task not started: " + refusal}
 	}
@@ -302,7 +296,7 @@ func ExecuteStartTask(params StartTaskParams, ctx ToolExecContext) StartTaskResu
 		_ = ctx.AppendEntry(strings.Join(lines, "\n"), ts, "task.started", payload)
 	}
 	return StartTaskResult{
-		Success: true, Task: &lease, Message: msg, Aside: extAside, Payload: payload, SimTime: ts,
+		Success: true, Task: &lease, Message: msg, Payload: payload, SimTime: ts,
 	}
 }
 
@@ -338,7 +332,7 @@ func ExecuteDelayTask(params DelayTaskParams, ctx ToolExecContext) DelayTaskResu
 	tr := TaskTransition{
 		Kind: "delayed", AgentID: ctx.AgentID, AtMS: ts, Task: lease, Params: params.Extra,
 	}
-	extNotes, _, extPayload, refusal := commitExtensions(ctx, &tr)
+	extNotes, extPayload, refusal := commitExtensions(ctx, &tr)
 	if refusal != "" {
 		return DelayTaskResult{Success: false, Message: "Task not delayed: " + refusal}
 	}

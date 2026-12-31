@@ -118,11 +118,16 @@ func WithPlan(raw, date, plan string) string {
 	return raw[:at] + section + "\n" + line + "\n" + sep + raw[end:]
 }
 
-// NewPage creates a new wiki markdown page skeleton.
-func NewPage(name, learned string) string {
+// NewPage creates a new wiki markdown page skeleton; optional personID sets `peer_id` for a visitor.
+func NewPage(name, learned string, personID ...string) string {
 	nb, _ := json.Marshal(name)
 	lb, _ := json.Marshal(learned)
-	return fmt.Sprintf("---\nname: %s\nlearned: %s\n---\n\n# %s\n", string(nb), string(lb), name)
+	peer := ""
+	if len(personID) > 0 && personID[0] != "" {
+		pb, _ := json.Marshal(personID[0])
+		peer = "peer_id: " + string(pb) + "\n"
+	}
+	return fmt.Sprintf("---\nname: %s\nlearned: %s\n%s---\n\n# %s\n", string(nb), string(lb), peer, name)
 }
 
 // WithField updates or appends a single YAML frontmatter key preserving the rest of the file.

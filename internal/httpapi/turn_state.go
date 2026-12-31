@@ -18,7 +18,6 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
-	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 )
@@ -350,26 +349,6 @@ func (s *Server) onTaskWakeFired(agentID string) {
 			settled := desires.AnchorAt(s.pluginDesiresConfig(), &drec, nowMS)
 			settled.Effects = nil
 			_ = s.store.SetAgentJSON(agentID, "desires", settled)
-		}
-		if t.Type == taskman.CatSleeping && (s.stage == nil || s.stage.IsAIControlled(agentID)) {
-			// Skip legacy runSleepConsolidation if SleepService already handled bedtime consolidation for this sleep task.
-			sleepAlreadyRan := false
-			if s.sleepSvc != nil {
-				for _, sr := range s.sleepSvc.Runs(agentID) {
-					if sr.At >= t.StartedAtMS {
-						sleepAlreadyRan = true
-						break
-					}
-				}
-			}
-			var lastSleep string
-			_ = s.store.GetAgentJSON(agentID, "last_sleep_consolidated", &lastSleep)
-			if !sleepAlreadyRan && lastSleep != t.ID {
-				_ = s.store.SetAgentJSON(agentID, "last_sleep_consolidated", t.ID)
-				go func(id string, at int64) {
-					_, _ = s.runSleepConsolidation(context.Background(), id, at)
-				}(agentID, nowMS)
-			}
 		}
 		if note == "" {
 			if txt, ok, _ := s.skillTextLoader(agentID).Maybe("kazusa-deliveries#check-in", map[string]any{"activity": t.Description}); ok && txt != "" {
@@ -827,102 +806,17 @@ func (s *Server) settlePlayerTakeover(id string, atMS int64) {
 	}
 }
 
-// handBackCharacter mirrors `createHandBack` + `desires.resume` when a person releases a character (`index.ts:682-693`).
+// handBackCharacter mirrors `desires.resume` + `handBack: (id) => perception.idleWake(id)` (`index.ts:672`).
 func (s *Server) handBackCharacter(id string, sinceMS, nowMS int64) {
 	var desRec desires.DesireRecord
 	if s.store.GetAgentJSON(id, "desires", &desRec) {
 		resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, sinceMS, nowMS)
 		_ = s.store.SetAgentJSON(id, "desires", resumed)
 	}
-	stage.HandBack(stage.HandBackDeps{
-		MessageLog: func(afterMS int64, limit int, _ []string) []stage.PlayedMessage {
-			if s.msgSvc != nil {
-				var out []stage.PlayedMessage
-				for _, sum := range s.msgSvc.ListChats(id, "") {
-					cid := sum.SessionKey
-					if _, after, ok := strings.Cut(cid, ":chat:"); ok && after != "" {
-						cid = after
-					} else {
-						cid = strings.TrimPrefix(cid, "chat:")
-					}
-					hist := s.msgSvc.GetChatHistory(cid, id, nil, 50)
-					for _, lm := range hist.Messages {
-						if lm.Timestamp <= afterMS {
-							continue
-						}
-						txt := lm.Text
-						if lm.Picture != nil && strings.TrimSpace(lm.Picture.URL) != "" {
-							if strings.TrimSpace(txt) != "" {
-								txt = "[picture] " + strings.TrimSpace(txt)
-							} else {
-								txt = "[picture]"
-							}
-						} else if lm.Sticker != nil && strings.TrimSpace(lm.Sticker.Name) != "" {
-							if strings.TrimSpace(txt) == "" {
-								txt = "[sticker: " + lm.Sticker.Name + "]"
-							}
-						}
-						out = append(out, stage.PlayedMessage{
-							Sender:    lm.SenderID,
-							ByPlayer:  lm.SenderID == id,
-							Timestamp: lm.Timestamp,
-							Text:      txt,
-							Audience:  sum.Members,
-						})
-					}
-				}
-				return out
-			}
-			rows, _ := s.store.RecentMessages("direct:"+id, limit)
-			var out []stage.PlayedMessage
-			for _, m := range rows {
-				ts := int64(m.SimTime * 1000)
-				if ts <= afterMS {
-					continue
-				}
-				out = append(out, stage.PlayedMessage{
-					Sender:    m.ActorID,
-					ByPlayer:  m.ActorID == id,
-					Timestamp: ts,
-					Text:      m.Content,
-				})
-			}
-			return out
-		},
-		NameOf: s.actorName,
-		MovedSince: func(cid string, since int64) bool {
-			var locRec location.LocationRecord
-			return s.store.GetAgentJSON(cid, "location", &locRec) && locRec.Since > since
-		},
-		IdleWake: func(cid string) {
-			if s.perception != nil {
-				s.perception.IdleWake(cid, "You are back in control of yourself.")
-				_ = s.perception.Drain(cid)
-			}
-		},
-		LookBack: func(cid, lines string) {
-			// Match index.ts:685-692 & memory/sleep.ts:907-921: open a review night + deliver look-back turn.
-			msg := "While someone else guided you:\n" + lines
-			if sleepSvc := s.ensureSleepService(); sleepSvc != nil {
-				if night := sleepSvc.BeginManualNight(cid, true); night != nil {
-					if offer := sleepSvc.BuildOffer(cid, night, lines); offer != "" {
-						msg = msg + "\n\n" + offer
-					}
-				}
-			}
-			if s.perception != nil {
-				s.perception.Receive(cid, perception.PendingItem{
-					ID:         fmt.Sprintf("handback:%s:%d", cid, nowMS),
-					SessionKey: "agent:" + cid + ":tasks",
-					Sender:     "kazusa:stage",
-					Text:       msg,
-					Timestamp:  nowMS,
-					Idle:       true,
-				})
-				_ = s.perception.Drain(cid)
-			}
-		},
-	}, id, sinceMS)
+	if s.perception != nil {
+		s.perception.IdleWake(id, "You are back in control of yourself.")
+		_ = s.perception.Drain(id)
+	}
 	s.syncAllTaskWakes()
 }
 

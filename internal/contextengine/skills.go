@@ -21,6 +21,7 @@ type SkillFrontmatter struct {
 	CommandTool            string         `yaml:"command-tool"`
 	CommandArgMode         string         `yaml:"command-arg-mode"`
 	Metadata               map[string]any `yaml:"metadata"`
+	Rubric                 map[string]any `yaml:"rubric"`
 }
 
 type SkillDocument struct {

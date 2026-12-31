@@ -2,14 +2,13 @@ package stage
 
 import (
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 )
 
-func TestStageFullAbsenceAndHandBack(t *testing.T) {
+func TestStageFullAbsence(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "stage-full.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -69,31 +68,5 @@ func TestStageFullAbsenceAndHandBack(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected Absence callback after close")
-	}
-
-	// HandBack: idle wake when nothing said or moved; lookBack with formatted lines when said.
-	woke := false
-	HandBack(HandBackDeps{
-		IdleWake: func(id string) { woke = id == "arona" },
-	}, "arona", 1000)
-	if !woke {
-		t.Fatal("expected IdleWake when quiet and unmoved")
-	}
-	var gotLines string
-	HandBack(HandBackDeps{
-		MessageLog: func(afterMS int64, limit int, actors []string) []PlayedMessage {
-			return []PlayedMessage{{
-				Sender:    "arona",
-				ByPlayer:  true,
-				Timestamp: 2000,
-				Audience:  []string{"arona", "kazusa"},
-				Text:      "hey there",
-			}}
-		},
-		NameOf:   func(id string) string { return "Kazusa" },
-		LookBack: func(id, lines string) { gotLines = lines },
-	}, "arona", 1000)
-	if !strings.Contains(gotLines, "Kazusa `kazusa`: hey there") {
-		t.Fatalf("unexpected handback lines: %q", gotLines)
 	}
 }

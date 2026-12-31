@@ -16,6 +16,7 @@ const (
 	WikiKindPerson  WikiKind = "person"
 	WikiKindConcept WikiKind = "concept"
 	WikiKindDay     WikiKind = "day"
+	WikiKindStory   WikiKind = "story"
 )
 
 // PageDirectoryMap mirrors `PAGE_DIRECTORY` in kazusa-ref `memory/source.ts`.
@@ -23,12 +24,14 @@ var PageDirectoryMap = map[WikiKind]string{
 	WikiKindPerson:  "characters",
 	WikiKindConcept: "concepts",
 	WikiKindDay:     "days",
+	WikiKindStory:   "stories",
 }
 
 var olderDirectoryMap = map[WikiKind]string{
 	WikiKindPerson:  filepath.Join("entities", "characters"),
 	WikiKindConcept: "concepts",
 	WikiKindDay:     "days",
+	WikiKindStory:   "stories",
 }
 
 // PageDirectory mirrors `pageDirectory` in kazusa-ref `memory/source.ts`.

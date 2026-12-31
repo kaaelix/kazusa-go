@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/f1yingbanana/kazusa-go/internal/memory"
 )
 
 const OpenCandidates = 40
@@ -27,6 +29,7 @@ type PageLink struct {
 	Vectors  [][]float32
 	Words    string
 	Source   *PageSourceWindow
+	Said     []memory.Said
 }
 
 type Episode struct {
@@ -428,6 +431,46 @@ func RankChunks(store *MessageStore, agentID string, query EpisodeSearchQuery) [
 				lists = nearest[at:end]
 			}
 			at += len(pageVecs[pIdx])
+
+			if page.Said != nil {
+				holding := make(map[int64]Chunk)
+				for _, stretch := range page.Said {
+					for _, ch := range store.ChunksOver(stretch.ChatID, stretch.From, stretch.To) {
+						if (since == nil || ch.LastAt >= *since) && len(heardLines(ch)) > 0 && !shownMostly(ch) {
+							holding[ch.N] = ch
+						}
+					}
+				}
+				bearing := func(ch Chunk) float64 {
+					s := standing(ch)
+					if s < 0 {
+						s = 0
+					}
+					var w float64
+					if f, ok := cuesMap[ch.N]; ok {
+						w = f.Words
+					}
+					return s + w
+				}
+				sortedChunks := make([]Chunk, 0, len(holding))
+				for _, ch := range holding {
+					sortedChunks = append(sortedChunks, ch)
+				}
+				sort.Slice(sortedChunks, func(i, j int) bool {
+					bi, bj := bearing(sortedChunks[i]), bearing(sortedChunks[j])
+					if bi != bj {
+						return bi > bj
+					}
+					return sortedChunks[i].FirstAt < sortedChunks[j].FirstAt
+				})
+				if len(sortedChunks) > linksPerPage {
+					sortedChunks = sortedChunks[:linksPerPage]
+				}
+				for _, ch := range sortedChunks {
+					cuesOf(ch, false).Source = true
+				}
+				continue
+			}
 
 			if page.Source != nil {
 				src := page.Source

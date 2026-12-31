@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
-	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
@@ -22,7 +21,6 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
-	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/f1yingbanana/kazusa-go/internal/reposearch"
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
@@ -63,17 +61,11 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				return p
 			}
 		}
-		isNight := false
-		if agentID != "" {
-			if _, ok := s.ensureSleepService().Day(agentID); ok {
-				isNight = true
-			}
-		}
 		var sks []string
 		if s.perception != nil && agentID != "" {
 			_, sks = s.perception.RunInput(agentID)
 		}
-		p := recorder.PurposeOf(sks, isNight)
+		p := recorder.PurposeOf(sks)
 		if runID != "" {
 			recPurposeMu.Lock()
 			recPurposes[runID] = p
@@ -91,7 +83,6 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			s.perception.Started(ev.AgentID, ev.RunID)
 		}
 		if ev.AgentID != "" {
-			s.ensureSleepService().RunStarted(ev.AgentID)
 			s.world.Broadcast("status", []string{ev.AgentID}, map[string]any{"id": ev.AgentID})
 		}
 		return nil
@@ -419,7 +410,6 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		steps, _ := ev.Meta["brainSteps"].([]perception.BrainStep)
 		thinking, _ := ev.Meta["thinking"].(string)
 		if ev.AgentID != "" {
-			s.ensureSleepService().RunEnded(ev.AgentID)
 			// Persist or clear closing call with real toolResult rows so `acted` matches (`perception/closings.ts`).
 			if ev.RunID != "" {
 				if ev.Err == nil && (strings.TrimSpace(ev.Reply) != "" || len(steps) > 0) {
@@ -1581,30 +1571,6 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			b, _ := json.Marshal(map[string]any{"from": from, "routes": s.worldMap.RoutesFrom(from)})
 			return string(b), nil
 		},
-		MemoryConsolidate: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["agent"].(string)
-			if id == "" {
-				id, _ = args["agentId"].(string)
-			}
-			if id == "" {
-				id = tc.AgentID
-			}
-			sleepSvc := s.ensureSleepService()
-			if night := sleepSvc.BeginManualNight(id, false); night != nil {
-				bURL, key, mdl := s.loadLLMConfig("")
-				if offer := sleepSvc.BuildOffer(id, night, ""); offer != "" && bURL != "" && mdl != "" && s.llm != nil {
-					go s.runCharacterTurn("tasks:"+id, id, fmt.Sprintf("sleep-tool-%s-%d", id, time.Now().UnixNano()), offer, bURL, key, mdl, tc.SimTimeMS, false, false)
-					b, _ := json.Marshal(map[string]any{"asked": id, "runId": night.ID})
-					return string(b), nil
-				}
-			}
-			run, err := s.runSleepConsolidation(ctx, id, tc.SimTimeMS)
-			if err != nil {
-				return "", err
-			}
-			b, _ := json.Marshal(run)
-			return string(b), nil
-		},
 		MemoryPreview: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
 			id, _ := args["agent"].(string)
 			if id == "" {
@@ -1645,26 +1611,6 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			b, _ := json.Marshal(map[string]any{"onYourMind": oym, "ids": ids})
 			return string(b), nil
-		},
-		MemoryRestore: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			id, _ := args["agent"].(string)
-			if id == "" {
-				id, _ = args["agentId"].(string)
-			}
-			if id == "" {
-				id = tc.AgentID
-			}
-			runID, _ := args["run"].(string)
-			sleepSvc := s.ensureSleepService()
-			if runs := sleepSvc.Runs(id); len(runs) > 0 {
-				if runID == "" {
-					runID = runs[0].ID
-				}
-				if ok, err := sleepSvc.Restore(id, runID); err == nil && ok {
-					return fmt.Sprintf(`{"restoredSleepRun":%q,"run":%q}`, runID, runID), nil
-				}
-			}
-			return `{"restored":0}`, nil
 		},
 		RefreshSkills: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
 			core.ClearSkillCaches()
@@ -1867,25 +1813,10 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						},
 					})
 				}
-				// Extension 4: Bedtime sleep consolidation (`memory/sleep.ts` taskExtension)
-				// opens a Night & returns touched pages + reviewed states in Aside.
-				if sleepAside, sleepCommit := s.ensureSleepService().PrepareSleepTask(tc.AgentID, tr.AtMS, tr.Task.EndAtMS(), string(tr.Task.Type), tr.Task.Duration); sleepCommit != nil {
-					commits = append(commits, taskman.PreparedTaskCommit{
-						Report: taskman.TaskCommitReport{Aside: sleepAside},
-						Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
-							sleepCommit()
-							return nil, nil
-						},
-					})
-				}
 				return commits, nil
 			}))
 			if !res.Success {
 				return "", fmt.Errorf("%s", res.Message)
-			}
-			// Extension 4: Sleep room (`limiter.RoomForSleep`) when starting a sleeping task.
-			if cat == taskman.CatSleeping && s.limiter != nil {
-				s.limiter.RoomForSleep(tc.AgentID)
 			}
 			s.initTaskWakes()
 			endAt := res.Task.EndAtMS()
@@ -1899,9 +1830,6 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			payload["seq"] = journalSeq(res.SimTime, "task.started", []string{tc.AgentID}, payload)
 			s.world.Broadcast("task.started", []string{tc.AgentID}, payload)
 			s.world.Broadcast("status", []string{tc.AgentID}, map[string]any{"id": tc.AgentID, "task": active})
-			if res.Aside != "" {
-				return res.Message + "\n\n" + res.Aside, nil
-			}
 			return res.Message, nil
 		},
 		WikiLint: func(_ context.Context, _ runtime.ToolContext, args map[string]any) (string, error) {
@@ -2179,126 +2107,4 @@ func (s *Server) taskExecContext(agentID string, simMS int64, prepare func(taskm
 			return nil
 		},
 	}
-}
-
-// runSleepConsolidation synthesizes real reflections & a diary entry using the configured LLM.
-func (s *Server) runSleepConsolidation(ctx context.Context, agentID string, simMS int64) (memory.SleepRun, error) {
-	mems, _ := s.store.SearchMemories(agentID, "", 20)
-	// Backup before consolidating so memory_restore can undo.
-	if len(mems) > 0 {
-		_ = s.store.SetAgentJSON(agentID, "memory_backup", mems)
-	}
-	var sb strings.Builder
-	for _, m := range mems {
-		fmt.Fprintf(&sb, "- [memory:%s] %s\n", m.Topic, m.Content)
-	}
-	if s.ledger != nil {
-		if entries := s.ledger.ReadRows(agentID, "tasks", 0, 6); len(entries) > 0 {
-			for _, e := range entries {
-				if txt := strings.TrimSpace(e.Text); txt != "" {
-					fmt.Fprintf(&sb, "- [activity] %s\n", txt)
-				}
-			}
-		}
-	}
-	if s.msgSvc != nil {
-		chats := s.msgSvc.ListChats(agentID, "")
-		if len(chats) > 3 {
-			chats = chats[:3]
-		}
-		for _, ch := range chats {
-			chatID := strings.TrimPrefix(ch.SessionKey, "chat:")
-			if _, after, ok := strings.Cut(ch.SessionKey, ":chat:"); ok && after != "" {
-				chatID = after
-			}
-			hist := s.msgSvc.ObserveChatHistory(chatID, nil, 5)
-			for _, lm := range hist.Messages {
-				if txt := strings.TrimSpace(lm.Text); txt != "" {
-					fmt.Fprintf(&sb, "- [chat:%s] %s: %s\n", chatID, s.actorName(lm.SenderID), txt)
-				}
-			}
-		}
-	}
-	var refs []memory.Reflection
-	diary := ""
-	baseURL, apiKey, model := s.loadLLMConfig("")
-	if s.llm != nil && baseURL != "" && model != "" && sb.Len() > 0 {
-		prompt := "Summarize today's activities, memories, and recent chats for " + s.actorName(agentID) +
-			" into compact JSON: {\"diary\":\"1-2 sentence diary entry\",\"reflections\":[{\"about\":\"person or topic\",\"summary\":\"brief takeaway\",\"add\":\"concrete fact to remember\",\"dream\":\"optional dream\"}]}\n\n" + sb.String()
-		if raw, err := s.llm.ChatCompletion(ctx, baseURL, apiKey, model, []providers.ChatMessage{
-			{Role: "system", Content: "Return ONLY valid JSON matching the requested schema."},
-			{Role: "user", Content: prompt},
-		}, 400); err == nil {
-			cleaned := strings.TrimSpace(raw)
-			cleaned = strings.TrimPrefix(cleaned, "```json")
-			cleaned = strings.TrimPrefix(cleaned, "```")
-			cleaned = strings.TrimSuffix(cleaned, "```")
-			var parsed struct {
-				Diary       string `json:"diary"`
-				Reflections []struct {
-					About   string `json:"about"`
-					Topic   string `json:"topic"`
-					Summary string `json:"summary"`
-					Add     string `json:"add"`
-					Content string `json:"content"`
-					Dream   string `json:"dream"`
-				} `json:"reflections"`
-			}
-			if json.Unmarshal([]byte(strings.TrimSpace(cleaned)), &parsed) == nil {
-				diary = strings.TrimSpace(parsed.Diary)
-				for _, r := range parsed.Reflections {
-					about := strings.TrimSpace(r.About)
-					if about == "" {
-						about = strings.TrimSpace(r.Topic)
-					}
-					add := strings.TrimSpace(r.Add)
-					if add == "" {
-						add = strings.TrimSpace(r.Content)
-					}
-					summary := strings.TrimSpace(r.Summary)
-					dream := strings.TrimSpace(r.Dream)
-					if about == "" && summary == "" && add == "" && dream == "" {
-						continue
-					}
-					refs = append(refs, memory.Reflection{
-						About:   about,
-						Summary: summary,
-						Add:     add,
-						Dream:   dream,
-					})
-				}
-			}
-		}
-	}
-	run, err := memory.ConsolidateSleep(s.store, agentID, simMS, refs, diary)
-	if err != nil {
-		return run, err
-	}
-	// Persist diary to personal MEMORY.md and reindex the FULL MEMORY.md file in FTS5
-	// (never overwrite full memory index with 1 diary sentence, and never leak diary into DM chat).
-	if diary != "" {
-		if ws := s.safeWorkspaceDir(agentID); ws != "" {
-			p := filepath.Join(ws, "MEMORY.md")
-			entry := fmt.Sprintf("\n- [%s] %s\n", contextengine.FormatSimTime(simMS), diary)
-			fullText := entry
-			if existing, err := os.ReadFile(p); err == nil {
-				full := append(existing, []byte(entry)...)
-				_ = os.WriteFile(p, full, 0o644)
-				fullText = string(full)
-				recorder.NoteWrite(p, fullText)
-			} else if os.IsNotExist(err) {
-				_ = os.MkdirAll(filepath.Dir(p), 0o755)
-				_ = os.WriteFile(p, []byte(entry), 0o644)
-				fullText = entry
-				recorder.NoteWrite(p, fullText)
-			}
-			if s.memIndex != nil {
-				pg := markdown.ParsePage(fullText, "MEMORY.md")
-				pg.ID = "memory"
-				pg.Name = s.actorName(agentID) + " Memory"
-				_ = s.memIndex.UpsertPage("agent:"+agentID, pg)
-			}
-		}
-	}
-	return run, nil
 }

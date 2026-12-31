@@ -28,7 +28,6 @@ var (
 		"delay_task": true,
 	}
 	memoryTools = map[string]bool{
-		"reflect":  true,
 		"remember": true,
 	}
 	saveTools = map[string]bool{
@@ -42,12 +41,6 @@ type RunLimits struct {
 	MaxModelCalls      int
 	MaxToolCalls       int
 	MaxThinkingSeconds int
-}
-
-var sleepRoom = RunLimits{
-	MaxModelCalls:      8,
-	MaxToolCalls:       24,
-	MaxThinkingSeconds: 240,
 }
 
 type BrainRun struct {
@@ -219,21 +212,6 @@ func (rl *RunLimiter) armExpiryLocked(run *BrainRun) {
 		defer rl.mu.Unlock()
 		rl.expireLocked(run, why)
 	})
-}
-
-func (rl *RunLimiter) RoomForSleep(agentID string) {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-	id := rl.owners["agent:"+agentID+":brain"]
-	run := rl.runs[id]
-	if run == nil || run.Slept {
-		return
-	}
-	run.Slept = true
-	run.Limits.MaxModelCalls += sleepRoom.MaxModelCalls
-	run.Limits.MaxToolCalls += sleepRoom.MaxToolCalls
-	run.Limits.MaxThinkingSeconds += sleepRoom.MaxThinkingSeconds
-	rl.armExpiryLocked(run)
 }
 
 func (rl *RunLimiter) StopAgent(agentID, reason string) {

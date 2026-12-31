@@ -105,13 +105,22 @@ func flatText(text string) string {
 	return strings.TrimSpace(makeMatchable(text).flat)
 }
 
-func sectionBody(raw, title string) string {
-	re := regexp.MustCompile(`(?im)^## ` + regexp.QuoteMeta(title) + `[ \t]*\r?\n([\s\S]*?)(?:^## |$)`)
-	m := re.FindStringSubmatch(raw)
-	if len(m) > 1 {
-		return m[1]
+// SectionOf returns the body of a `## <title>` section, or "".
+func SectionOf(raw, title string) string {
+	re := regexp.MustCompile(`(?im)^## ` + regexp.QuoteMeta(title) + `[ \t]*\r?\n`)
+	loc := re.FindStringIndex(raw)
+	if loc == nil {
+		return ""
 	}
-	return ""
+	rest := raw[loc[1]:]
+	if next := reH2Start.FindStringIndex(rest); next != nil {
+		return rest[:next[0]]
+	}
+	return rest
+}
+
+func sectionBody(raw, title string) string {
+	return SectionOf(raw, title)
 }
 
 func isNoSpaceScript(r rune) bool {

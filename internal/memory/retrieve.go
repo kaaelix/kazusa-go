@@ -18,6 +18,7 @@ const (
 	SigGraph       RetrievalSignal = "graph"
 	SigSalience    RetrievalSignal = "salience"
 	SigFamiliarity RetrievalSignal = "familiarity"
+	SigStory       RetrievalSignal = "story"
 	SigEpisode     RetrievalSignal = "episode"
 )
 
@@ -31,6 +32,7 @@ var SignalWeights = map[RetrievalSignal]float64{
 	SigEpisode:     1,
 	SigSalience:    0.5,
 	SigFamiliarity: 0.5,
+	SigStory:       1.5,
 }
 
 type RetrievedEntity struct {

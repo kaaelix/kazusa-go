@@ -75,6 +75,9 @@ var (
 	formKeptKeys = map[string]bool{
 		"seen":     true,
 		"touched":  true,
+		"said":     true,
+		"date":     true,
+		"strength": true,
 		"peer_id":  true,
 		"groups":   true,
 		"renown":   true,
