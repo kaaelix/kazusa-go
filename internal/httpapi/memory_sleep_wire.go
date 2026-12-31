@@ -197,6 +197,43 @@ func (s *Server) embedQueryVector(query string) []float32 {
 	return vecs[0]
 }
 
+// recollectForDecision mirrors `memory/register.ts:1082-1086` (`recollections`) used by
+// `decision-sources.ts:219-239`: wiki-only retrieval filtered to non-salience hits,
+// without 2-pass conversation episode scans, query embeddings, or familiarity writes.
+func (s *Server) recollectForDecision(charID, stimulus string, seeds []string, curSimMS int64, limit int) []string {
+	mi := s.ensureFullMemoryIndex()
+	if mi == nil || limit <= 0 {
+		return nil
+	}
+	req := memory.FullRetrievalRequest{
+		AgentID:  charID,
+		Stimulus: strings.TrimSpace(stimulus),
+		Seeds:    seeds,
+		Now:      curSimMS,
+	}
+	entities := memory.RetrieveFull(mi, req)
+	out := make([]string, 0, min(len(entities), limit))
+	for _, e := range entities {
+		nonSalience := false
+		for _, sig := range e.Signals {
+			if sig != memory.SigSalience {
+				nonSalience = true
+				break
+			}
+		}
+		if !nonSalience {
+			continue
+		}
+		if rendered := strings.TrimSpace(memory.RenderEntity(e, s.actorName, nil)); rendered != "" {
+			out = append(out, rendered)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
 // recollectOnYourMind mirrors `memory/recollect.ts` + `memory/retrieve.ts` + `memory/render.ts`
 // (`RenderOnYourMind`) used by `context-engine/context-engine.ts` for each character turn.
 func (s *Server) recollectOnYourMind(charID, stimulus, taskDesc, charLoc string, hereIDs []string, curSimMS int64, maxTokens int) string {

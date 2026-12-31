@@ -1113,8 +1113,19 @@ func (s *Server) buildFullDecisionContext(charID, chatID, senderID, senderName, 
 	if strings.HasPrefix(senderID, "user:") || strings.HasPrefix(senderID, "guest:") {
 		counts.Outsider = true
 	}
-	if oym := s.recollectOnYourMind(charID, text, curTask.Description, "", nil, simMS, 800); oym != "" {
-		personalWiki = append(personalWiki, oym)
+	// Match decision-sources.ts:165-168,219-239 + memory/register.ts:1082-1086:
+	// skip recollection during mid-turn busy_thinking decisions, and use wiki-only
+	// `recollections` (not full 2-pass episode scan + embeddings) when idle.
+	if brainStatus == "idle" {
+		limit := s.pluginContextConfig().DecisionWikiMaxArticles
+		if limit <= 0 {
+			limit = 5
+		}
+		var seeds []string
+		if senderID != "" {
+			seeds = []string{senderID}
+		}
+		personalWiki = s.recollectForDecision(charID, text, seeds, simMS, limit)
 	}
 	var curAct map[string]any
 	if hasTask {

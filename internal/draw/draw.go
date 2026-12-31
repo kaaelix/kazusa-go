@@ -26,7 +26,7 @@ const (
 	// MaxInputPixels mirrors `limitInputPixels: 4096 * 4096`.
 	MaxInputPixels = 4096 * 4096
 	// MaxKept keeps the latest drawn pictures in LRU order.
-	MaxKept = 64
+	MaxKept = 256
 	// numLanes limits concurrent renders to three (mirrors `lanes` array of length 3).
 	numLanes = 3
 )
@@ -189,7 +189,8 @@ func EncodeWebP(p *Pixels, quality float32, alphaQuality, effort int) ([]byte, e
 	opts.Quality = quality
 	opts.AlphaQuality = alphaQuality
 	opts.Method = effort
-	opts.UseSharpYUV = true
+	// Pure-Go SharpYUV has no SIMD and dominates CPU during live portrait/sticker serving.
+	opts.UseSharpYUV = false
 	var buf bytes.Buffer
 	if err := webp.Encode(&buf, p.ToNRGBA(), opts); err != nil {
 		return nil, err

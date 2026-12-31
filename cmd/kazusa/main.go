@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -491,6 +492,21 @@ func main() {
 	percEngine.Recover()
 	rt.Start(ctx)
 	defer rt.Stop()
+	if pprofAddr := strings.TrimSpace(os.Getenv("KAZUSA_PPROF_ADDR")); pprofAddr != "" {
+		pmux := http.NewServeMux()
+		pmux.HandleFunc("/debug/pprof/", pprof.Index)
+		pmux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		pmux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		pmux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		pmux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		go func() {
+			log.Printf("[pprof] listening on %s", pprofAddr)
+			if err := http.ListenAndServe(pprofAddr, pmux); err != nil {
+				log.Printf("[pprof] server error: %v", err)
+			}
+		}()
+	}
+
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           handler,
