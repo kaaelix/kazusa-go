@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log"
@@ -1474,7 +1475,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					}
 				}
 				var content any = t.Reason
-				if t.ErrMsg == "" && t.Choice != "" && t.Choice != "RESPOND" {
+				if t.ErrMsg == "" && t.Choice != "" && t.Choice != "RESPOND" && !strings.HasPrefix(t.Choice, "TOOL:") {
 					content = fmt.Sprintf("[%s] %s", t.Choice, t.Reason)
 				}
 				if t.Thinking != "" || len(t.ToolCalls) > 0 {
@@ -1483,9 +1484,16 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 						blocks = append(blocks, map[string]any{"type": "thinking", "thinking": t.Thinking})
 					}
 					for _, tc := range t.ToolCalls {
-						blocks = append(blocks, map[string]any{"type": "toolCall", "id": tc.ID, "name": tc.Name, "arguments": tc.Input})
+						var args any = tc.Input
+						if tc.Input != "" && json.Valid([]byte(tc.Input)) {
+							var decoded any
+							if json.Unmarshal([]byte(tc.Input), &decoded) == nil {
+								args = decoded
+							}
+						}
+						blocks = append(blocks, map[string]any{"type": "toolCall", "id": tc.ID, "name": tc.Name, "arguments": args})
 					}
-					if s, ok := content.(string); ok && s != "" {
+					if s, ok := content.(string); ok && s != "" && len(t.ToolCalls) == 0 {
 						blocks = append(blocks, map[string]any{"type": "text", "text": s})
 					}
 					content = blocks

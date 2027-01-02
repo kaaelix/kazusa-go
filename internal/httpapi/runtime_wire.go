@@ -308,9 +308,33 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 		}
 		if s.traces != nil {
+			callID := ""
+			if v, ok := ev.Meta["toolCallId"].(string); ok && v != "" {
+				callID = v
+			} else {
+				callID = fmt.Sprintf("tool-%s-%d", ev.ToolName, ev.SimTimeMS)
+			}
+			resText := ev.ToolOut
+			if ev.Err != nil {
+				resText = ev.Err.Error()
+			}
+			prov, _ := ev.Meta["provider"].(string)
+			mdl, _ := ev.Meta["model"].(string)
 			s.traces.Add(perception.BrainTrace{
-				AgentID: ev.AgentID, SimTimeMS: ev.SimTimeMS, Choice: "TOOL:" + ev.ToolName,
-				Reason: ev.ToolArgs + " -> " + ev.ToolOut,
+				AgentID:   ev.AgentID,
+				RunID:     ev.RunID,
+				SimTimeMS: ev.SimTimeMS,
+				Choice:    "TOOL:" + ev.ToolName,
+				Provider:  prov,
+				Model:     mdl,
+				ToolCalls: []perception.BrainStep{{
+					Type:    "tool",
+					ID:      callID,
+					Name:    ev.ToolName,
+					Input:   ev.ToolArgs,
+					Result:  resText,
+					IsError: ev.Err != nil,
+				}},
 			})
 		}
 		return nil
