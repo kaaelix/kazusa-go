@@ -91,12 +91,18 @@ func criteriaMap(v any) map[string]any {
 }
 
 func criteriaSlice(v any) []any {
-	if s, ok := v.([]any); ok {
+	switch s := v.(type) {
+	case []any:
 		return s
-	}
-	if ss, ok := v.([]string); ok {
-		out := make([]any, len(ss))
-		for i, x := range ss {
+	case []string:
+		out := make([]any, len(s))
+		for i, x := range s {
+			out[i] = x
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(s))
+		for i, x := range s {
 			out[i] = x
 		}
 		return out

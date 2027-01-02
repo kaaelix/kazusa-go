@@ -80,3 +80,52 @@ func TestDecisionsFormatsCatalogCallAndHTTP(t *testing.T) {
 		t.Fatalf("expected selection saved, got %d picked=%q", rec2.Code, picked)
 	}
 }
+
+func TestScoreCriteriaMapSliceRegression(t *testing.T) {
+	// Matches decision_gate.go and perception_wire.go response_latency criteria shape.
+	scoreBatch := Batch{
+		State: `{"msg":"hey"}`,
+		Questions: map[string]Question{
+			"response_latency": {
+				Type:         "score",
+				Instructions: "How soon?",
+				Criteria: []map[string]any{
+					{"minutes": 0.0, "description": "Immediately"},
+					{"minutes": 1.0, "description": "Within a minute"},
+					{"minutes": 5.0, "description": "A few minutes"},
+				},
+			},
+		},
+	}
+
+	reqBody := RequestBody(FormatSystemOne, "jev-1.14.0", scoreBatch, true)
+	qs := reqBody["questions"].(map[string]any)
+	latQ := qs["response_latency"].(map[string]any)
+	crit, ok := latQ["criteria"].([]string)
+	if !ok || len(crit) != 3 || crit[0] != "Immediately" || crit[2] != "A few minutes" {
+		t.Fatalf("expected 3 plain score descriptions, got %#v", latQ["criteria"])
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "jev-1.14.0",
+			"answers": map[string]any{
+				"response_latency": map[string]any{
+					"type":          "score",
+					"score":         0.5,
+					"probabilities": map[string]any{"0": 0.5, "1": 0.5, "2": 0.0},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cb := &CircuitBreaker{}
+	out := Call(context.Background(), srv.Client(), JevRoute{Provider: "sera", Model: "jev-1.14.0", URL: srv.URL, Own: srv.URL}, "sk-test", scoreBatch, cb)
+	if !out.OK {
+		t.Fatalf("expected OK outcome for []map[string]any score criteria, got %+v", out)
+	}
+	if len(out.Answers["response_latency"].Scores) != 3 {
+		t.Fatalf("expected 3 parsed score probabilities, got %+v", out.Answers["response_latency"].Scores)
+	}
+}
