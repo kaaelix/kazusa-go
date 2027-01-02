@@ -60,7 +60,11 @@ func TestClassifyFailureCause(t *testing.T) {
 		t.Fatalf("unexpected cause: %+v", c)
 	}
 	c2 := ClassifyFailureCause("HTTP 429 rate limit exceeded", "deepseek")
-	if c2.Reason != ReasonRateLimit || c2.Provider != "deepseek" {
-		t.Fatalf("unexpected cause2: %+v", c2)
+	if c2.Reason != "" || c2.Provider != "deepseek" {
+		t.Fatalf("expected unknown HTTP text to preserve provider without guessing reason (failure-reason.ts:187-191), got %+v", c2)
+	}
+	c3 := ClassifyFailureCauseWithProfiles("context window exceeded", "deepseek", "", nil, 0)
+	if c3.Reason != ReasonContextOverflow || c3.Provider != "deepseek" {
+		t.Fatalf("unexpected cause3: %+v", c3)
 	}
 }

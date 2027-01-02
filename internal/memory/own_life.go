@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -212,8 +211,8 @@ func withEach(raw string, more []OneItem) string {
 	if aliases == nil {
 		aliases = []string{}
 	}
-	aliasJSON, _ := json.Marshal(aliases)
-	return WithField(WithSection(raw, markdown.SectionOnes, strings.Join(lines, "\n")), "aliases", string(aliasJSON))
+	aliasJSON := marshalNoEscape(aliases)
+	return WithField(WithSection(raw, markdown.SectionOnes, strings.Join(lines, "\n")), "aliases", aliasJSON)
 }
 
 func withNow(raw, now string, person, whole bool) string {
@@ -234,8 +233,8 @@ func withNow(raw, now string, person, whole bool) string {
 		settled = WithSection(next, "Open threads", "")
 	}
 	if relation != "" {
-		relJSON, _ := json.Marshal(relation)
-		return WithField(settled, "relation", string(relJSON))
+		relJSON := marshalNoEscape(relation)
+		return WithField(settled, "relation", relJSON)
 	}
 	return settled
 }
@@ -680,9 +679,11 @@ func (o *ownLifeImpl) keepStory(agentID string, sp StoryPart, cast []Speaker, id
 		return "", err
 	}
 	if hasCause {
-		_ = o.writePage(agentID, cause.ID, WikiKindStory, func(raw string, _ bool) string {
+		if cerr := o.writePage(agentID, cause.ID, WikiKindStory, func(raw string, _ bool) string {
 			return WithStory(raw, "led to", StoryRef{ID: id, Name: sp.Title})
-		})
+		}); cerr != nil && o.deps.Warn != nil {
+			o.deps.Warn(fmt.Sprintf("Memory: %s did not link cause story %s -> %s: %v", agentID, cause.ID, id, cerr))
+		}
 	}
 	if err := o.learn(agentID, sp, StoryRef{ID: id, Name: sp.Title}, cast); err != nil {
 		return id, err
@@ -781,8 +782,8 @@ func (o *ownLifeImpl) Wiki(agentID string, people []Speaker, words string) WikiS
 	personal := o.deps.Index.Personal(agentID)
 	sight := SightOf(o.deps.Index, FullRetrievalRequest{AgentID: agentID, Now: o.deps.Now()})
 
-	var pages []WikiEntry
-	var unknown []Speaker
+	pages := make([]WikiEntry, 0)
+	unknown := make([]Speaker, 0)
 	for _, sp := range people {
 		if isUserID(sp.ID) {
 			continue
@@ -865,9 +866,12 @@ func (o *ownLifeImpl) Wiki(agentID string, people []Speaker, words string) WikiS
 			thingIDs = append(thingIDs, h.page.ID)
 		}
 	} else {
+		ids := make([]string, 0, len(own))
 		for _, p := range own {
-			thingIDs = append(thingIDs, p.ID)
+			ids = append(ids, p.ID)
 		}
+		sort.Strings(ids)
+		thingIDs = append(thingIDs, ids...)
 	}
 	for _, h := range known {
 		if entry, ok := o.entryOf(agentID, h.page.ID, "", personal); ok {
@@ -896,12 +900,25 @@ func (o *ownLifeImpl) Find(agentID, name string) (WikiEntry, bool) {
 		return false
 	}
 	personal := o.deps.Index.Personal(agentID)
-	for _, p := range personal {
+	pIDs := make([]string, 0, len(personal))
+	for id := range personal {
+		pIDs = append(pIDs, id)
+	}
+	sort.Strings(pIDs)
+	for _, id := range pIDs {
+		p := personal[id]
 		if p.Kind != "story" && p.Kind != "day" && goesBy(p) {
 			return o.entryOf(agentID, p.ID, "", personal)
 		}
 	}
-	for _, p := range o.deps.Index.World().Pages {
+	wPages := o.deps.Index.World().Pages
+	wIDs := make([]string, 0, len(wPages))
+	for id := range wPages {
+		wIDs = append(wIDs, id)
+	}
+	sort.Strings(wIDs)
+	for _, id := range wIDs {
+		p := wPages[id]
 		if goesBy(p) {
 			return o.entryOf(agentID, p.ID, "", personal)
 		}

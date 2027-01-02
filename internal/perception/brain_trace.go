@@ -68,18 +68,19 @@ type BrainTurn struct {
 }
 
 type TranscriptRow struct {
-	EntryID string
-	Role    string
-	Content any // string or []map[string]any
-	TS      int64
-	RunID   string
-	Prov    string
-	Model   string
-	Stop    string
-	ErrMsg  string
-	CallID  string
-	IsError bool
-	Usage   *BrainUsage
+	EntryID          string
+	Role             string
+	Content          any // string, []map[string]any, or []any
+	TS               int64
+	RunID            string
+	SteerTargetRunID string
+	Prov             string
+	Model            string
+	Stop             string
+	ErrMsg           string
+	CallID           string
+	IsError          bool
+	Usage            *BrainUsage
 }
 
 func clipTraceText(s string) string {
@@ -131,6 +132,16 @@ func traceTextOf(content any) string {
 			}
 		}
 		return strings.Join(parts, "\n")
+	case []any:
+		var parts []string
+		for _, item := range v {
+			if blk, ok := item.(map[string]any); ok {
+				if txt, ok := blk["text"].(string); ok {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		return strings.Join(parts, "\n")
 	}
 	return ""
 }
@@ -142,8 +153,17 @@ func traceStepsOf(content any) []BrainStep {
 		}
 		return []BrainStep{{Type: "text", Text: clipTraceText(s)}}
 	}
-	blocks, ok := content.([]map[string]any)
-	if !ok {
+	var blocks []map[string]any
+	switch v := content.(type) {
+	case []map[string]any:
+		blocks = v
+	case []any:
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				blocks = append(blocks, m)
+			}
+		}
+	default:
 		return nil
 	}
 	var out []BrainStep
@@ -181,12 +201,11 @@ func traceStepsOf(content any) []BrainStep {
 // BrainTurns is a 1:1 port of `brainTurns` in kazusa-ref `perception/brain-trace.ts`.
 func BrainTurns(rows []TranscriptRow) []BrainTurn {
 	var turns []BrainTurn
-	toolStepIdx := make(map[string][2]int) // toolCallID -> [turnIdx, callIdx, ...] handled via pointer below
-	_ = toolStepIdx
 	toolPtrs := make(map[string]*BrainStep)
 
 	var prompts []string
 	var promptAt int64
+	promptID := ""
 	activeRunID := ""
 
 	openTurn := func(id string, at int64) {
@@ -206,17 +225,26 @@ func BrainTurns(rows []TranscriptRow) []BrainTurn {
 		})
 		prompts = nil
 		promptAt = 0
+		promptID = ""
 	}
 
 	for _, row := range rows {
 		switch row.Role {
 		case "user":
+			if row.SteerTargetRunID != "" && len(turns) > 0 {
+				if txt := traceTextOf(row.Content); txt != "" {
+					turns[len(turns)-1].Prompts = append(turns[len(turns)-1].Prompts, clipTraceText(txt))
+				}
+				continue
+			}
+			if promptID != "" {
+				openTurn("waiting:"+promptID, 0)
+			}
+			promptID = row.EntryID
 			if txt := traceTextOf(row.Content); txt != "" {
 				prompts = append(prompts, clipTraceText(txt))
 			}
-			if promptAt == 0 {
-				promptAt = row.TS
-			}
+			promptAt = row.TS
 		case "assistant":
 			if len(turns) == 0 || row.RunID == "" || row.RunID != activeRunID {
 				id := row.RunID
@@ -231,6 +259,7 @@ func BrainTurns(rows []TranscriptRow) []BrainTurn {
 				turns[ti].Prompts = append(turns[ti].Prompts, prompts...)
 				prompts = nil
 				promptAt = 0
+				promptID = ""
 			}
 			steps := traceStepsOf(row.Content)
 			hasTool := false
@@ -280,8 +309,8 @@ func BrainTurns(rows []TranscriptRow) []BrainTurn {
 			}
 		}
 	}
-	if len(prompts) > 0 && len(rows) > 0 {
-		openTurn("waiting:"+rows[len(rows)-1].EntryID, 0)
+	if promptID != "" {
+		openTurn("waiting:"+promptID, 0)
 	}
 	return turns
 }
@@ -300,7 +329,7 @@ func WithClosings(turns []BrainTurn, closings []Closing) []BrainTurn {
 		}
 		if idx < 0 {
 			for i := len(told) - 1; i >= 0; i-- {
-				if told[i].At > 0 && told[i].At <= cl.Call.At {
+				if told[i].At <= cl.Call.At {
 					idx = i
 					break
 				}
@@ -354,43 +383,46 @@ func WithRun(turns []BrainTurn, run *BrainRunView, runID string) []BrainTurn {
 	return out
 }
 
-// WithFailure is a 1:1 port of `withFailure` in kazusa-ref `perception/brain-trace.ts`.
+// WithFailure is a 1:1 port of `withFailure` in kazusa-ref `perception/brain-trace.ts:304-333`.
 func WithFailure(turns []BrainTurn, failure *RunFailure) []BrainTurn {
 	out := append([]BrainTurn(nil), turns...)
 	if failure == nil {
 		return out
 	}
+	var over, now []BrainTurn
 	if len(out) > 0 && out[len(out)-1].Run != nil {
-		// A turn with a live run came after the failure.
-		return out
+		over = append([]BrainTurn(nil), out[:len(out)-1]...)
+		now = append([]BrainTurn(nil), out[len(out)-1:]...)
+	} else {
+		over = out
 	}
 	told := *failure
 	told.RunID = ""
 	target := -1
-	for i := range out {
-		if out[i].ID == failure.RunID {
+	for i := range over {
+		if over[i].ID == failure.RunID {
 			target = i
 			break
 		}
 	}
-	if target < 0 && len(out) > 0 && strings.HasPrefix(out[len(out)-1].ID, "waiting:") {
-		target = len(out) - 1
+	if target < 0 && len(over) > 0 && strings.HasPrefix(over[len(over)-1].ID, "waiting:") {
+		target = len(over) - 1
 	}
 	if target >= 0 {
 		recorded := false
-		for _, c := range out[target].Calls {
+		for _, c := range over[target].Calls {
 			if c.Error != "" {
 				recorded = true
 				break
 			}
 		}
 		if !recorded {
-			out[target].Error = failure.Error
+			over[target].Error = failure.Error
 		}
-		out[target].Failure = &told
-		return out
+		over[target].Failure = &told
+		return append(over, now...)
 	}
-	return append(out, BrainTurn{
+	over = append(over, BrainTurn{
 		ID:      failure.RunID,
 		At:      failure.At,
 		Prompts: []string{},
@@ -398,4 +430,5 @@ func WithFailure(turns []BrainTurn, failure *RunFailure) []BrainTurn {
 		Error:   failure.Error,
 		Failure: &told,
 	})
+	return append(over, now...)
 }

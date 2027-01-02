@@ -2,10 +2,65 @@ package memory
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
 )
+
+// StorySought mirrors `STORY.sought` in kazusa-ref `memory/retrieve.ts:150` (#292).
+const StorySought = 0.55
+
+func entityNearness(e RenderEntityInput) float64 {
+	for _, sig := range e.Signals {
+		if sig == SigMention {
+			return math.Inf(1)
+		}
+	}
+	if e.Recalled != nil {
+		return *e.Recalled
+	}
+	return 0
+}
+
+// NearestStory returns the personal story entity nearest to the query, preferring mentions (#292).
+func NearestStory(entities []RenderEntityInput) (RenderEntityInput, bool) {
+	var best RenderEntityInput
+	found := false
+	for _, e := range entities {
+		if e.Personal == nil || e.Personal.Kind != "story" {
+			continue
+		}
+		if !found || entityNearness(e) > entityNearness(best) {
+			best = e
+			found = true
+		}
+	}
+	return best, found
+}
+
+// WithNearestStory ensures the nearest sought story keeps a slot in `kept` when its nearness >= StorySought (#292).
+func WithNearestStory(found []RenderEntityInput, kept []RenderEntityInput) []RenderEntityInput {
+	if len(kept) == 0 {
+		return kept
+	}
+	story, ok := NearestStory(found)
+	if !ok {
+		return kept
+	}
+	for _, k := range kept {
+		if k.ID == story.ID {
+			return kept
+		}
+	}
+	if entityNearness(story) < StorySought {
+		return kept
+	}
+	out := make([]RenderEntityInput, len(kept))
+	copy(out, kept)
+	out[len(out)-1] = story
+	return out
+}
 
 // EpisodeRecallOptions configures episode search inside `RecallMode`.
 type EpisodeRecallOptions struct {

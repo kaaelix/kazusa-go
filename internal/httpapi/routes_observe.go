@@ -14,27 +14,23 @@ import (
 )
 
 var defaultCapabilities = map[string]string{
-	"clock":         "live",
-	"characters":    "live",
-	"status":        "live",
-	"chats":         "live",
-	"observe":       "live",
-	"timeline":      "live",
-	"places":        "live",
-	"location":      "live",
-	"relationships": "unavailable",
-	"attention":     "unavailable",
-	"desires":       "live",
-	"stage":         "live",
-	"models":        "live",
-	"simulation":    "live",
-	"general":       "live",
-	"wiki":          "live",
-	"brain":         "live",
-	"usage":         "live",
-	"context":       "live",
-	"scene":         "live",
-	"stats":         "live",
+	"clock":      "live",
+	"characters": "live",
+	"status":     "live",
+	"chats":      "live",
+	"observe":    "live",
+	"timeline":   "live",
+	"desires":    "live",
+	"stage":      "live",
+	"models":     "live",
+	"simulation": "live",
+	"general":    "live",
+	"wiki":       "live",
+	"brain":      "live",
+	"usage":      "live",
+	"context":    "live",
+	"scene":      "live",
+	"stats":      "live",
 }
 
 func (s *Server) registerObserveRoutes(mux *http.ServeMux) {
@@ -70,12 +66,14 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	meta := s.loadWorldMeta()
-	caps := make(map[string]string, len(defaultCapabilities))
+	caps := make(map[string]string, len(defaultCapabilities)+2)
 	for k, v := range defaultCapabilities {
 		caps[k] = v
 	}
-	caps["relationships"] = "live"
-	caps["attention"] = "live"
+	if s.worldMap != nil {
+		caps["places"] = "live"
+		caps["location"] = "live"
+	}
 	operator := map[string]string{"id": meta.UserID, "name": meta.UserName}
 	if !isOwner {
 		if v, ok := AuthViewerFromContext(r.Context()); ok && v.Person != nil {
@@ -108,6 +106,18 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 			}
 			if pkg.Kazusa.VisitorNote != "" {
 				worldObj["visitorNote"] = pkg.Kazusa.VisitorNote
+			}
+		}
+		var worldCfg struct {
+			Accent      string `json:"accent"`
+			VisitorNote string `json:"visitorNote"`
+		}
+		if s.pluginConfig().Decode("world", &worldCfg) {
+			if worldCfg.Accent != "" {
+				worldObj["accent"] = worldCfg.Accent
+			}
+			if worldCfg.VisitorNote != "" {
+				worldObj["visitorNote"] = worldCfg.VisitorNote
 			}
 		}
 		if upd := world.AvailableUpdate(wr); upd != nil {
@@ -144,23 +154,19 @@ func (s *Server) handleKazusaWorld(w http.ResponseWriter, r *http.Request) {
 		// Match @kazusa/client WorldResponseSchema (`packages/client/src/index.ts:736-738`):
 		// `players: z.array(z.object({ person: ActorSchema, character: z.string() })).optional()`.
 		playersList := make([]map[string]any, 0)
-		if chars, err := s.store.ListCharacters(); err == nil {
-			for _, c := range chars {
-				if sr := s.stage.Get(c.ID); sr.PlayedBy != "" {
-					pName := sr.PlayerName
-					if pName == "" {
-						if sr.PlayedBy == meta.UserID || sr.PlayedBy == "owner" {
-							pName = meta.UserName
-						} else {
-							pName = s.actorName(sr.PlayedBy)
-						}
-					}
-					playersList = append(playersList, map[string]any{
-						"person":    map[string]string{"id": sr.PlayedBy, "name": pName},
-						"character": c.ID,
-					})
+		for _, pl := range s.stage.Players() {
+			pName := pl.Person.Name
+			if pName == "" || pName == pl.Person.ID {
+				if pl.Person.ID == meta.UserID || pl.Person.ID == "owner" {
+					pName = meta.UserName
+				} else {
+					pName = s.actorName(pl.Person.ID)
 				}
 			}
+			playersList = append(playersList, map[string]any{
+				"person":    map[string]string{"id": pl.Person.ID, "name": pName},
+				"character": pl.Character,
+			})
 		}
 		resp["players"] = playersList
 	}
@@ -292,11 +298,7 @@ func (s *Server) handleKazusaVoiceCast(w http.ResponseWriter, r *http.Request) {
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ids": []string{}, "auto": false})
 		return
 	}
-	var sel struct {
-		Voice string `json:"voice"`
-	}
-	_ = s.store.GetWorldJSON("model_selection", &sel)
-	picked := strings.TrimSpace(sel.Voice)
+	picked := strings.TrimSpace(s.readModelSelection().Voice)
 	if picked == "" || strings.EqualFold(picked, "off") {
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ids": []string{}, "auto": false})
 		return

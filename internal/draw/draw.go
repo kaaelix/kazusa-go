@@ -307,7 +307,7 @@ func render(source PictureSource) ([]byte, bool) {
 	out := whole
 	if source.Cut != nil {
 		left, top, side := source.Cut[0], source.Cut[1], source.Cut[2]
-		if side <= 0 {
+		if side <= 0 || side > 4096 {
 			return nil, false
 		}
 		square := &Pixels{

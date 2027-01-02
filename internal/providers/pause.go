@@ -14,6 +14,13 @@ type ProfileStats struct {
 	CooldownUntil  int64
 	CooldownReason string
 	LastFailureAt  int64
+	ErrorCount     int
+	FailureCounts  map[string]int
+}
+
+// IsAuthCooldownBypassed mirrors OpenClaw `isAuthCooldownBypassedForProvider` cited in `providers/pause.ts:23-25`.
+func IsAuthCooldownBypassed(provider string) bool {
+	return provider == "openrouter" || provider == "kilocode"
 }
 
 // ProblemOf returns "credit", "key", or "" if the owner must intervene.
@@ -39,7 +46,7 @@ func ProblemOf(stats *ProfileStats, now int64) string {
 func ProviderProblem(store map[string]*ProfileStats, profiles []string, provider string, now, since int64) string {
 	ids := profiles
 	if len(ids) == 0 {
-		ids = []string{"inline-api-key:" + provider}
+		ids = []string{InlineKeyID(provider)}
 	}
 	fresh := ""
 	for _, id := range ids {
@@ -75,19 +82,23 @@ func (pt *PauseTracker) RecordFailure(provider, problem string, nowMS int64) str
 	if pt == nil || provider == "" || (problem != "credit" && problem != "key") {
 		return ""
 	}
+	if IsAuthCooldownBypassed(provider) {
+		return ""
+	}
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 	if nowMS < pt.lastResumedAt {
 		// Stale failure from before the owner resumed the clock.
 		return ""
 	}
-	id := "inline-api-key:" + provider
+	id := InlineKeyID(provider)
 	st := pt.stats[id]
 	if st == nil {
 		st = &ProfileStats{}
 		pt.stats[id] = st
 	}
 	st.LastFailureAt = nowMS
+	st.ErrorCount++
 	if problem == "credit" {
 		st.DisabledUntil = nowMS + billingDisableMS
 		st.DisabledReason = "billing"
@@ -104,7 +115,7 @@ func (pt *PauseTracker) ClearProvider(provider string) {
 		return
 	}
 	pt.mu.Lock()
-	delete(pt.stats, "inline-api-key:"+provider)
+	delete(pt.stats, InlineKeyID(provider))
 	pt.mu.Unlock()
 }
 

@@ -1,6 +1,7 @@
 package scene
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -10,13 +11,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 )
 
 var (
-	pictureNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
-	clockTimeRe   = regexp.MustCompile(`^(?:[01]\d|2[0-3]):[0-5]\d$`)
-	RestingMoods  = []string{"neutral", "calm", "content", "happy"}
+	clockTimeRe  = regexp.MustCompile(`^(?:[01]\d|2[0-3]):[0-5]\d$`)
+	RestingMoods = []string{"neutral", "calm", "content", "happy"}
 )
+
+func isPictureName(name string) bool {
+	return core.IsPictureName(name)
+}
 
 type SceneTimeBand struct {
 	Name string `json:"name"`
@@ -25,17 +31,20 @@ type SceneTimeBand struct {
 
 // ValidateSceneTimes validates and sorts scene times-of-day (`scene/config.ts`).
 func ValidateSceneTimes(times []SceneTimeBand) ([]SceneTimeBand, error) {
-	if len(times) == 0 {
+	if times == nil {
 		return []SceneTimeBand{
 			{Name: "day", From: "06:00"},
 			{Name: "dusk", From: "17:00"},
 			{Name: "night", From: "19:00"},
 		}, nil
 	}
+	if len(times) == 0 {
+		return nil, fmt.Errorf("times must contain at least one time of day")
+	}
 	seenName := make(map[string]bool)
 	seenFrom := make(map[string]bool)
 	for _, t := range times {
-		if !pictureNameRe.MatchString(t.Name) {
+		if !isPictureName(t.Name) {
 			return nil, fmt.Errorf("invalid time name %q", t.Name)
 		}
 		if !clockTimeRe.MatchString(t.From) {
@@ -75,11 +84,24 @@ var sceneImgTypes = map[string]string{
 	".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif",
 }
 
+// ValidateSceneTimesStrict decodes raw JSON rejecting unknown keys and empty arrays (`scene/config.ts`).
+func ValidateSceneTimesStrict(raw []byte) ([]SceneTimeBand, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var doc struct {
+		Times []SceneTimeBand `json:"times"`
+	}
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	return ValidateSceneTimes(doc.Times)
+}
+
 func splitPrefix(name string, declared map[string]string) (prefix, rest string) {
-	// Longest-prefix-first matching (`scene/backdrops.ts`) so overlapping prefixes are deterministic.
+	// Longest-prefix-first matching (`picture-names.ts:7-23`): requires non-empty key and non-empty rest.
 	best := ""
 	for k := range declared {
-		if strings.HasPrefix(name, k+"-") && (len(k) > len(best) || (len(k) == len(best) && k < best)) {
+		if k != "" && strings.HasPrefix(name, k+"-") && len(name) > len(k)+1 && (len(k) > len(best) || (len(k) == len(best) && k < best)) {
 			best = k
 		}
 	}
@@ -93,9 +115,31 @@ func BackdropsBeside(wikiDir string) string {
 	return filepath.Join(filepath.Dir(wikiDir), "backdrops")
 }
 
+func readBackdropStates(manifestPath string) map[string]string {
+	b, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return map[string]string{}
+	}
+	var root struct {
+		States map[string]string `json:"states"`
+	}
+	if err := json.Unmarshal(b, &root); err != nil {
+		return map[string]string{}
+	}
+	for k, v := range root.States {
+		if k == "" || strings.TrimSpace(v) == "" {
+			return map[string]string{}
+		}
+	}
+	if root.States == nil {
+		return map[string]string{}
+	}
+	return root.States
+}
+
 // ReadBackdropSet reads `<libraryDir>/<set>` with optional `backdrops.json` states (`scene/backdrops.ts`).
 func ReadBackdropSet(libraryDir, setName string) (BackdropSet, bool) {
-	if !pictureNameRe.MatchString(setName) {
+	if !isPictureName(setName) {
 		return BackdropSet{}, false
 	}
 	dir := filepath.Join(libraryDir, setName)
@@ -103,40 +147,44 @@ func ReadBackdropSet(libraryDir, setName string) (BackdropSet, bool) {
 	if err != nil {
 		return BackdropSet{}, false
 	}
-	var manifest struct {
-		States map[string]string `json:"states"`
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, "backdrops.json")); err == nil {
-		_ = json.Unmarshal(b, &manifest)
-	}
+	sort.Strings(names)
+	states := readBackdropStates(filepath.Join(dir, "backdrops.json"))
 	set := BackdropSet{
 		Files:  make(map[string]BackdropFile),
 		States: make(map[string]string),
 	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(e.Name()))
+	seen := make(map[string]bool)
+	for _, entryName := range names {
+		rawExt := filepath.Ext(entryName)
+		ext := strings.ToLower(rawExt)
 		ct, ok := sceneImgTypes[ext]
 		if !ok {
 			continue
 		}
-		fi, err := e.Info()
+		name := entryName[:len(entryName)-len(rawExt)]
+		if !isPictureName(name) || seen[name] {
+			continue
+		}
+		full := filepath.Join(dir, entryName)
+		// Follow symlinks for mtime (`pictures.ts:70-76`).
+		fi, err := os.Stat(full)
 		if err != nil {
 			continue
 		}
-		name := strings.TrimSuffix(e.Name(), ext)
-		if !pictureNameRe.MatchString(name) {
-			continue
-		}
-		prefix, rest := splitPrefix(name, manifest.States)
+		seen[name] = true
+		prefix, rest := splitPrefix(name, states)
 		if prefix != "" {
-			set.States[prefix] = manifest.States[prefix]
+			set.States[prefix] = states[prefix]
 		}
 		set.Files[name] = BackdropFile{
 			Name:        name,
-			File:        filepath.Join(dir, e.Name()),
+			File:        full,
 			ContentType: ct,
 			Version:     strconv.FormatInt(fi.ModTime().UnixMilli(), 36),
 			State:       prefix,
@@ -147,7 +195,8 @@ func ReadBackdropSet(libraryDir, setName string) (BackdropSet, bool) {
 	if len(set.Order) == 0 {
 		return BackdropSet{}, false
 	}
-	sort.Strings(set.Order)
+	// Match `byFileName` (`pictures.ts:97,108`): `gym-happy.webp` before `gym.webp`.
+	sort.Slice(set.Order, func(i, j int) bool { return set.Order[i]+"." < set.Order[j]+"." })
 	return set, true
 }
 

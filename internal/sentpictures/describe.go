@@ -39,6 +39,7 @@ type Describer struct {
 	Client        *http.Client
 	Prompt        string
 	CaptionPrompt string
+	PromptLoader  func() (prompt, captionPrompt string)
 	flightMu      sync.Mutex
 	inFlight      map[string]*describeFlight
 }
@@ -84,13 +85,23 @@ func (d *Describer) Describe(ctx context.Context, ref Ref, caption string) (stri
 	d.inFlight[flightKey] = fl
 	d.flightMu.Unlock()
 
-	desc, err := d.describeUncached(ctx, ref, caption)
-	fl.desc, fl.err = desc, err
-	close(fl.done)
-	d.flightMu.Lock()
-	delete(d.inFlight, flightKey)
-	d.flightMu.Unlock()
-	return desc, err
+	// Detach singleflight context so caller 1 cancelling never breaks caller 2 (`sent-pictures/register.ts:151-189`).
+	jobCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	go func() {
+		defer cancel()
+		desc, err := d.describeUncached(jobCtx, ref, caption)
+		fl.desc, fl.err = desc, err
+		close(fl.done)
+		d.flightMu.Lock()
+		delete(d.inFlight, flightKey)
+		d.flightMu.Unlock()
+	}()
+	select {
+	case <-fl.done:
+		return fl.desc, fl.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption string) (string, error) {
@@ -110,10 +121,21 @@ func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption strin
 		return "", errors.New("unsupported sent picture type")
 	}
 	prompt := d.Prompt
+	captionPrompt := d.CaptionPrompt
+	if d.PromptLoader != nil {
+		if lp, lcp := d.PromptLoader(); strings.TrimSpace(lp) != "" || strings.TrimSpace(lcp) != "" {
+			if strings.TrimSpace(lp) != "" {
+				prompt = lp
+			}
+			if strings.TrimSpace(lcp) != "" {
+				captionPrompt = lcp
+			}
+		}
+	}
 	if strings.TrimSpace(prompt) == "" {
 		prompt = DefaultDescribePrompt
 	}
-	textPrompt := FormatDescribePrompt(prompt, d.CaptionPrompt, caption)
+	textPrompt := FormatDescribePrompt(prompt, captionPrompt, caption)
 	b64 := base64.StdEncoding.EncodeToString(data)
 
 	client := d.Client
@@ -121,11 +143,11 @@ func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption strin
 		client = &http.Client{Timeout: 60 * time.Second}
 	}
 	lowBase := strings.ToLower(ep.BaseURL)
-	isAnthropic := strings.Contains(lowBase, "anthropic.com") || (strings.HasPrefix(strings.ToLower(ep.Model), "claude") && !strings.Contains(lowBase, "openrouter") && !strings.Contains(lowBase, "openrp"))
+	isAnthropic := strings.Contains(lowBase, "anthropic.com")
 	if isAnthropic {
 		payload := map[string]any{
 			"model":      ep.Model,
-			"max_tokens": 256,
+			"max_tokens": 512,
 			"messages": []map[string]any{{
 				"role": "user",
 				"content": []map[string]any{
@@ -186,7 +208,7 @@ func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption strin
 	dataURL := "data:" + mime + ";base64," + b64
 	payload := map[string]any{
 		"model":      ep.Model,
-		"max_tokens": 256,
+		"max_tokens": 512,
 		"messages": []map[string]any{
 			{
 				"role": "user",
@@ -225,7 +247,7 @@ func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption strin
 	var parsed struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content any `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -235,7 +257,22 @@ func (d *Describer) describeUncached(ctx context.Context, ref Ref, caption strin
 	if len(parsed.Choices) == 0 {
 		return "", errors.New("vision API returned no choices")
 	}
-	desc := PlainDescription(parsed.Choices[0].Message.Content)
+	var contentText string
+	switch c := parsed.Choices[0].Message.Content.(type) {
+	case string:
+		contentText = c
+	case []any:
+		var parts []string
+		for _, item := range c {
+			if m, ok := item.(map[string]any); ok {
+				if t, ok := m["text"].(string); ok && strings.TrimSpace(t) != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		contentText = strings.Join(parts, " ")
+	}
+	desc := PlainDescription(contentText)
 	if desc == "" {
 		return "", errors.New("vision API returned empty description")
 	}

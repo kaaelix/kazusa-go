@@ -97,7 +97,7 @@ func (c *Client) speakOpenAIStyle(ctx context.Context, req SpeakRequest) ([]byte
 		return nil, "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
+	if apiKey != "" && apiKey != "local" {
 		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := c.http.Do(httpReq)
@@ -110,7 +110,11 @@ func (c *Client) speakOpenAIStyle(ctx context.Context, req SpeakRequest) ([]byte
 		return nil, "", err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("tts HTTP %d: %s", resp.StatusCode, string(data))
+		errTxt := string(data)
+		if len(errTxt) > 300 {
+			errTxt = errTxt[:300]
+		}
+		return nil, "", fmt.Errorf("tts HTTP %d: %s", resp.StatusCode, strings.TrimSpace(errTxt))
 	}
 	ct := resp.Header.Get("Content-Type")
 	if ct == "" {
@@ -131,12 +135,19 @@ func (c *Client) speakElevenLabs(ctx context.Context, req SpeakRequest) ([]byte,
 	if apiKey == "" {
 		apiKey = c.apiKey
 	}
-	payload, _ := json.Marshal(map[string]any{
+	if apiKey == "" {
+		return nil, "", fmt.Errorf("elevenlabs API key is required")
+	}
+	bodyMap := map[string]any{
 		"text":     req.Text,
 		"model_id": modelID,
-	})
-	url := fmt.Sprintf("https://api.elevenlabs.io/v1/text-to-speech/%s", req.VoiceID)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	}
+	for k, v := range req.ExtraBody {
+		bodyMap[k] = v
+	}
+	payload, _ := json.Marshal(bodyMap)
+	endpoint := fmt.Sprintf("https://api.elevenlabs.io/v1/text-to-speech/%s", url.PathEscape(req.VoiceID))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, "", err
 	}
@@ -152,9 +163,17 @@ func (c *Client) speakElevenLabs(ctx context.Context, req SpeakRequest) ([]byte,
 		return nil, "", err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("elevenlabs HTTP %d: %s", resp.StatusCode, string(data))
+		errTxt := string(data)
+		if len(errTxt) > 300 {
+			errTxt = errTxt[:300]
+		}
+		return nil, "", fmt.Errorf("elevenlabs HTTP %d: %s", resp.StatusCode, strings.TrimSpace(errTxt))
 	}
-	return data, "audio/mpeg", nil
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "audio/mpeg"
+	}
+	return data, ct, nil
 }
 
 // speakGemini synthesizes speech via Google Gemini native audio `generateContent`

@@ -88,7 +88,7 @@ func findSourcePage(root, id string) string {
 			}
 			return nil
 		}
-		if !d.IsDir() && d.Name() == name {
+		if d.Type().IsRegular() && d.Name() == name {
 			found = p
 			return fs.SkipAll
 		}

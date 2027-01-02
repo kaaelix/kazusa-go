@@ -65,43 +65,39 @@ type FullWorldMap struct {
 }
 
 var (
-	reH1Opening   = regexp.MustCompile(`^\s*# [^\n]*(?:\n|$)`)
+	reH1Opening   = regexp.MustCompile(`^#(?:[ \t][^\n]*)?\n+`)
+	reH2Split     = regexp.MustCompile(`(?m)^## `)
 	reBacktickID  = regexp.MustCompile("`([^`]+)`")
-	reFirstDot    = regexp.MustCompile(`^([\s\S]*?[.!?。！？])(?:\s|$)`)
+	reFirstDot    = regexp.MustCompile(`^(.+?[.!?。！？])(?:\s|$)`)
+	reCollapseWS  = regexp.MustCompile(`\s+`)
 )
 
 func firstSentenceText(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
+	flat := strings.TrimSpace(reCollapseWS.ReplaceAllString(s, " "))
+	if flat == "" {
 		return ""
 	}
-	if m := reFirstDot.FindStringSubmatch(s); len(m) == 2 {
+	if m := reFirstDot.FindStringSubmatch(flat); len(m) == 2 {
 		return strings.TrimSpace(m[1])
 	}
-	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-		return strings.TrimSpace(s[:idx])
-	}
-	return s
+	return flat
 }
 
 func openingOf(body string) string {
 	trimmed := reH1Opening.ReplaceAllString(body, "")
-	parts := strings.Split(trimmed, "\n## ")
+	parts := reH2Split.Split(trimmed, 2)
 	return strings.TrimSpace(parts[0])
 }
 
 // ParsePlace parses a World Wiki place Markdown file (`location/map.ts`).
 func ParsePlace(text string) (Place, error) {
 	norm := strings.ReplaceAll(text, "\r\n", "\n")
-	if !strings.HasPrefix(norm, "---\n") {
+	fmMatch := reOpeningFM.FindStringSubmatchIndex(norm)
+	if fmMatch == nil {
 		return Place{}, fmt.Errorf("missing YAML front matter")
 	}
-	idx := strings.Index(norm[4:], "\n---")
-	if idx < 0 {
-		return Place{}, fmt.Errorf("unterminated YAML front matter")
-	}
-	fmRaw := norm[4 : 4+idx]
-	body := strings.TrimPrefix(norm[4+idx+4:], "\n")
+	fmRaw := norm[fmMatch[2]:fmMatch[3]]
+	body := strings.TrimSpace(norm[fmMatch[1]:])
 
 	var raw map[string]any
 	if err := yaml.Unmarshal([]byte(fmRaw), &raw); err != nil {
@@ -149,7 +145,7 @@ func ParsePlace(text string) (Place, error) {
 	entryMinutes := 1.0
 	if v, ok := raw["entry_minutes"]; ok && v != nil {
 		f, ok := toFloat(v)
-		if !ok || f < 0 {
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
 			return Place{}, fmt.Errorf("invalid entry_minutes %v", v)
 		}
 		entryMinutes = f
@@ -158,12 +154,22 @@ func ParsePlace(text string) (Place, error) {
 	if mc, ok := raw["map"].(map[string]any); ok {
 		x, okX := toFloat(mc["x"])
 		y, okY := toFloat(mc["y"])
-		if okX && okY && !math.IsNaN(x) && !math.IsNaN(y) {
+		if okX && okY && !math.IsNaN(x) && !math.IsInf(x, 0) && !math.IsNaN(y) && !math.IsInf(y, 0) {
 			plane := ""
-			if pl, ok := mc["plane"].(string); ok {
-				plane = strings.TrimSpace(pl)
+			validPlane := true
+			if rawPlane, hasPlane := mc["plane"]; hasPlane && rawPlane != nil {
+				if pl, ok := rawPlane.(string); ok {
+					plane = strings.TrimSpace(pl)
+					if plane == "" {
+						validPlane = false
+					}
+				} else {
+					validPlane = false
+				}
 			}
-			mapCoord = &markdown.MapCoord{Plane: plane, X: x, Y: y}
+			if validPlane {
+				mapCoord = &markdown.MapCoord{Plane: plane, X: x, Y: y}
+			}
 		}
 	}
 	backdrop := ""
@@ -390,11 +396,11 @@ func BuildMap(list []Place, backdrops map[string]bool) *FullWorldMap {
 	}
 	byName := func(ids []string) {
 		sort.Slice(ids, func(i, j int) bool {
-			ni, nj := places[ids[i]].Name, places[ids[j]].Name
+			ni, nj := strings.ToLower(places[ids[i]].Name), strings.ToLower(places[ids[j]].Name)
 			if ni != nj {
 				return ni < nj
 			}
-			return ids[i] < ids[j]
+			return strings.ToLower(ids[i]) < strings.ToLower(ids[j])
 		})
 	}
 	for _, list := range children {
@@ -601,10 +607,10 @@ func (m *FullWorldMap) ResolvePlaceFull(text string) (Place, bool) {
 func (m *FullWorldMap) VisibleFromFull(from string) []string {
 	p, ok := m.Places[from]
 	if !ok {
-		return nil
+		return []string{}
 	}
 	seen := map[string]bool{}
-	var out []string
+	out := make([]string, 0)
 	add := func(id string) {
 		if !seen[id] {
 			seen[id] = true
@@ -646,7 +652,7 @@ func (m *FullWorldMap) RenderTravelTimes(from string, ids []string, limit int) s
 		}
 		return reachable[i] < reachable[j]
 	})
-	if limit > 0 && len(reachable) > limit {
+	if limit >= 0 && len(reachable) > limit {
 		reachable = reachable[:limit]
 	}
 	parts := make([]string, len(reachable))

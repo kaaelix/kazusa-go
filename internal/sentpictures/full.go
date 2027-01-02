@@ -38,8 +38,13 @@ var (
 	reSentPicName = regexp.MustCompile(`^([a-f0-9]{64})\.(webp|png|jpg|gif|avif)$`)
 	reListPrefix  = regexp.MustCompile(`(?m)^\s*(?:[-*+]|\d+[.)])\s+`)
 	reHeadingPref = regexp.MustCompile(`(?m)^#+\s*`)
-	reMarkdown    = regexp.MustCompile(`\*\*|__|`)
 )
+
+// Ref identifies a stored sent picture by its SHA-256 hex digest and file extension.
+type Ref struct {
+	ID  string
+	Ext string
+}
 
 // SentPicturesDir mirrors `sentPicturesDir` in `sent-pictures/place.ts`.
 func SentPicturesDir(stateDir string) string {
@@ -260,7 +265,7 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 
 	mux.HandleFunc("GET /kazusa/sent-picture", func(w http.ResponseWriter, r *http.Request) {
 		ref, ok := ParseSentPictureName(r.URL.Query().Get("id"))
-		if !ok || !httphelper.SendPicture(w, SentPictureFile(ref, deps.Dir), SentPictureType(ref)) {
+		if !ok || !httphelper.SendPicturePrivate(w, SentPictureFile(ref, deps.Dir), SentPictureType(ref)) {
 			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "No such picture."})
 		}
 	})
@@ -277,6 +282,10 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			}
 			ref, ok := ParseSentPictureName(body.ID)
 			if !ok {
+				httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "No such picture."})
+				return
+			}
+			if _, err := os.Stat(SentPictureFile(ref, deps.Dir)); os.IsNotExist(err) {
 				httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "No such picture."})
 				return
 			}
@@ -338,5 +347,3 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 		httphelper.SendJSON(w, http.StatusOK, response(false))
 	})
 }
-
-var _ = reMarkdown

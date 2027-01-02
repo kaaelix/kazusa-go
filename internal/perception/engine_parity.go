@@ -86,11 +86,13 @@ func BatchWithPlayers(items []PendingItem, maxCount, maxChars int) []PendingItem
 	chars := 0
 	count := 0
 	for _, it := range ordered {
-		if (maxCount > 0 && count >= maxCount) || (maxChars > 0 && count > 0 && chars+len(it.Text) > maxChars) {
+		if (maxCount > 0 && count >= maxCount) || (maxChars > 0 && chars+len(it.Text) > maxChars) {
 			break
 		}
 		chosen[StimulusKeySHA256(it.SessionKey, it.ID)] = true
-		count++
+		if !it.Paced {
+			count++
+		}
 		chars += len(it.Text)
 	}
 	out := make([]PendingItem, 0, len(chosen))
@@ -170,7 +172,7 @@ func MootChatter(pending []PendingItem, reserved map[string]bool, simNowMS, stal
 		return nil
 	}
 	saidAt := func(it PendingItem) int64 {
-		if it.BurstAt > 0 {
+		if it.BurstAt != 0 {
 			return it.BurstAt
 		}
 		return it.Timestamp

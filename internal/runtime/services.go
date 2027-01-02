@@ -95,6 +95,11 @@ func (r *Runtime) Tools() *ToolRegistry {
 }
 
 func (r *Runtime) Start(parent context.Context) {
+	type startEntry struct {
+		id string
+		fn ServiceFn
+		st *ServiceStatus
+	}
 	r.mu.Lock()
 	if r.cancel != nil {
 		r.mu.Unlock()
@@ -102,26 +107,38 @@ func (r *Runtime) Start(parent context.Context) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	r.cancel = cancel
-	r.Bus.Emit(ctx, HookGatewayStart, &HookEvent{})
+	entries := make([]startEntry, 0, len(r.services))
 	for id, fn := range r.services {
 		st := r.statuses[id]
 		st.Running = true
 		st.LastErr = ""
-		idCopy, fnCopy, stCopy := id, fn, st
+		entries = append(entries, startEntry{id: id, fn: fn, st: st})
+	}
+	r.mu.Unlock()
+	// Emit outside r.mu so HookGatewayStart subscribers can call RegisterService/RPC/Snapshot.
+	r.Bus.Emit(ctx, HookGatewayStart, &HookEvent{})
+	for _, e := range entries {
+		e := e
 		r.wg.Add(1)
 		go func() {
 			defer r.wg.Done()
-			err := fnCopy(ctx)
+			var err error
+			func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						err = fmt.Errorf("service %s panic: %v", e.id, rec)
+					}
+				}()
+				err = e.fn(ctx)
+			}()
 			r.mu.Lock()
-			stCopy.Running = false
+			e.st.Running = false
 			if err != nil && ctx.Err() == nil {
-				stCopy.LastErr = err.Error()
+				e.st.LastErr = err.Error()
 			}
 			r.mu.Unlock()
-			_ = idCopy
 		}()
 	}
-	r.mu.Unlock()
 }
 
 func (r *Runtime) Stop() {

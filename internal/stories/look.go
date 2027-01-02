@@ -24,7 +24,8 @@ type StatesReview interface {
 // LookDeps mirrors `LookDeps` in kazusa-ref `stories/look.ts`.
 type LookDeps struct {
 	ListenDeps
-	Config StoriesConfig
+	Config      StoriesConfig
+	ModelsReady func() bool // Optional startup gate (`models/ready.ts`, #291).
 	Text   func(ref string, values map[string]string, agentID string) string
 	Ask    func(ctx context.Context, prompt string, maxTokens int) (string, error)
 	Decide func(ctx context.Context, agentID string, batch decisions.Batch, rubricVersion string) (map[string]decisions.Answer, error)
@@ -77,7 +78,7 @@ const (
 func linesChars(lines []Line) int {
 	total := 0
 	for _, l := range lines {
-		total += len(l.Text)
+		total += utf16Len(l.Text)
 	}
 	return total
 }
@@ -109,7 +110,7 @@ func Due(deps LookDeps) []string {
 func oldestLines(lines []Line, maxChars int) []Line {
 	chars := 0
 	for i, l := range lines {
-		chars += len(l.Text)
+		chars += utf16Len(l.Text)
 		if chars > maxChars && i > 0 {
 			return append([]Line(nil), lines[:i]...)
 		}
@@ -191,7 +192,7 @@ func stateIDsOf(people []memory.Speaker) []string {
 func statesOfAnswer(answer any, people []memory.Speaker) map[string]any {
 	m, _ := answer.(map[string]any)
 	if m == nil {
-		return map[string]any{}
+		return map[string]any{"own": nil, "toward": map[string]any{}}
 	}
 	own := m["own"]
 	rawToward, _ := m["toward"].(map[string]any)
@@ -308,7 +309,11 @@ func askThem(ctx context.Context, deps LookDeps, agentID string, lines []Line) (
 	}
 	standing := ""
 	if deps.States != nil {
-		standing, _ = deps.States.Text(agentID, stateIDsOf(speakers))
+		var sErr error
+		standing, sErr = deps.States.Text(agentID, stateIDsOf(speakers))
+		if sErr != nil {
+			return nil, sErr
+		}
 	}
 	self := deps.Life.Self(agentID)
 	count := strconv.Itoa(len(blocks))
@@ -882,7 +887,9 @@ func LookBack(ctx context.Context, deps LookDeps, agentID string) error {
 					deps.Looks.AtMost[agentID] = chars / 2
 					deps.Looks.mu.Unlock()
 				} else {
-					_ = LookedThrough(deps.Heard, deps.Marks, agentID, through)
+					if err := LookedThrough(deps.Heard, deps.Marks, agentID, through); err != nil {
+						return err
+					}
 				}
 			}
 			return err

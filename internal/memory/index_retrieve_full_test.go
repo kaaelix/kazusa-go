@@ -61,7 +61,9 @@ relation: clubmate
 	mi.Personal("kazusa")
 
 	// Vector storage + Nearest (exact chunk text matches L1 lead).
-	mi.AddVectors([][2]any{{"Loves strawberry shortcake and argues constantly.", []float32{1, 0, 0}}}, "test-model")
+	if err := mi.AddVectors([][2]any{{"Loves strawberry shortcake and argues constantly.", []float32{1, 0, 0}}}, "test-model"); err != nil {
+		t.Fatal(err)
+	}
 	if prog := mi.EmbeddingProgress(); prog.Embedded < 1 || prog.Total < 2 {
 		t.Fatalf("unexpected embedding progress: %+v", prog)
 	}

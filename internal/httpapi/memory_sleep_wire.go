@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/recorder"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
@@ -33,7 +35,9 @@ func (s *Server) recordFamiliarityUse(agentID string, targetIDs []string, simMS 
 	if s.store == nil || agentID == "" || len(targetIDs) == 0 {
 		return
 	}
-	cfg := memory.DefaultFamiliarityConfig()
+	cfg := s.pluginMemoryConfig().Familiarity
+	s.familiarityMu.Lock()
+	defer s.familiarityMu.Unlock()
 	var rec memory.FamiliarityRecord
 	_ = s.store.GetAgentJSON(agentID, "familiarity", &rec)
 	if rec == nil {
@@ -125,8 +129,10 @@ func (s *Server) activeBatchEmbedder() *memory.BatchEmbedder {
 		return nil
 	}
 	return memory.NewOpenAIBatchEmbedder(choice.BaseURL, choice.Model, choice.Vectors, func() string {
-		if k, _, _, ok := s.store.GetProviderKey(choice.Provider); ok && k != "" {
-			return k
+		if s.store != nil {
+			if k, _, _, ok := s.store.GetProviderKey(choice.Provider); ok && k != "" {
+				return k
+			}
 		}
 		if choice.Provider == s.cfg.DefaultProv && s.cfg.DefaultKey != "" {
 			return s.cfg.DefaultKey
@@ -148,6 +154,41 @@ func (s *Server) activeBatchEmbedder() *memory.BatchEmbedder {
 }
 
 func (s *Server) embedPendingMemoriesAsync() {
+	// Match #291 (`memory/register.ts:615-626`): never call embeddings before models are ready.
+	if s.modelsReady != nil && !s.modelsReady() {
+		s.embedRunMu.Lock()
+		s.embedAgain = true
+		s.embedRunMu.Unlock()
+		models.OnceModelsReady(func() {
+			s.embedRunMu.Lock()
+			need := s.embedAgain && !s.embedRunning
+			s.embedRunMu.Unlock()
+			if need {
+				go s.embedPendingMemoriesAsync()
+			}
+		})
+		return
+	}
+	// Single-flight coalescing matching memory/register.ts:612-640 (`embedInBackground`).
+	s.embedRunMu.Lock()
+	if s.embedRunning {
+		s.embedAgain = true
+		s.embedRunMu.Unlock()
+		return
+	}
+	s.embedRunning = true
+	s.embedRunMu.Unlock()
+	defer func() {
+		s.embedRunMu.Lock()
+		again := s.embedAgain
+		s.embedAgain = false
+		s.embedRunning = false
+		s.embedRunMu.Unlock()
+		if again {
+			go s.embedPendingMemoriesAsync()
+		}
+	}()
+
 	mi := s.ensureFullMemoryIndex()
 	emb := s.activeBatchEmbedder()
 	if mi == nil || emb == nil || s.store == nil {
@@ -171,12 +212,31 @@ func (s *Server) embedPendingMemoriesAsync() {
 	_, _ = memory.EmbedPending(ctx, mi, emb, ids)
 }
 
+func (s *Server) AttachAlwaysKnewClearer(fn func()) {
+	s.fullMemMu.Lock()
+	s.clearAlwaysKnew = fn
+	s.fullMemMu.Unlock()
+}
+
+func (s *Server) invalidateAlwaysKnew() {
+	s.fullMemMu.Lock()
+	fn := s.clearAlwaysKnew
+	s.fullMemMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (s *Server) invalidateFullMemoryIndex() {
 	s.fullMemMu.Lock()
 	mi := s.fullMemIdx
+	clearFn := s.clearAlwaysKnew
 	s.fullMemMu.Unlock()
 	if mi != nil {
 		mi.InvalidateWorld()
+	}
+	if clearFn != nil {
+		clearFn()
 	}
 }
 
@@ -224,7 +284,7 @@ func (s *Server) recollectForDecision(charID, stimulus string, seeds []string, c
 		if !nonSalience {
 			continue
 		}
-		if rendered := strings.TrimSpace(memory.RenderEntity(e, s.actorName, nil)); rendered != "" {
+		if rendered := strings.TrimSpace(memory.RenderEntity(e, s.pageName, nil)); rendered != "" {
 			out = append(out, rendered)
 			if len(out) >= limit {
 				break
@@ -241,7 +301,15 @@ func (s *Server) recollectOnYourMind(charID, stimulus, taskDesc, charLoc string,
 	return text
 }
 
+func (s *Server) recollectOnYourMindForChat(charID, excludeChatID, stimulus, taskDesc, charLoc string, hereIDs, awaitingIDs []string, curSimMS int64, maxTokens int) (string, []string) {
+	return s.recollectOnYourMindWithExclude(charID, excludeChatID, stimulus, taskDesc, charLoc, hereIDs, awaitingIDs, curSimMS, maxTokens, true)
+}
+
 func (s *Server) recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc string, hereIDs, awaitingIDs []string, curSimMS int64, maxTokens int, isTurn ...bool) (string, []string) {
+	return s.recollectOnYourMindWithExclude(charID, "", stimulus, taskDesc, charLoc, hereIDs, awaitingIDs, curSimMS, maxTokens, isTurn...)
+}
+
+func (s *Server) recollectOnYourMindWithExclude(charID, excludeChatID, stimulus, taskDesc, charLoc string, hereIDs, awaitingIDs []string, curSimMS int64, maxTokens int, isTurn ...bool) (string, []string) {
 	mi := s.ensureFullMemoryIndex()
 	if mi == nil {
 		return "", nil
@@ -298,23 +366,30 @@ func (s *Server) recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc 
 	req.Familiarity = famMap
 	req.Stories = storiesInMind.Ease
 	// Batch-embed all distinct SearchConcerns via `memory.EmbedQueries` (`memory/embeddings.ts` + `memory/register.ts`).
-	if emb := s.activeBatchEmbedder(); emb != nil {
+	emb := s.activeBatchEmbedder()
+	if emb != nil {
 		concerns := memory.SearchConcerns(req)
-		texts := make([]string, 0, len(concerns))
-		for _, c := range concerns {
-			if strings.TrimSpace(c.Text) != "" {
-				texts = append(texts, c.Text)
-			}
+		texts := make([]string, len(concerns))
+		for i, c := range concerns {
+			texts[i] = c.Text
 		}
 		if len(texts) > 0 {
 			if qvs := memory.EmbedQueries(context.Background(), emb, texts, nil); len(qvs) > 0 {
 				req.QueryVectors = qvs
-				req.QueryVector = qvs[0]
+				for _, qv := range qvs {
+					if len(qv) > 0 {
+						req.QueryVector = qv
+						break
+					}
+				}
 			}
 		}
 	}
 	if maxTokens <= 0 {
-		maxTokens = 1500
+		maxTokens = s.pluginMemoryConfig().MaxTokens
+		if maxTokens <= 0 {
+			maxTokens = 1500
+		}
 	}
 	// Pass 1 (`memory/recollect.ts` 2-pass episodes -> wiki): fetch up to 2 relevant recent
 	// conversation episodes with `memory.LinkedPages` wiki cues, and feed their lines into
@@ -342,20 +417,19 @@ func (s *Server) recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc 
 			Recency: &messaging.EpisodeRecency{Now: curSimMS},
 			Limits:  &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
 		}
-		if len(req.QueryVector) > 0 {
-			vecModel := ""
-			if emb := s.activeBatchEmbedder(); emb != nil {
-				vecModel = emb.Vectors
-			}
-			epQ.Vectors = &messaging.EpisodeVectors{Model: vecModel, ByText: [][]float32{req.QueryVector}}
+		if len(req.QueryVector) > 0 && emb != nil {
+			epQ.Vectors = &messaging.EpisodeVectors{Model: emb.Vectors, ByText: [][]float32{req.QueryVector}}
 		}
 		eps := s.msgSvc.Episodes(charID, epQ, epBudget)
 		for _, ep := range eps {
+			if excludeChatID != "" && ep.ChatID == excludeChatID {
+				continue
+			}
 			var lines []string
 			for _, m := range ep.Lines {
 				who := m.SenderName
 				if who == "" {
-					who = s.actorName(m.Sender)
+					who = s.pageName(m.Sender)
 				}
 				lines = append(lines, fmt.Sprintf("[%s] %s: %s", contextengine.FormatSimTime(m.Timestamp), who, m.Text))
 			}
@@ -373,7 +447,7 @@ func (s *Server) recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc 
 	if len(entities) > 0 {
 		rendered, ids := memory.RenderOnYourMind(entities, memory.RenderOptions{
 			MaxTokens: maxTokens,
-			NameOf:    s.actorName,
+			NameOf:    s.pageName,
 			Focus:     &memory.Focus{Now: curSimMS},
 			Whole:     storiesInMind.Whole,
 		})
@@ -385,14 +459,20 @@ func (s *Server) recollectOnYourMindWithIDs(charID, stimulus, taskDesc, charLoc 
 			sections = append(sections, t)
 		}
 	}
-	if len(epLines) > 0 {
+	// Match memory/recollect.ts:278-317 & context-engine.ts:420-437: on turns, episodes are rendered once
+	// under `mind-chats` by context_engine_wire.go; Pass 1 only feeds `SigEpisode` wiki recall.
+	if len(epLines) > 0 && !(len(isTurn) > 0 && isTurn[0]) {
 		sections = append(sections, "From earlier conversations:\n"+strings.Join(epLines, "\n---\n"))
 	}
 	return strings.TrimSpace(strings.Join(sections, "\n\n")), renderedIDs
 }
 
 // activeRecallText mirrors `recall` tool execution in kazusa-ref `memory/register.ts`.
-func (s *Server) activeRecallText(charID, query string, simMS int64) string {
+func (s *Server) activeRecallText(charID, query string, simMS int64, excludeChatID ...string) string {
+	skipChat := ""
+	if len(excludeChatID) > 0 {
+		skipChat = excludeChatID[0]
+	}
 	var parts []string
 	var episodes []memory.RecollectedEpisode
 	qv := s.embedQueryVector(query)
@@ -423,10 +503,15 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 	if s.msgSvc != nil {
 		maxEp := memory.ActiveRecall.Episodes.Count
 		budget := memory.ActiveRecall.Episodes.Tokens
+		wText := memory.ActiveRecall.Episodes.Weights["text"]
 		epQ := messaging.EpisodeSearchQuery{
-			Texts:  []string{query},
-			Pages:  storyLinks,
-			Limits: &messaging.EpisodeLimits{MaxEpisodes: &maxEp},
+			Texts: []string{query},
+			Pages: storyLinks,
+			Limits: &messaging.EpisodeLimits{
+				MaxEpisodes:    &maxEp,
+				Diversity:      memory.ActiveRecall.Episodes.Diversity,
+				PartialWeights: &messaging.PartialRecallWeights{Text: &wText},
+			},
 		}
 		if len(qv) > 0 {
 			vecModel := ""
@@ -437,11 +522,14 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 		}
 		eps := s.msgSvc.Episodes(charID, epQ, budget)
 		for i, ep := range eps {
+			if skipChat != "" && ep.ChatID == skipChat {
+				continue
+			}
 			lines := make([]string, 0, len(ep.Lines))
 			for _, m := range ep.Lines {
 				who := m.SenderName
 				if who == "" {
-					who = s.actorName(m.Sender)
+					who = s.pageName(m.Sender)
 				}
 				lines = append(lines, fmt.Sprintf("[%s] %s: %s", contextengine.FormatSimTime(m.Timestamp), who, m.Text))
 			}
@@ -453,8 +541,26 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 			}
 		}
 	}
+	st := s.skillTextLoader(charID)
+	said := func(ref, fallback string) string {
+		if txt, ok, _ := st.Maybe("kazusa-results#"+ref, nil); ok && strings.TrimSpace(txt) != "" {
+			return strings.TrimSpace(txt)
+		}
+		return fallback
+	}
+	moreFor := func(name string) func(int) string {
+		return func(words int) string {
+			if txt, ok, _ := st.Maybe("kazusa-deliveries#mind-entry-more", map[string]any{
+				"words": strconv.Itoa(words),
+				"name":  name,
+			}); ok && txt != "" {
+				return txt
+			}
+			return fmt.Sprintf("(+%d more words)", words)
+		}
+	}
 	if len(episodes) > 0 {
-		parts = append(parts, "From your chats:")
+		parts = append(parts, said("recall-chats", "What was said, from your chats:"))
 		for _, ep := range episodes {
 			parts = append(parts, strings.Join(ep.Lines, "\n"))
 		}
@@ -481,15 +587,13 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 		ranked := memory.RetrieveFull(mi, req)
 		allowed := map[memory.RetrievalSignal]bool{
 			memory.SigMention:  true,
+			memory.SigEpisode:  true,
 			memory.SigKeyword:  true,
 			memory.SigSemantic: true,
 			memory.SigStory:    true,
 		}
-		var found []memory.RenderEntityInput
+		var eligible []memory.RenderEntityInput
 		for _, ent := range ranked {
-			if len(found) >= memory.ActiveRecall.MaxEntities {
-				break
-			}
 			matchedSig := false
 			for _, sig := range ent.Signals {
 				if allowed[sig] {
@@ -498,24 +602,38 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 				}
 			}
 			if matchedSig {
-				found = append(found, ent)
+				eligible = append(eligible, ent)
 			}
 		}
+		kept := eligible
+		if len(kept) > memory.ActiveRecall.MaxEntities {
+			kept = kept[:memory.ActiveRecall.MaxEntities]
+		}
+		// Match #292 (`memory/recollect.ts:236-241` & `register.ts:1210`): ensure the nearest sought story gets a slot.
+		found := memory.WithNearestStory(eligible, kept)
 		foundIDs := make([]string, 0, len(found))
-		soughtID := ""
 		for _, ent := range found {
 			foundIDs = append(foundIDs, ent.ID)
-			if soughtID == "" && ent.Personal != nil && ent.Personal.Kind == "story" {
-				soughtID = ent.ID
-			}
+		}
+		soughtID := ""
+		if stEnt, ok := memory.NearestStory(found); ok {
+			soughtID = stEnt.ID
 		}
 		s.cameToMind(charID, foundIDs, simMS)
 		for _, ent := range found {
-			entry := memory.RecallEntry(ent, s.actorName, query, func(words int) string {
-				return fmt.Sprintf("(+%d more words)", words)
-			}, ent.ID == soughtID)
+			entName := ent.ID
+			if ent.Personal != nil && ent.Personal.Name != "" {
+				entName = ent.Personal.Name
+			} else if ent.World != nil && ent.World.Name != "" {
+				entName = ent.World.Name
+			}
+			entry := memory.RecallEntry(ent, s.pageName, query, moreFor(entName), ent.ID == soughtID)
 			if strings.TrimSpace(entry) != "" {
-				parts = append(parts, "What you know: "+entry)
+				prefix := said("recall-everyone", "Everyone knows:")
+				if ent.Personal != nil {
+					prefix = said("recall-yours", "You remember:")
+				}
+				parts = append(parts, prefix+" "+entry)
 			}
 		}
 	} else {
@@ -526,28 +644,24 @@ func (s *Server) activeRecallText(charID, query string, simMS int64) string {
 		}, simMS, memory.ActiveRecall)
 		for _, ent := range rec.Entities {
 			p := ent.Page
+			entName := ent.ID
+			if p.Name != "" {
+				entName = p.Name
+			}
 			entry := memory.RecallEntry(memory.RenderEntityInput{
 				ID:      ent.ID,
 				World:   &p,
 				Signals: ent.Signals,
-			}, s.actorName, query, func(words int) string {
-				return fmt.Sprintf("(+%d more words)", words)
-			})
+			}, s.pageName, query, moreFor(entName))
 			if strings.TrimSpace(entry) != "" {
-				parts = append(parts, "What you know: "+entry)
+				parts = append(parts, said("recall-everyone", "Everyone knows:")+" "+entry)
 			}
 		}
 	}
-	// Also include personal SQLite memories matching query.
-	if mems, err := s.store.SearchMemories(charID, query, 5); err == nil && len(mems) > 0 {
-		for _, m := range mems {
-			parts = append(parts, fmt.Sprintf("Your note [%s]: %s", m.Topic, m.Content))
-		}
-	}
 	if len(parts) == 0 {
-		return "Nothing specific comes to mind."
+		return said("recall-nothing", "Nothing comes to mind.")
 	}
-	return strings.Join(parts, "\n\n")
+	return strings.Join(parts, "\n")
 }
 
 // formatSpeechReply mirrors `speechReply` + `replied` in kazusa-ref `messaging/register.ts:162-171,662-678`.

@@ -184,8 +184,9 @@ func CutStickers(workspace string) []CutSticker {
 			Shared:      shared,
 		})
 	}
+	declared := declaredOutfitsFromManifest(manifest)
 	for name, e := range manifest.Stickers {
-		if e.Cut != nil && !e.Hidden && core.IsPictureName(name) {
+		if e.Cut != nil && !e.Hidden && core.IsPictureName(name) && isValidCutSquare(e.Cut.Square) {
 			look, ok := looks[e.Cut.Portrait]
 			add(name, look, ok, &e.Cut.Square, manifestFile, false)
 		}
@@ -194,8 +195,8 @@ func CutStickers(workspace string) []CutSticker {
 		if !look.isPacked || manifest.Stickers[look.name].Hidden {
 			continue
 		}
-		prefix, _ := splitPictureName(look.name, manifest.Outfits)
-		if pl, ok := portraits.Placement[prefix]; ok && pl.Sticker != nil {
+		prefix, _ := splitPictureName(look.name, declared)
+		if pl, ok := portraits.Placement[prefix]; ok && pl.Sticker != nil && isValidCutSquare(*pl.Sticker) {
 			add(look.name, look, true, pl.Sticker, squaresFile, true)
 		}
 	}

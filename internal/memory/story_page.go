@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -163,7 +162,8 @@ func nameAt(text, name string, taken [][2]int) int {
 		if !bad {
 			return at
 		}
-		offset = at + 1
+		_, sz := utf8.DecodeRuneInString(text[at:])
+		offset = at + sz
 	}
 	return -1
 }
@@ -185,7 +185,7 @@ func VisitorNames(name string) []string {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 	})
 	seen := make(map[string]bool)
-	var out []string
+	out := make([]string, 0)
 	add := func(s string) {
 		if utf8.RuneCountInString(s) <= 1 {
 			return
@@ -221,7 +221,7 @@ func WithLinks(text string, pages []Linkable) string {
 		}
 	}
 	sort.SliceStable(called, func(i, j int) bool {
-		return len(called[i].name) > len(called[j].name)
+		return utf8.RuneCountInString(called[i].name) > utf8.RuneCountInString(called[j].name)
 	})
 	for _, c := range called {
 		if done[c.id] {
@@ -283,20 +283,20 @@ func storyStanding(raw string, story StoryTold, touched []Linkable) string {
 	if all == nil {
 		all = []string{}
 	}
-	touchedJSON, _ := json.Marshal(all)
+	touchedJSON := marshalNoEscape(all)
 	out := WithLead(raw, WithLinks(flatStory(story.What), touched))
 	out = WithField(out, "seen", story.Seen)
-	out = WithField(out, "touched", string(touchedJSON))
+	out = WithField(out, "touched", touchedJSON)
 	return out
 }
 
 // StoryText renders a brand-new story wiki page (`storyText` in `memory/story-page.ts`).
 func StoryText(story StoryTold, touched []Linkable) string {
 	title := flatStory(story.Title)
-	titleJSON, _ := json.Marshal(title)
+	titleJSON := marshalNoEscape(title)
 	raw := strings.Join([]string{
 		"---",
-		"name: " + string(titleJSON),
+		"name: " + titleJSON,
 		"date: " + story.Date,
 		"---",
 		"",
@@ -378,8 +378,8 @@ func WithSaid(raw string, more []Said) string {
 	for i, e := range list {
 		latest[i] = e.key
 	}
-	encoded, _ := json.Marshal(latest)
-	return WithField(raw, "said", string(encoded))
+	encoded := marshalNoEscape(latest)
+	return WithField(raw, "said", encoded)
 }
 
 // CallNamesOf returns all names a character answers to, mirroring `namesOf` in `decision-context.ts`.

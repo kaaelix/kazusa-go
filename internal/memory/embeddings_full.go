@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -90,7 +91,7 @@ func NewOpenAIBatchEmbedder(baseURL, model, vectors string, apiKey func() string
 			}
 			var body struct {
 				Data []struct {
-					Index     int       `json:"index"`
+					Index     *int      `json:"index"`
 					Embedding []float32 `json:"embedding"`
 				} `json:"data"`
 				Usage *struct {
@@ -105,7 +106,19 @@ func NewOpenAIBatchEmbedder(baseURL, model, vectors string, apiKey func() string
 				report("invalid-response", 0)
 				return nil, errors.New("Embeddings failed: no vectors in the response")
 			}
-			sort.Slice(body.Data, func(i, j int) bool { return body.Data[i].Index < body.Data[j].Index })
+			for _, item := range body.Data {
+				if item.Index == nil || len(item.Embedding) == 0 {
+					report("invalid-response", 0)
+					return nil, errors.New("Embeddings failed: invalid vector item in the response")
+				}
+				for _, f := range item.Embedding {
+					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+						report("invalid-response", 0)
+						return nil, errors.New("Embeddings failed: non-finite float in vector")
+					}
+				}
+			}
+			sort.SliceStable(body.Data, func(i, j int) bool { return *body.Data[i].Index < *body.Data[j].Index })
 			out := make([][]float32, len(body.Data))
 			for i, item := range body.Data {
 				out[i] = item.Embedding
@@ -125,7 +138,7 @@ type PendingVectorStore interface {
 	VectorsModel() string
 	ChunkGeneration() int
 	Unembedded(scopes []string) []string
-	AddVectors(pairs [][2]any, model string)
+	AddVectors(pairs [][2]any, model string) error
 }
 
 // EmbedPending mirrors `embedPending` in kazusa-ref `memory/embeddings.ts`.
@@ -195,15 +208,28 @@ func EmbedPending(ctx context.Context, st PendingVectorStore, emb *BatchEmbedder
 				mu.Unlock()
 				return
 			}
-			pairs := make([][2]any, 0, len(batch))
-			for i, t := range batch {
-				if i < len(vecs) {
-					pairs = append(pairs, [2]any{t, vecs[i]})
+			if len(vecs) != len(batch) {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("embeddings returned %d vectors for %d texts", len(vecs), len(batch))
 				}
+				mu.Unlock()
+				return
 			}
-			st.AddVectors(pairs, emb.Vectors)
+			pairs := make([][2]any, len(batch))
+			for i, t := range batch {
+				pairs[i] = [2]any{t, vecs[i]}
+			}
+			if err := st.AddVectors(pairs, emb.Vectors); err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
 			mu.Lock()
-			embedded += len(batch)
+			embedded += len(pairs)
 			mu.Unlock()
 		}
 	}
@@ -221,7 +247,7 @@ func EmbedQueries(ctx context.Context, emb *BatchEmbedder, texts []string, warn 
 	var asked []int
 	var queryTexts []string
 	for i, t := range texts {
-		if strings.TrimSpace(t) != "" {
+		if SearchQuery(t) != "" {
 			asked = append(asked, i)
 			queryTexts = append(queryTexts, t)
 		}

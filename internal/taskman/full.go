@@ -134,8 +134,13 @@ func defaultTaskText(section string, v map[string]any) string {
 	}
 }
 
-func formatClock(ms int64) string {
-	return time.UnixMilli(ms).UTC().Format("15:04")
+func formatClock(ms, nowMS int64) string {
+	t := time.UnixMilli(ms).UTC()
+	now := time.UnixMilli(nowMS).UTC()
+	if t.Format("2006-01-02") == now.Format("2006-01-02") {
+		return t.Format("15:04")
+	}
+	return t.Format("Mon 2006-01-02 15:04")
 }
 
 func commitExtensions(ctx ToolExecContext, tr *TaskTransition) (notes string, payload map[string]any, refusal string) {
@@ -184,13 +189,16 @@ func ExecuteStartTask(params StartTaskParams, ctx ToolExecContext) StartTaskResu
 		minDur = 10
 	}
 	dur := params.Duration
-	if dur == 0 {
+	if math.IsNaN(dur) || math.IsInf(dur, 0) || dur == 0 {
 		dur = minDur
 	}
 	if params.Type == CatTraveling {
 		dur = math.Max(1, math.Round(dur))
 	} else {
 		dur = math.Max(minDur, math.Round(dur))
+	}
+	if dur > 525_600 {
+		dur = 525_600
 	}
 	ts := ctx.SimTime()
 	started := time.UnixMilli(ts).UTC()
@@ -235,8 +243,8 @@ func ExecuteStartTask(params StartTaskParams, ctx ToolExecContext) StartTaskResu
 	}
 	startedMsg := textFn("task-started", map[string]any{
 		"type": lease.Type, "description": lease.Description,
-		"minutes": math.Round(lease.Duration), "now": formatClock(ts),
-	}) + extNotes + " " + textFn("task-until", map[string]any{"until": formatClock(endMS)})
+		"minutes": math.Round(lease.Duration), "now": formatClock(ts, ts),
+	}) + extNotes + " " + textFn("task-until", map[string]any{"until": formatClock(endMS, ts)})
 
 	priorSummary := strings.TrimSpace(params.Summary)
 	msg := startedMsg
@@ -255,12 +263,8 @@ func ExecuteStartTask(params StartTaskParams, ctx ToolExecContext) StartTaskResu
 		"description": lease.Description,
 		"duration":    lease.Duration,
 		"endAt":       endMS,
-	}
-	if params.Summary != "" {
-		payload["summary"] = params.Summary
-	}
-	if params.Monologue != "" {
-		payload["monologue"] = params.Monologue
+		"summary":     params.Summary,
+		"monologue":   params.Monologue,
 	}
 	if prior != nil {
 		payload["replacedTaskId"] = prior.ID
@@ -318,6 +322,9 @@ func ExecuteDelayTask(params DelayTaskParams, ctx ToolExecContext) DelayTaskResu
 		return DelayTaskResult{Success: false, Message: textFn("task-no-estimate", nil)}
 	}
 	extMins := math.Max(1, math.Round(params.MinutesLeft))
+	if extMins > 525_600 {
+		extMins = 525_600
+	}
 	endMS := ts + int64(extMins)*60_000
 	if curEnd := current.EndAtMS(); curEnd > endMS {
 		endMS = curEnd
@@ -345,8 +352,8 @@ func ExecuteDelayTask(params DelayTaskParams, ctx ToolExecContext) DelayTaskResu
 	}
 	delayed := map[string]any{
 		"minutes": math.Round(float64(endMS-ts) / 60_000),
-		"until":   formatClock(endMS),
-		"now":     formatClock(ts),
+		"until":   formatClock(endMS, ts),
+		"now":     formatClock(ts, ts),
 	}
 	reason := strings.TrimSpace(params.Reason)
 	var msg string
@@ -361,12 +368,11 @@ func ExecuteDelayTask(params DelayTaskParams, ctx ToolExecContext) DelayTaskResu
 		msg = textFn("task-delayed", delayed)
 	}
 	msg += extNotes
-	payload := map[string]any{"taskId": lease.ID, "endAt": endMS}
-	if params.Reason != "" {
-		payload["reason"] = params.Reason
-	}
-	if params.Monologue != "" {
-		payload["monologue"] = params.Monologue
+	payload := map[string]any{
+		"taskId":    lease.ID,
+		"endAt":     endMS,
+		"reason":    params.Reason,
+		"monologue": params.Monologue,
 	}
 	for k, v := range extPayload {
 		payload[k] = v
@@ -403,7 +409,7 @@ func DropNote(st *store.Store, agentID, runID string) error {
 	if !st.GetAgentJSON(agentID, "turn-notes", &kept) {
 		return nil
 	}
-	var next []TurnNote
+	next := make([]TurnNote, 0, len(kept.Notes))
 	found := false
 	for _, n := range kept.Notes {
 		if n.RunID == runID {
@@ -421,8 +427,8 @@ func DropNote(st *store.Store, agentID, runID string) error {
 
 func NotesOf(st *store.Store, agentID, taskID string) []TurnNote {
 	var kept ActivityNotes
-	if !st.GetAgentJSON(agentID, "turn-notes", &kept) || kept.TaskID != taskID {
-		return nil
+	if !st.GetAgentJSON(agentID, "turn-notes", &kept) || kept.TaskID != taskID || kept.Notes == nil {
+		return []TurnNote{}
 	}
 	return kept.Notes
 }
@@ -506,7 +512,10 @@ func (w *WakeSchedule) fire() {
 	w.mu.Unlock()
 	for _, id := range woken {
 		if wakeFn != nil {
-			wakeFn(id)
+			func() {
+				defer func() { _ = recover() }()
+				wakeFn(id)
+			}()
 		}
 	}
 	w.mu.Lock()
@@ -568,7 +577,11 @@ type IdleSupervisorDeps struct {
 
 // RunSupervisorTick selects up to ceil(maxAgentsPerTick * max(1, speed)) idle simulated agents and wakes them.
 func RunSupervisorTick(deps IdleSupervisorDeps) []string {
-	if deps.ClockSpeed == nil || deps.ClockSpeed() <= 0 {
+	if deps.ClockSpeed == nil {
+		return nil
+	}
+	spd := deps.ClockSpeed()
+	if spd <= 0 {
 		return nil
 	}
 	agents := deps.Cast
@@ -598,7 +611,6 @@ func RunSupervisorTick(deps IdleSupervisorDeps) []string {
 	if maxPer <= 0 {
 		maxPer = 2
 	}
-	spd := deps.ClockSpeed()
 	if spd < 1 {
 		spd = 1
 	}

@@ -34,7 +34,7 @@ func lessonOf(line string) (Lesson, bool) {
 
 // LessonsIn returns all lessons parsed from a section's body (`lessonsIn` in `memory/lessons.ts`).
 func LessonsIn(body string) []Lesson {
-	var out []Lesson
+	out := make([]Lesson, 0)
 	for _, line := range strings.Split(body, "\n") {
 		if l, ok := lessonOf(line); ok {
 			out = append(out, l)

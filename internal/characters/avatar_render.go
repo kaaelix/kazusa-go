@@ -2,6 +2,7 @@ package characters
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -46,7 +47,7 @@ func FindAvatarFile(workspaceDir string) (AvatarFile, bool) {
 	for _, t := range AvatarTypes {
 		file := filepath.Join(workspaceDir, "avatar."+t.Ext)
 		info, err := os.Stat(file)
-		if err == nil && !info.IsDir() {
+		if err == nil && info.Mode().IsRegular() {
 			return AvatarFile{
 				File:        file,
 				ContentType: t.ContentType,
@@ -96,11 +97,20 @@ func RegisterAvatarHTTP(mux *http.ServeMux, deps AvatarDeps) {
 			})
 			return
 		}
+		f, err := os.Open(avatar.File)
+		if err != nil {
+			httphelper.SendJSON(w, http.StatusNotFound, map[string]string{
+				"error": fmt.Sprintf("Avatar not found: %s", id),
+			})
+			return
+		}
+		defer f.Close()
 		w.Header().Set("Content-Type", avatar.ContentType)
 		w.Header().Set("Content-Length", strconv.FormatInt(avatar.Size, 10))
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		http.ServeFile(w, r, avatar.File)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, f)
 	})
 }
 

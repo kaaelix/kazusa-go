@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
@@ -21,13 +22,17 @@ func (s *Server) simulationSettings() *perception.SimulationSettingsStore {
 	return s.simSettings
 }
 
+var paceMu sync.Mutex
+
 func (s *Server) notePlayerContact(agentID string, simMS int64) {
 	if s.store == nil || agentID == "" || simMS == clock.NEVER {
 		return
 	}
+	paceMu.Lock()
+	defer paceMu.Unlock()
 	var pace perception.PaceRecord
 	has := s.store.GetAgentJSON(agentID, "pace", &pace)
-	if !has || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 || simMS > pace.PlayerAt {
+	if !has || pace.PlayerAt == clock.NEVER || simMS > pace.PlayerAt {
 		pace.PlayerAt = simMS
 		_ = s.store.SetAgentJSON(agentID, "pace", pace)
 	}
@@ -37,9 +42,11 @@ func (s *Server) noteTurnStarted(agentID string, simMS int64) {
 	if s.store == nil || agentID == "" || simMS == clock.NEVER {
 		return
 	}
+	paceMu.Lock()
+	defer paceMu.Unlock()
 	var pace perception.PaceRecord
 	has := s.store.GetAgentJSON(agentID, "pace", &pace)
-	if !has || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 {
+	if !has || pace.PlayerAt == clock.NEVER {
 		pace.PlayerAt = simMS
 	}
 	pace.TurnAt = simMS
@@ -50,8 +57,10 @@ func (s *Server) clearTurnAt(agentID string) {
 	if s.store == nil || agentID == "" {
 		return
 	}
+	paceMu.Lock()
+	defer paceMu.Unlock()
 	var pace perception.PaceRecord
-	if !s.store.GetAgentJSON(agentID, "pace", &pace) || pace.TurnAt == clock.NEVER || pace.TurnAt == 0 {
+	if !s.store.GetAgentJSON(agentID, "pace", &pace) || pace.TurnAt == clock.NEVER {
 		return
 	}
 	pace.TurnAt = clock.NEVER
@@ -71,14 +80,18 @@ func (s *Server) slowedUntil(agentID string, nowMS int64) (int64, bool) {
 	if strings.HasPrefix(agentID, "user:") || strings.HasPrefix(agentID, "guest:") || agentID == "owner" {
 		return 0, false
 	}
+	paceMu.Lock()
 	var pace perception.PaceRecord
 	has := s.store.GetAgentJSON(agentID, "pace", &pace)
-	if !has || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 {
+	if !has || pace.PlayerAt == clock.NEVER {
 		// Fresh character starts at full pace (`perception/perception.ts:1974`).
 		pace.PlayerAt = nowMS
+		pace.TurnAt = clock.NEVER
 		_ = s.store.SetAgentJSON(agentID, "pace", pace)
+		paceMu.Unlock()
 		return 0, false
 	}
+	paceMu.Unlock()
 	var t taskman.ActiveTask
 	sleeping := false
 	var endAt int64

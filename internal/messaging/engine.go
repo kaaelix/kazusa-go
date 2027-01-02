@@ -224,7 +224,12 @@ func (e *Engine) stepAll(ctx context.Context, simMS int64) {
 		}
 		hasRecentMsg := false
 		if msgs, err := e.store.RecentMessages("direct:"+c.ID, 1); err == nil && len(msgs) > 0 {
-			hasRecentMsg = msgs[0].ActorID != c.ID && simMS-int64(msgs[0].SimTime*1000) < 300_000
+			// Match AppendMessage (stores ms in SimTime).
+			ts := int64(msgs[0].SimTime)
+			if ts < 1_000_000_000 {
+				ts = int64(msgs[0].SimTime * 1000)
+			}
+			hasRecentMsg = msgs[0].ActorID != c.ID && simMS-ts < 300_000
 		}
 
 		nearby := byPlace[c.Location]
@@ -386,7 +391,17 @@ func (e *Engine) executeTurn(ctx context.Context, c store.Character, nearby []st
 	if err != nil {
 		return perception.TurnDecision{}, err
 	}
-	_ = e.store.RecordUsage(e.cfg.DefaultProv, model, 0, len(raw)/4)
+	outTok := len(raw) / 4
+	_ = e.store.RecordUsage(e.cfg.DefaultProv, model, 0, outTok)
+	_ = e.store.RecordUsageBucket(store.UsageBucket{
+		AgentID:      c.ID,
+		Provider:     e.cfg.DefaultProv,
+		Model:        model,
+		Kind:         "chat",
+		Calls:        1,
+		OutputTokens: outTok,
+		Unpriced:     1,
+	})
 
 	dec := perception.ParseDecision(raw)
 	if e.traces != nil {
@@ -400,7 +415,7 @@ func (e *Engine) executeTurn(ctx context.Context, c store.Character, nearby []st
 	switch dec.Action {
 	case perception.ActionSpeak:
 		if dec.Say != "" {
-			_, _ = e.store.AppendMessage(float64(simMS), c.Location, c.ID, dec.Say)
+			_, _ = e.store.AppendMessage(float64(simMS)/1000.0, c.Location, c.ID, dec.Say)
 			_ = e.store.AppendMemory(c.ID, c.Location, dec.Say, simMS)
 			for _, other := range nearby {
 				if other.ID != c.ID {

@@ -157,7 +157,7 @@ func TyposOf(word string, terms []VocabTerm) []Alternative {
 			near = append(near, scored{term: t, typos: typos})
 		}
 	}
-	sort.Slice(near, func(i, j int) bool {
+	sort.SliceStable(near, func(i, j int) bool {
 		if near[i].typos != near[j].typos {
 			return near[i].typos < near[j].typos
 		}
@@ -183,7 +183,7 @@ func JoinsOf(tokens []string, hasWord func(string) bool) []string {
 		}
 		for to := from + 1; to < limit; to++ {
 			w := strings.Join(tokens[from:to+1], "")
-			if len(w) >= 4 && IsMeantWord(w) && hasWord(w) {
+			if len([]rune(w)) >= 4 && IsMeantWord(w) && hasWord(w) {
 				out = append(out, `"`+w+`"`)
 			}
 		}

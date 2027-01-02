@@ -11,6 +11,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -74,7 +75,7 @@ func FetchElevenLabsModels(ctx context.Context, apiKey string, client *http.Clie
 		if name == "" {
 			name = id
 		}
-		var langs []string
+		langs := make([]string, 0)
 		if rawLangs, ok := m["languages"].([]any); ok {
 			for _, rl := range rawLangs {
 				if lm, ok := rl.(map[string]any); ok {
@@ -219,14 +220,22 @@ func FetchSpeechCppModels(ctx context.Context, address, apiKey string, client *h
 				continue
 			}
 		}
-		out = append(out, SpeechCppModel{Name: m.Name, Languages: m.Languages, Clone: m.VoiceFiles})
+		langs := m.Languages
+		if langs == nil {
+			langs = []string{}
+		}
+		out = append(out, SpeechCppModel{Name: m.Name, Languages: langs, Clone: m.VoiceFiles})
 	}
 	if len(out) == 0 {
 		for _, m := range parsed.Models {
 			if m.Name == "" {
 				continue
 			}
-			out = append(out, SpeechCppModel{Name: m.Name, Languages: m.Languages, Clone: m.Clone})
+			langs := m.Languages
+			if langs == nil {
+				langs = []string{}
+			}
+			out = append(out, SpeechCppModel{Name: m.Name, Languages: langs, Clone: m.Clone})
 		}
 	}
 	return out, nil
@@ -303,7 +312,10 @@ func AddSpeechCppVoice(ctx context.Context, address, voiceName string, wav []byt
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("task", "synthesis")
 	_ = mw.WriteField("name", voiceName)
-	fw, err := mw.CreateFormFile("file", voiceName+".wav")
+	partHeader := make(textproto.MIMEHeader)
+	partHeader.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s.wav"`, voiceName))
+	partHeader.Set("Content-Type", "audio/wav")
+	fw, err := mw.CreatePart(partHeader)
 	if err != nil {
 		return "", err
 	}
@@ -345,7 +357,11 @@ func AddSpeechCppVoice(ctx context.Context, address, voiceName string, wav []byt
 	if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "is already a voice") {
 		return voiceName, nil
 	}
-	return "", fmt.Errorf("speech.cpp refused the recording (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	errTxt := strings.TrimSpace(string(body))
+	if len(errTxt) > 300 {
+		errTxt = errTxt[:300]
+	}
+	return "", fmt.Errorf("speech.cpp refused the recording (%d): %s", resp.StatusCode, errTxt)
 }
 
 // ReadRecordingInfo returns a character's saved `reference.wav` bytes and metadata for `VoiceResponseSchema`.
@@ -492,25 +508,34 @@ func NewClipCache(dataDir string) *ClipCache {
 }
 
 func ClipKey(provider, model, voiceID, text string) string {
-	h := sha256.Sum256([]byte(provider + "\x00" + model + "\x00" + voiceID + "\x00" + strings.TrimSpace(text)))
-	return hex.EncodeToString(h[:16])
+	// Full 64-hex SHA-256 matching `voices/register.ts:131-138`.
+	keyBytes, _ := json.Marshal([]string{provider, model, voiceID, strings.TrimSpace(text)})
+	h := sha256.Sum256(keyBytes)
+	return hex.EncodeToString(h[:])
+}
+
+var clipFormats = []struct {
+	ext string
+	ct  string
+}{
+	{".wav", "audio/wav"},
+	{".mp3", "audio/mpeg"},
+	{".opus", "audio/opus"},
+	{".ogg", "audio/ogg"},
+	{".flac", "audio/flac"},
+	{".aac", "audio/aac"},
 }
 
 func (cc *ClipCache) Get(key string) ([]byte, string, bool) {
 	if cc == nil || key == "" {
 		return nil, "", false
 	}
-	for _, ext := range []struct {
-		ext string
-		ct  string
-	}{
-		{".mp3", "audio/mpeg"},
-		{".wav", "audio/wav"},
-		{".ogg", "audio/ogg"},
-	} {
-		p := filepath.Join(cc.dir, key+ext.ext)
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	for _, f := range clipFormats {
+		p := filepath.Join(cc.dir, key+f.ext)
 		if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
-			return b, ext.ct, true
+			return b, f.ct, true
 		}
 	}
 	return nil, "", false
@@ -520,16 +545,36 @@ func (cc *ClipCache) Put(key, contentType string, data []byte) {
 	if cc == nil || key == "" || len(data) == 0 {
 		return
 	}
-	ext := ".mp3"
+	ext := ".wav"
 	low := strings.ToLower(contentType)
 	switch {
-	case strings.Contains(low, "wav"):
-		ext = ".wav"
-	case strings.Contains(low, "ogg"), strings.Contains(low, "opus"):
+	case strings.Contains(low, "mpeg"), strings.Contains(low, "mp3"):
+		ext = ".mp3"
+	case strings.Contains(low, "opus"):
+		ext = ".opus"
+	case strings.Contains(low, "ogg"):
 		ext = ".ogg"
+	case strings.Contains(low, "flac"):
+		ext = ".flac"
+	case strings.Contains(low, "aac"):
+		ext = ".aac"
 	}
+	cc.mu.Lock()
 	_ = os.MkdirAll(cc.dir, 0o755)
-	_ = os.WriteFile(filepath.Join(cc.dir, key+ext), data, 0o600)
+	target := filepath.Join(cc.dir, key+ext)
+	tmp := target + fmt.Sprintf(".%d.tmp", time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		if err := os.Rename(tmp, target); err != nil {
+			_ = os.Remove(tmp)
+		} else {
+			for _, f := range clipFormats {
+				if f.ext != ext {
+					_ = os.Remove(filepath.Join(cc.dir, key+f.ext))
+				}
+			}
+		}
+	}
+	cc.mu.Unlock()
 	cc.prune()
 }
 

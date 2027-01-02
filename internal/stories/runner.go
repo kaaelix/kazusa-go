@@ -92,6 +92,9 @@ func (r *Runner) RunPass() error {
 	if err := Listen(r.deps.ListenDeps); err != nil {
 		return err
 	}
+	if r.deps.ModelsReady != nil && !r.deps.ModelsReady() {
+		return nil
+	}
 	r.deps.Looks.mu.Lock()
 	runningCount := len(r.deps.Looks.Running)
 	r.deps.Looks.mu.Unlock()
@@ -144,9 +147,11 @@ func (r *Runner) begin(agentID string) {
 	}
 	r.mu.Lock()
 	times := r.failed[agentID].times + 1
-	wait := time.Duration(float64(RetryBackoff) * math.Pow(2, float64(times-1)))
-	if wait > MaxRetryBackoff {
-		wait = MaxRetryBackoff
+	wait := MaxRetryBackoff
+	if times-1 < 20 {
+		if w := time.Duration(float64(RetryBackoff) * math.Pow(2, float64(times-1))); w > 0 && w < MaxRetryBackoff {
+			wait = w
+		}
 	}
 	r.failed[agentID] = failState{times: times, until: time.Now().Add(wait)}
 	r.mu.Unlock()

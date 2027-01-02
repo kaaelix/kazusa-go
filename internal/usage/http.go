@@ -42,15 +42,27 @@ func ToUsageResponse(res SessionsUsageResult) UsageResponse {
 	if status == "" {
 		status = "fresh"
 	}
+	byAgent := res.ByAgent
+	if byAgent == nil {
+		byAgent = []any{}
+	}
+	byModel := res.ByModel
+	if byModel == nil {
+		byModel = []any{}
+	}
+	daily := res.Daily
+	if daily == nil {
+		daily = []any{}
+	}
 	return UsageResponse{
 		StartDate:    res.StartDate,
 		EndDate:      res.EndDate,
 		Totals:       res.Totals,
 		SessionCount: res.SessionCount,
 		Messages:     res.Messages,
-		ByAgent:      res.ByAgent,
-		ByModel:      res.ByModel,
-		Daily:        res.Daily,
+		ByAgent:      byAgent,
+		ByModel:      byModel,
+		Daily:        daily,
 		Partial:      status != "fresh",
 	}
 }
@@ -60,7 +72,7 @@ func RegisterHTTP(mux *http.ServeMux, fetch func(startDate, endDate string) (Ses
 	mux.HandleFunc("GET /kazusa/usage", func(w http.ResponseWriter, r *http.Request) {
 		days := DefaultDays
 		if raw := r.URL.Query().Get("days"); raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n, err := strconv.Atoi(raw); err == nil && n != 0 {
 				days = n
 			}
 		}

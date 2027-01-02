@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
@@ -38,10 +39,12 @@ var AllPluginTools = []string{
 
 // ToolContext identifies who invoked a tool call.
 type ToolContext struct {
-	AgentID   string
-	ChatID    string
-	RunID     string
-	SimTimeMS int64
+	AgentID    string
+	ChatID     string
+	SessionKey string
+	RunID      string
+	ToolCallID string
+	SimTimeMS  int64
 }
 
 // ToolHandler executes a registered tool.
@@ -148,7 +151,7 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 				}
 				allowEmpty := field == "newText" || field == "content"
 				if minL, hasMin := asInt(pdef["minLength"]); hasMin {
-					if len(strings.TrimSpace(s)) < minL {
+					if utf8.RuneCountInString(strings.TrimSpace(s)) < minL {
 						return fmt.Errorf("parameter %q must be at least %d characters", field, minL)
 					}
 				} else if !allowEmpty && strings.TrimSpace(s) == "" {
@@ -157,7 +160,14 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 			}
 		}
 	}
-	// Check types, enums, and array bounds on provided fields.
+	if addl, ok := schema["additionalProperties"].(bool); ok && !addl {
+		for k := range args {
+			if _, exists := props[k]; !exists {
+				return fmt.Errorf("unknown parameter %q", k)
+			}
+		}
+	}
+	// Check types, enums, and array/numeric/string bounds on provided fields.
 	for k, val := range args {
 		pdef, ok := props[k].(map[string]any)
 		if !ok {
@@ -173,6 +183,10 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 					}
 				case "number":
 					if n, ok := val.(float64); ok && !math.IsNaN(n) && !math.IsInf(n, 0) {
+						matched = true
+					}
+				case "integer":
+					if n, ok := val.(float64); ok && !math.IsNaN(n) && !math.IsInf(n, 0) && math.Trunc(n) == n {
 						matched = true
 					}
 				case "boolean":
@@ -199,6 +213,20 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 			if !matched {
 				return fmt.Errorf("parameter %q must be one of types %s", k, strings.Join(unionTypes, "|"))
 			}
+			if s, ok := val.(string); ok {
+				if enums := asStringSlice(pdef["enum"]); len(enums) > 0 {
+					found := false
+					for _, e := range enums {
+						if s == e {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return fmt.Errorf("invalid %q=%q: must be one of %s", k, s, strings.Join(enums, ", "))
+					}
+				}
+			}
 			continue
 		}
 		if val == nil {
@@ -211,8 +239,12 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 			if !ok {
 				return fmt.Errorf("parameter %q must be a string", k)
 			}
-			if minL, ok := asInt(pdef["minLength"]); ok && len(strings.TrimSpace(s)) < minL {
+			rc := utf8.RuneCountInString(strings.TrimSpace(s))
+			if minL, ok := asInt(pdef["minLength"]); ok && rc < minL {
 				return fmt.Errorf("parameter %q must be at least %d characters", k, minL)
+			}
+			if maxL, ok := asInt(pdef["maxLength"]); ok && utf8.RuneCountInString(s) > maxL {
+				return fmt.Errorf("parameter %q must be at most %d characters", k, maxL)
 			}
 			if enums := asStringSlice(pdef["enum"]); len(enums) > 0 {
 				matched := false
@@ -226,10 +258,19 @@ func ValidateToolArgs(schema map[string]any, args map[string]any) error {
 					return fmt.Errorf("invalid %q=%q: must be one of %s", k, s, strings.Join(enums, ", "))
 				}
 			}
-		case "number":
+		case "number", "integer":
 			n, ok := val.(float64)
 			if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
 				return fmt.Errorf("parameter %q must be a finite number", k)
+			}
+			if ptype == "integer" && math.Trunc(n) != n {
+				return fmt.Errorf("parameter %q must be an integer", k)
+			}
+			if minV, ok := pdef["minimum"].(float64); ok && n < minV {
+				return fmt.Errorf("parameter %q must be >= %v", k, minV)
+			}
+			if maxV, ok := pdef["maximum"].(float64); ok && n > maxV {
+				return fmt.Errorf("parameter %q must be <= %v", k, maxV)
 			}
 		case "boolean":
 			if _, ok := val.(bool); !ok {
@@ -307,6 +348,15 @@ func (tr *ToolRegistry) Execute(ctx context.Context, bus *Bus, tc ToolContext, n
 		ToolName:  name,
 		ToolArgs:  argsJSON,
 	}
+	if tc.ToolCallID != "" || tc.SessionKey != "" {
+		ev.Meta = map[string]any{}
+		if tc.ToolCallID != "" {
+			ev.Meta["toolCallId"] = tc.ToolCallID
+		}
+		if tc.SessionKey != "" {
+			ev.Meta["sessionKey"] = tc.SessionKey
+		}
+	}
 	if bus != nil {
 		bus.Emit(ctx, HookBeforeToolCall, ev)
 		if ev.Cancel {
@@ -326,8 +376,9 @@ func (tr *ToolRegistry) Execute(ctx context.Context, bus *Bus, tc ToolContext, n
 	return out, err
 }
 
-// ToolDeps supplies domain callbacks to register all 21 original Kazusa plugin tools.
+// ToolDeps supplies domain callbacks to register all 19 original Kazusa plugin tools.
 type ToolDeps struct {
+	DesiresConfig     *desires.Config
 	ChangeState       ToolHandler
 	CharacterVoice    ToolHandler
 	ClockAdvance      ToolHandler
@@ -349,7 +400,7 @@ type ToolDeps struct {
 	WorldUpdate       ToolHandler
 }
 
-// RegisterAllPluginTools registers all 21 Kazusa plugin tools on tr.
+// RegisterAllPluginTools registers all 19 Kazusa plugin tools on tr.
 func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 	reg := func(name, desc string, props map[string]any, req []string, op bool, h ToolHandler) {
 		if h == nil {
@@ -409,7 +460,11 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"glob":       str("optional filename glob filter (e.g. '*.md')"),
 		"maxResults": num("maximum matching lines to return"),
 	}, []string{"pattern"}, true, d.Grep)
-	reg("knowledge_explain", "Explain who knows about a wiki page or section.", map[string]any{"id": str("wiki page id")}, []string{"id"}, true, d.KnowledgeExplain)
+	reg("knowledge_explain", "Explain who knows about a wiki page or section.", map[string]any{
+		"agent": str("character id"),
+		"page":  str("optional wiki page id"),
+		"id":    str("alias for page id"),
+	}, []string{"agent"}, true, d.KnowledgeExplain)
 	reg("map_remove_place", "Remove a place from the world map.", map[string]any{"id": str("place id")}, []string{"id"}, true, d.MapRemovePlace)
 	reg("map_rename_place", "Rename an existing place ID on the world map.", map[string]any{
 		"from": str("current place id"),
@@ -418,25 +473,35 @@ func RegisterAllPluginTools(tr *ToolRegistry, d ToolDeps) {
 		"name": str("display name when updating title"),
 	}, nil, true, d.MapRenamePlace)
 	reg("map_route", "Find routes and connected places from a place id.", map[string]any{"from": str("origin place id"), "to": str("destination place id")}, []string{"from"}, true, d.MapRoute)
-	reg("memory_preview", "Preview a character's recent stored memories.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.MemoryPreview)
+	reg("memory_preview", "Preview what a character would recall for a query or text.", map[string]any{
+		"agent":   str("character id"),
+		"agentId": str("alias for character id"),
+		"text":    str("query or message text to preview memory recall against"),
+	}, []string{"agent", "text"}, true, d.MemoryPreview)
 	reg("refresh_skills", "Rescan world and character skills from disk.", map[string]any{"agentId": str("character id (default self)")}, nil, true, d.RefreshSkills)
-	reg("set_state", "Set a structured stat entry for a character.", map[string]any{
-		"characterId": str("target character id (optional)"),
+	reg("set_state", "Set a structured stat entry for a character or the world.", map[string]any{
+		"characterId": str("target character id (omit for world state)"),
 		"name":        str("stat name"),
 		"toward":      str("optional target actor"),
 		"value":       map[string]any{"type": []string{"string", "number", "null"}, "description": "value or null to reset"},
 	}, []string{"name", "value"}, true, d.SetState)
+	desiresCfg := desires.DefaultConfig()
+	if d.DesiresConfig != nil && len(d.DesiresConfig.Catalog) > 0 && len(d.DesiresConfig.States) >= 2 {
+		desiresCfg = *d.DesiresConfig
+	}
 	reg("start_task", "Choose what you do next, starting now.", map[string]any{
 		"type":        taskTypeEnum,
 		"description": str("What you're doing, plain words, what and where"),
 		"duration":    num("How long it'll take from now in minutes (at least 10)"),
 		"where":       str("traveling"),
-		"afterwards":  desires.AfterwardsParameter(desires.DefaultConfig()),
+		"afterwards":  desires.AfterwardsParameter(desiresCfg),
 		"changes":     obj("State/outfit changes when starting, e.g. {\"outfit\":\"pajamas\"}"),
 		"summary":     str("Plain record of how your previous activity went"),
 		"monologue":   str("One or two sentences of what you thought about the previous activity"),
 	}, []string{"type", "description", "duration", "where", "afterwards"}, false, d.StartTask)
-	reg("wiki_lint", "Run structural lint checks over the world wiki.", nil, nil, true, d.WikiLint)
+	reg("wiki_lint", "Run structural lint checks over the world wiki.", map[string]any{
+		"agent": str("optional character id to scope lint"),
+	}, nil, true, d.WikiLint)
 	reg("world_audit", "Report current world counts, clock state, and active tasks.", nil, nil, true, d.WorldAudit)
 	reg("world_update", "Bring this world up to a newer downloaded release (actions: check, apply, conflicts, show, finish).", map[string]any{
 		"action":  map[string]any{"type": "string", "enum": []string{"check", "apply", "conflicts", "show", "finish"}, "description": "Update action"},

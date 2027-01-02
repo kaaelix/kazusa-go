@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -192,11 +193,18 @@ func (s *Store) AppendMemory(agentID, topic, content string, simTimeMS int64) er
 	return err
 }
 
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
+}
+
 func (s *Store) SearchMemories(agentID, query string, limit int) ([]MemoryNote, error) {
 	if limit <= 0 {
 		limit = 8
 	}
-	pattern := "%" + query + "%"
+	pattern := "%" + escapeLike(query) + "%"
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
@@ -205,7 +213,7 @@ func (s *Store) SearchMemories(agentID, query string, limit int) ([]MemoryNote, 
 	rows, err := s.db.Query(
 		`SELECT id, agent_id, topic, content, sim_time_ms
 		 FROM memories
-		 WHERE agent_id = ? AND (? = '%%' OR topic LIKE ? OR content LIKE ?)
+		 WHERE agent_id = ? AND (? = '%%' OR topic LIKE ? ESCAPE '\' OR content LIKE ? ESCAPE '\')
 		 ORDER BY id DESC LIMIT ?`,
 		agentID, pattern, pattern, pattern, limit,
 	)
@@ -213,7 +221,7 @@ func (s *Store) SearchMemories(agentID, query string, limit int) ([]MemoryNote, 
 		return nil, err
 	}
 	defer rows.Close()
-	var out []MemoryNote
+	out := make([]MemoryNote, 0)
 	for rows.Next() {
 		var m MemoryNote
 		if err := rows.Scan(&m.ID, &m.AgentID, &m.Topic, &m.Content, &m.SimTimeMS); err == nil {

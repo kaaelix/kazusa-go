@@ -38,8 +38,14 @@ func BuildDecisionEvent(agentID string, rec DecisionRecord) DecisionEvent {
 	if len(rec.Lines) > 0 && rec.Lines[0].ChatID != "" {
 		chatID = rec.Lines[0].ChatID
 	}
+	lines := rec.Lines
+	if lines == nil {
+		lines = []PassedLine{}
+	} else {
+		lines = append([]PassedLine(nil), rec.Lines...)
+	}
 	payload := map[string]any{
-		"lines": append([]PassedLine(nil), rec.Lines...),
+		"lines": lines,
 	}
 	if rec.Outcome != "" {
 		payload["outcome"] = rec.Outcome
@@ -59,41 +65,69 @@ func BuildDecisionEvent(agentID string, rec DecisionRecord) DecisionEvent {
 	}
 }
 
+// VoiceMomentRecord mirrors `VoiceRecord` in kazusa-ref `voices/moment.ts:209-226`.
+// Fields are serialized flat at the top level (no nested "data" wrapper).
 type VoiceMomentRecord struct {
-	SimTime  int64          `json:"simTime"`
-	WallTime int64          `json:"wallTime"`
-	Data     map[string]any `json:"data"`
+	SimTime       int64     `json:"simTime"`
+	WallTime      int64     `json:"wallTime"`
+	People        []string  `json:"people"`
+	Moving        bool      `json:"moving"`
+	Spacing       float64   `json:"spacing"`
+	Passed        []string  `json:"passed"`
+	MS            int64     `json:"ms"`
+	Answers       any       `json:"answers,omitempty"`
+	Scores        []float64 `json:"scores,omitempty"`
+	RubricVersion string    `json:"rubricVersion,omitempty"`
+	Note          string    `json:"note,omitempty"`
 }
 
 // DecisionDatabase is a full 1:1 Go port of `openDecisionDatabase` in kazusa-ref `perception/decision-database.ts`.
 type DecisionDatabase struct {
-	mu   sync.RWMutex
-	path string
-	db   *sql.DB
+	mu     sync.RWMutex
+	path   string
+	absKey string
+	db     *sql.DB
 }
+
+var (
+	decisionDBMu    sync.Mutex
+	decisionDBCache = make(map[string]*DecisionDatabase)
+)
 
 const decisionDatabaseSchema = `
 CREATE TABLE IF NOT EXISTS decisions (
-	n INTEGER PRIMARY KEY AUTOINCREMENT,
+	n INTEGER PRIMARY KEY,
 	agent_id TEXT NOT NULL,
 	sim_time INTEGER NOT NULL,
 	wall_time INTEGER NOT NULL,
 	record TEXT NOT NULL
-);
+) STRICT;
 CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions (sim_time);
 CREATE INDEX IF NOT EXISTS decisions_by_agent ON decisions (agent_id, sim_time);
 CREATE TABLE IF NOT EXISTS voice_moments (
-	n INTEGER PRIMARY KEY AUTOINCREMENT,
+	n INTEGER PRIMARY KEY,
 	agent_id TEXT NOT NULL,
 	sim_time INTEGER NOT NULL,
 	wall_time INTEGER NOT NULL,
 	record TEXT NOT NULL
-);
+) STRICT;
 PRAGMA user_version = 1;
 `
 
 func OpenDecisionDatabase(dbPath string) (*DecisionDatabase, error) {
+	absKey := ""
 	if dbPath != ":memory:" {
+		abs, err := filepath.Abs(dbPath)
+		if err != nil {
+			return nil, err
+		}
+		absKey = filepath.Clean(abs)
+		decisionDBMu.Lock()
+		if existing, ok := decisionDBCache[absKey]; ok {
+			decisionDBMu.Unlock()
+			return existing, nil
+		}
+		decisionDBMu.Unlock()
 		if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
 			return nil, err
 		}
@@ -115,7 +149,18 @@ func OpenDecisionDatabase(dbPath string) (*DecisionDatabase, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &DecisionDatabase{path: dbPath, db: db}, nil
+	out := &DecisionDatabase{path: dbPath, absKey: absKey, db: db}
+	if absKey != "" {
+		decisionDBMu.Lock()
+		if existing, ok := decisionDBCache[absKey]; ok {
+			decisionDBMu.Unlock()
+			_ = db.Close()
+			return existing, nil
+		}
+		decisionDBCache[absKey] = out
+		decisionDBMu.Unlock()
+	}
+	return out, nil
 }
 
 // ReplaceOnDisk atomically checkpoints & closes decisions.sqlite under an exclusive write lock,
@@ -165,10 +210,19 @@ func (d *DecisionDatabase) ReplaceOnDisk(fn func() error) error {
 func (d *DecisionDatabase) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.absKey != "" {
+		decisionDBMu.Lock()
+		if decisionDBCache[d.absKey] == d {
+			delete(decisionDBCache, d.absKey)
+		}
+		decisionDBMu.Unlock()
+	}
 	if d.db == nil {
 		return nil
 	}
-	return d.db.Close()
+	err := d.db.Close()
+	d.db = nil
+	return err
 }
 
 func (d *DecisionDatabase) Record(agentID string, rec DecisionRecord) error {
@@ -207,9 +261,6 @@ func (d *DecisionDatabase) RecordVoice(agentID string, m VoiceMomentRecord) erro
 
 // Window returns newest-first decisions keeping all ties at the limit edge.
 func (d *DecisionDatabase) Window(w DecisionWindow) ([]RecordedDecision, error) {
-	if w.Limit <= 0 {
-		w.Limit = 20
-	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	if d.db == nil {
@@ -225,13 +276,19 @@ func (d *DecisionDatabase) Window(w DecisionWindow) ([]RecordedDecision, error) 
 		where += " AND sim_time > ?"
 		args = append(args, *w.After)
 	}
-	if len(w.Actors) > 0 {
-		ab, _ := json.Marshal(w.Actors)
+	if w.Actors != nil {
+		ab, err := json.Marshal(w.Actors)
+		if err != nil {
+			return nil, err
+		}
 		where += " AND agent_id IN (SELECT value FROM json_each(?))"
 		args = append(args, string(ab))
 	}
 	if len(w.Without) > 0 {
-		wb, _ := json.Marshal(w.Without)
+		wb, err := json.Marshal(w.Without)
+		if err != nil {
+			return nil, err
+		}
 		where += ` AND NOT EXISTS (
 			SELECT 1 FROM json_each(record, '$.lines') AS line
 			WHERE json_extract(line.value, '$.sender') IN (SELECT value FROM json_each(?))
@@ -239,12 +296,18 @@ func (d *DecisionDatabase) Window(w DecisionWindow) ([]RecordedDecision, error) 
 		args = append(args, string(wb))
 	}
 
+	skip := w.Limit - 1
+	if skip < 0 {
+		skip = 0
+	}
 	var edgeTime sql.NullInt64
-	edgeArgs := append(append([]any(nil), args...), w.Limit-1)
-	_ = d.db.QueryRow(
+	edgeArgs := append(append([]any(nil), args...), skip)
+	if err := d.db.QueryRow(
 		fmt.Sprintf(`SELECT sim_time FROM decisions %s ORDER BY sim_time DESC LIMIT 1 OFFSET ?`, where),
 		edgeArgs...,
-	).Scan(&edgeTime)
+	).Scan(&edgeTime); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
 
 	floorSQL := ""
 	queryArgs := append([]any(nil), args...)
@@ -266,11 +329,11 @@ func (d *DecisionDatabase) Window(w DecisionWindow) ([]RecordedDecision, error) 
 	for rows.Next() {
 		var agentID, raw string
 		if err := rows.Scan(&agentID, &raw); err != nil {
-			continue
+			return nil, err
 		}
 		var rec DecisionRecord
 		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
-			continue
+			return nil, fmt.Errorf("decode decision record for %s: %w", agentID, err)
 		}
 		out = append(out, RecordedDecision{AgentID: agentID, Record: rec})
 	}

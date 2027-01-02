@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type fakeTransport struct {
@@ -74,5 +76,28 @@ func TestBridgesHelpersAndCoreFlow(t *testing.T) {
 	br.Incoming(IncomingLine{ChannelID: "100", MessageID: "3", AuthorID: "g", Author: "Guest", Text: "line1\nline2"})
 	if guestText != "line1 line2" {
 		t.Fatalf("expected single-line guest text, got %q", guestText)
+	}
+
+	// Dynamic slash commands reserve /link and websocket.CloseError 4014 maps cleanly.
+	db := &DiscordBridge{}
+	db.SetCommands([]SlashCommand{
+		{Name: "link", Description: "ignored"},
+		{Name: "status", Description: "world status"},
+	})
+	if _, hasLink := db.commands["link"]; hasLink {
+		t.Fatalf("expected reserved /link skipped in SetCommands")
+	}
+	if _, hasStatus := db.commands["status"]; !hasStatus {
+		t.Fatalf("expected custom /status command stored")
+	}
+	if msg := classifyDiscordOpenError(&websocket.CloseError{Code: 4014, Text: "disallowed"}); !strings.Contains(msg, "Message Content intent") {
+		t.Fatalf("expected 4014 refusal message, got %q", msg)
+	}
+	registerActiveDiscordBridge(db)
+	var lost string
+	db.SetOnLost(func(r string) { lost = r })
+	unregisterActiveDiscordBridge(db)
+	if !db.HandleCloseCode(4004) || !strings.Contains(lost, "refused the token") {
+		t.Fatalf("expected HandleCloseCode(4004) to invoke onLost, got %q", lost)
 	}
 }

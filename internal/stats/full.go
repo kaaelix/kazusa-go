@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -191,6 +192,162 @@ func NewCatalogFile(file string, warn func(string)) *CatalogFile {
 	return &CatalogFile{path: file, warn: warn}
 }
 
+var (
+	reStatName     = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+	reSignedDelta  = regexp.MustCompile(`^[+-](?:\d|\.\d)`)
+	reChoiceWord   = regexp.MustCompile(`^[^\r\n:]{1,64}$`)
+	ErrInvalidCatalog = errors.New("invalid stat catalog")
+)
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// ValidateCatalog validates a catalog matching `StatCatalogSchema` in `@kazusa/client/src/stats.ts:11-160`.
+func ValidateCatalog(catalog []StatDef) error {
+	if len(catalog) > 64 {
+		return fmt.Errorf("%w: at most 64 stats allowed", ErrInvalidCatalog)
+	}
+	seen := make(map[string]bool, len(catalog))
+	for _, d := range catalog {
+		if !reStatName.MatchString(d.Name) {
+			return fmt.Errorf("%w: invalid stat name %q", ErrInvalidCatalog, d.Name)
+		}
+		if d.Name == Outfit {
+			return fmt.Errorf("%w: %q is reserved", ErrInvalidCatalog, Outfit)
+		}
+		if seen[d.Name] {
+			return fmt.Errorf("%w: duplicate stat %q", ErrInvalidCatalog, d.Name)
+		}
+		seen[d.Name] = true
+		if strings.TrimSpace(d.Description) == "" {
+			return fmt.Errorf("%w: stat %q requires a description", ErrInvalidCatalog, d.Name)
+		}
+		if d.On != "character" && d.On != "pair" && d.On != "world" {
+			return fmt.Errorf("%w: stat %q has invalid on %q", ErrInvalidCatalog, d.Name, d.On)
+		}
+		if d.Shown != "everyone" && d.Shown != "self" && d.Shown != "nobody" {
+			return fmt.Errorf("%w: stat %q has invalid shown %q", ErrInvalidCatalog, d.Name, d.Shown)
+		}
+		if d.ChangedBy != "character" && d.ChangedBy != "reviewed" && d.ChangedBy != "manual" {
+			return fmt.Errorf("%w: stat %q has invalid changedBy %q", ErrInvalidCatalog, d.Name, d.ChangedBy)
+		}
+		if d.On == "world" && d.ChangedBy != "manual" {
+			return fmt.Errorf("%w: world stat %q must have changedBy=manual", ErrInvalidCatalog, d.Name)
+		}
+		if d.On == "pair" && (d.ChangedBy == "character" || d.Shown == "everyone") {
+			return fmt.Errorf("%w: pair stat %q cannot be changedBy=character or shown=everyone", ErrInvalidCatalog, d.Name)
+		}
+		switch d.Kind {
+		case "choice":
+			if len(d.Values) < 2 {
+				return fmt.Errorf("%w: choice stat %q needs at least 2 values", ErrInvalidCatalog, d.Name)
+			}
+			vSeen := make(map[string]bool, len(d.Values))
+			for _, cv := range d.Values {
+				if !reChoiceWord.MatchString(cv.Name) || vSeen[cv.Name] {
+					return fmt.Errorf("%w: choice stat %q has invalid or duplicate value %q", ErrInvalidCatalog, d.Name, cv.Name)
+				}
+				vSeen[cv.Name] = true
+			}
+			if initStr, ok := d.Initial.(string); !ok || !vSeen[initStr] {
+				return fmt.Errorf("%w: choice stat %q initial must match one of its values", ErrInvalidCatalog, d.Name)
+			}
+		case "number":
+			initVal, initOK := toFloat(d.Initial)
+			if !isFinite(d.Min) || !isFinite(d.Max) || !initOK || !isFinite(initVal) {
+				return fmt.Errorf("%w: number stat %q bounds and initial must be finite", ErrInvalidCatalog, d.Name)
+			}
+			if d.Max <= d.Min {
+				return fmt.Errorf("%w: number stat %q max must exceed min", ErrInvalidCatalog, d.Name)
+			}
+			if initVal < d.Min || initVal > d.Max {
+				return fmt.Errorf("%w: number stat %q initial must be within [min, max]", ErrInvalidCatalog, d.Name)
+			}
+			if d.Step != 0 && (!isFinite(d.Step) || d.Step <= 0) {
+				return fmt.Errorf("%w: number stat %q step must be positive", ErrInvalidCatalog, d.Name)
+			}
+			if len(d.Bands) > 0 {
+				bSeen := make(map[string]bool, len(d.Bands))
+				for i, b := range d.Bands {
+					if !reChoiceWord.MatchString(b.Name) || bSeen[b.Name] || !isFinite(b.Min) {
+						return fmt.Errorf("%w: number stat %q has invalid band %q", ErrInvalidCatalog, d.Name, b.Name)
+					}
+					bSeen[b.Name] = true
+					if i > 0 && b.Min <= d.Bands[i-1].Min {
+						return fmt.Errorf("%w: number stat %q bands must be strictly ascending", ErrInvalidCatalog, d.Name)
+					}
+					if b.Min > d.Max {
+						return fmt.Errorf("%w: number stat %q band %q exceeds max", ErrInvalidCatalog, d.Name, b.Name)
+					}
+				}
+				if d.Bands[0].Min > d.Min {
+					return fmt.Errorf("%w: number stat %q first band min must be <= min", ErrInvalidCatalog, d.Name)
+				}
+			}
+		default:
+			return fmt.Errorf("%w: stat %q has invalid kind %q", ErrInvalidCatalog, d.Name, d.Kind)
+		}
+	}
+	return nil
+}
+
+// CoerceStat validates/clamps a value for `def` matching `coerceStat` in `@kazusa/client/src/stats.ts:290-308`.
+func CoerceStat(def StatDef, raw any) (any, bool) {
+	if raw == nil {
+		return nil, false
+	}
+	if def.Kind == "choice" {
+		s, ok := raw.(string)
+		if !ok {
+			return nil, false
+		}
+		for _, cv := range def.Values {
+			if cv.Name == s {
+				return cv.Name, true
+			}
+		}
+		return nil, false
+	}
+	v, ok := toFloat(raw)
+	if !ok || !isFinite(v) {
+		return nil, false
+	}
+	if def.Max > def.Min {
+		if v < def.Min {
+			v = def.Min
+		}
+		if v > def.Max {
+			v = def.Max
+		}
+	}
+	return v, true
+}
+
+// WornOutfit returns the currently worn non-usual outfit if declared (`wornOutfit` in `@kazusa/client/src/stats.ts:196-203`).
+func WornOutfit(raw string, declared []string) string {
+	if raw == "" || raw == UsualOutfit || len(declared) == 0 {
+		return ""
+	}
+	for _, d := range declared {
+		if d == raw {
+			return raw
+		}
+	}
+	return ""
+}
+
+func valuesEqual(def StatDef, a, b any) bool {
+	if def.Kind == "choice" {
+		sa, okA := a.(string)
+		sb, okB := b.(string)
+		return okA && okB && sa == sb
+	}
+	fa, okA := toFloat(a)
+	fb, okB := toFloat(b)
+	return okA && okB && isFinite(fa) && isFinite(fb) && fa == fb
+}
+
 func (cf *CatalogFile) loadLocked() {
 	fi, err := os.Stat(cf.path)
 	if err != nil {
@@ -223,16 +380,21 @@ func (cf *CatalogFile) loadLocked() {
 	var out []StatDef
 	seen := make(map[string]bool, len(entries))
 	for _, e := range entries {
+		var peek struct {
+			On   string `json:"on"`
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(e, &peek)
+		if peek.On == "player" {
+			cf.warn(fmt.Sprintf(`States: "%s" is a state of the player; it is left out, as the person plays characters now.`, peek.Name))
+			continue
+		}
 		var d StatDef
 		if err := json.Unmarshal(e, &d); err != nil {
 			cf.failed = true
 			cf.loaded = nil
 			cf.warn(fmt.Sprintf("States: invalid stat entry in %s: %v", cf.path, err))
 			return
-		}
-		if d.On == "player" {
-			cf.warn(fmt.Sprintf(`States: "%s" is a state of the player; it is left out, as the person plays characters now.`, d.Name))
-			continue
 		}
 		if strings.TrimSpace(d.Name) == "" || (d.On != "character" && d.On != "pair" && d.On != "world") || (d.Kind != "number" && d.Kind != "choice") || seen[d.Name] {
 			cf.failed = true
@@ -242,6 +404,12 @@ func (cf *CatalogFile) loadLocked() {
 		}
 		seen[d.Name] = true
 		out = append(out, d)
+	}
+	if err := ValidateCatalog(out); err != nil {
+		cf.failed = true
+		cf.loaded = nil
+		cf.warn(fmt.Sprintf("States: invalid catalog in %s: %v", cf.path, err))
+		return
 	}
 	cf.failed = false
 	cf.loaded = out
@@ -266,6 +434,9 @@ func (cf *CatalogFile) Write(catalog []StatDef) error {
 	defer cf.mu.Unlock()
 	if err := os.MkdirAll(filepath.Dir(cf.path), 0o755); err != nil {
 		return err
+	}
+	if catalog == nil {
+		catalog = []StatDef{}
 	}
 	b, err := json.MarshalIndent(catalog, "", "  ")
 	if err != nil {
@@ -345,7 +516,9 @@ func WithEntry(rec *FullRecord, t StatTarget, entry *StatEntry) FullRecord {
 
 func StatValue(def StatDef, entry *StatEntry) any {
 	if entry != nil && entry.Value != nil {
-		return entry.Value
+		if v, ok := CoerceStat(def, entry.Value); ok {
+			return v
+		}
 	}
 	return def.Initial
 }
@@ -371,14 +544,24 @@ func StatStride(def StatDef) float64 {
 func toFloat(v any) (float64, bool) {
 	switch x := v.(type) {
 	case float64:
+		if !isFinite(x) {
+			return 0, false
+		}
 		return x, true
 	case int:
 		return float64(x), true
 	case int64:
 		return float64(x), true
 	case string:
-		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
-		return f, err == nil
+		t := strings.TrimSpace(x)
+		if t == "" || strings.ContainsAny(t, "xX") {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(t, 64)
+		if err != nil || !isFinite(f) {
+			return 0, false
+		}
+		return f, true
 	default:
 		return 0, false
 	}
@@ -452,7 +635,10 @@ func StatWordAndMeaning(def StatDef, value any) (word, meaning string) {
 		}
 		return s, ""
 	}
-	num, _ := toFloat(value)
+	num, ok := toFloat(value)
+	if !ok {
+		return fmt.Sprint(value), ""
+	}
 	if len(def.Bands) == 0 {
 		return fmt.Sprintf("%s/%s", strconv.FormatFloat(num, 'f', -1, 64), strconv.FormatFloat(def.Max, 'f', -1, 64)), ""
 	}
@@ -470,9 +656,12 @@ func StatMoved(def StatDef, current, raw any) (any, bool) {
 		return nil, false
 	}
 	if def.Kind == "choice" {
-		want := strings.TrimSpace(fmt.Sprint(raw))
+		want, ok := raw.(string)
+		if !ok {
+			return nil, false
+		}
 		for _, cv := range def.Values {
-			if strings.EqualFold(cv.Name, want) {
+			if cv.Name == want {
 				return cv.Name, true
 			}
 		}
@@ -500,18 +689,21 @@ func StatMoved(def StatDef, current, raw any) (any, bool) {
 		default:
 			return nil, false
 		}
-	} else if word != "" && (strings.HasPrefix(word, "+") || strings.HasPrefix(word, "-")) {
+	} else if word != "" && reSignedDelta.MatchString(word) && !strings.ContainsAny(word, "xX") {
 		d, err := strconv.ParseFloat(word, 64)
-		if err != nil {
+		if err != nil || !isFinite(d) {
 			return nil, false
 		}
 		next = cur + d
 	} else {
 		v, ok := toFloat(raw)
-		if !ok {
+		if !ok || !isFinite(v) {
 			return nil, false
 		}
 		next = v
+	}
+	if !isFinite(next) {
+		return nil, false
 	}
 	if def.Max > def.Min {
 		if next < def.Min {
@@ -659,7 +851,7 @@ func OwnChanges(catalog []StatDef, rec *FullRecord, changes map[string]any) []St
 		}
 		cur := StatValue(d, ep)
 		next, ok := StatMoved(d, cur, raw)
-		if !ok || fmt.Sprint(next) == fmt.Sprint(cur) {
+		if !ok || valuesEqual(d, next, cur) {
 			continue
 		}
 		out = append(out, StatChange{Stat: d, Value: next})
@@ -702,10 +894,15 @@ func ReviewedChanges(catalog []StatDef, rec *FullRecord, ownVals map[string]any,
 	for _, p := range people {
 		allowed[p] = true
 	}
-	for id, vals := range towardVals {
+	ids := make([]string, 0, len(towardVals))
+	for id := range towardVals {
 		if allowed[id] {
-			apply(vals, id)
+			ids = append(ids, id)
 		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		apply(towardVals[id], id)
 	}
 	return out
 }
@@ -770,7 +967,7 @@ func StatsTextFull(view StatsView) string {
 				ep = &e
 			}
 			val := StatValue(d, ep)
-			if fmt.Sprint(val) == fmt.Sprint(d.Initial) {
+			if valuesEqual(d, val, d.Initial) {
 				continue
 			}
 			vis = append(vis, says(d, val, false))
@@ -849,14 +1046,22 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 	})
 	mux.HandleFunc("POST /kazusa/stats/catalog", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Catalog []StatDef `json:"catalog"`
-			Base    string    `json:"base"`
+			Catalog *[]StatDef `json:"catalog"`
+			Base    *string    `json:"base"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 512_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := deps.SaveCatalog(body.Catalog, body.Base); err != nil {
+		if body.Catalog == nil || body.Base == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "catalog and base are required"})
+			return
+		}
+		if err := ValidateCatalog(*body.Catalog); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		if err := deps.SaveCatalog(*body.Catalog, *body.Base); err != nil {
 			if errors.Is(err, ErrStaleCatalog) || errors.Is(err, ErrUnreadableCatalog) {
 				httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": err.Error()})
 				return
@@ -868,21 +1073,39 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 	})
 	mux.HandleFunc("POST /kazusa/stats/set", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			CharacterID string `json:"characterId"`
-			Subject     string `json:"subject"`
-			Name        string `json:"name"`
-			Toward      string `json:"toward"`
-			Value       any    `json:"value"`
+			CharacterID *string `json:"characterId"`
+			Subject     *string `json:"subject"`
+			Name        string  `json:"name"`
+			Toward      *string `json:"toward"`
+			Value       any     `json:"value"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 64_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		subj := body.CharacterID
-		if subj == "" {
-			subj = body.Subject
+		subj := ""
+		if body.CharacterID != nil {
+			if strings.TrimSpace(*body.CharacterID) == "" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "characterId must not be empty"})
+				return
+			}
+			subj = *body.CharacterID
+		} else if body.Subject != nil {
+			if strings.TrimSpace(*body.Subject) == "" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "subject must not be empty"})
+				return
+			}
+			subj = *body.Subject
 		}
-		if err := deps.SetValue(subj, body.Name, body.Toward, body.Value, "user"); err != nil {
+		toward := ""
+		if body.Toward != nil {
+			if strings.TrimSpace(*body.Toward) == "" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "toward must not be empty"})
+				return
+			}
+			toward = *body.Toward
+		}
+		if err := deps.SetValue(subj, body.Name, toward, body.Value, "user"); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}

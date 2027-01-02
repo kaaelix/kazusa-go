@@ -52,7 +52,6 @@ type BrainRun struct {
 	Models     map[string]bool
 	Tools      map[string]bool
 	FullBuilds int
-	Slept      bool
 	Aborted    bool
 	AbortWhy   string
 	MovedAt    int64
@@ -66,7 +65,6 @@ type RunLimiter struct {
 	mu      sync.Mutex
 	runs    map[string]*BrainRun
 	owners  map[string]string
-	order   []string
 	isSysFn func(agentID string) bool
 	played  func(agentID string) bool
 	cfg     Config
@@ -136,11 +134,11 @@ func (rl *RunLimiter) BeginWithMode(parent context.Context, agentID, runID strin
 		Thinking: make(map[string]time.Time),
 		Models:   make(map[string]bool),
 		Tools:    make(map[string]bool),
+		MovedAt:  time.Now().UnixMilli(),
 		cancel:   cancel,
 	}
 	rl.mu.Lock()
 	rl.runs[runID] = state
-	rl.order = append(rl.order, runID)
 	rl.owners["agent:"+agentID+":brain"] = runID
 	if !isConsole && rl.played(agentID) {
 		rl.expireLocked(state, "a person plays them")
@@ -332,6 +330,19 @@ func (rl *RunLimiter) OnModelEnd(runID, callID string, durationMS int64) {
 	}
 }
 
+// CheckContextFull reports whether a non-wrap-up tool call should be refused for `context-full`
+// WITHOUT consuming lookup/activity/tool budgets (`perception/run-limits.ts:345-361`).
+func (rl *RunLimiter) CheckContextFull(runID, toolName string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	run := rl.runs[runID]
+	if run == nil || run.Aborted {
+		return false
+	}
+	return run.FullBuilds > 0 && run.FullBuilds <= handOverAsks &&
+		!speechTools[toolName] && !saveTools[toolName] && !memoryTools[toolName]
+}
+
 // CheckToolCall mirrors `before_tool_call` in kazusa-ref `perception/run-limits.ts`.
 // Returns (allowed, blockReasonKey).
 func (rl *RunLimiter) CheckToolCall(runID, toolName, callID string, isLeaveChat bool) (bool, string) {
@@ -341,6 +352,7 @@ func (rl *RunLimiter) CheckToolCall(runID, toolName, callID string, isLeaveChat 
 	if run == nil {
 		return true, ""
 	}
+	run.MovedAt = time.Now().UnixMilli()
 	if !run.Aborted && run.FullBuilds > 0 && run.FullBuilds <= handOverAsks &&
 		!speechTools[toolName] && !saveTools[toolName] && !memoryTools[toolName] {
 		return false, "context-full"

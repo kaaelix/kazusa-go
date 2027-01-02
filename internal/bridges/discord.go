@@ -12,9 +12,72 @@ import (
 	"time"
 
 	"github.com/bwmarrin/discordgo"
+	"github.com/gorilla/websocket"
 	"github.com/f1yingbanana/kazusa-go/internal/sim"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 )
+
+// SlashCommand describes an optional dynamic slash command managed alongside reserved /link
+// (`bridges/discord.ts:319-410`).
+type SlashCommand struct {
+	Name        string
+	Description string
+	AcceptsArgs bool
+	Handler     func(userID, userName, args string) (string, error)
+}
+
+var (
+	discordLogOnce     sync.Once
+	discordActiveMu    sync.Mutex
+	discordActiveList  []*DiscordBridge
+)
+
+func installDiscordCloseCodeLogger() {
+	discordLogOnce.Do(func() {
+		prev := discordgo.Logger
+		discordgo.Logger = func(msgL, caller int, format string, a ...interface{}) {
+			for _, arg := range a {
+				var ce *websocket.CloseError
+				if err, ok := arg.(error); ok && errors.As(err, &ce) && ce != nil {
+					if _, fatal := discordRefusals[ce.Code]; fatal {
+						discordActiveMu.Lock()
+						targets := append([]*DiscordBridge(nil), discordActiveList...)
+						discordActiveMu.Unlock()
+						for _, b := range targets {
+							b.HandleCloseCode(ce.Code)
+						}
+					}
+				}
+			}
+			if prev != nil {
+				prev(msgL, caller, format, a...)
+			}
+		}
+	})
+}
+
+func registerActiveDiscordBridge(b *DiscordBridge) {
+	installDiscordCloseCodeLogger()
+	discordActiveMu.Lock()
+	defer discordActiveMu.Unlock()
+	for _, cur := range discordActiveList {
+		if cur == b {
+			return
+		}
+	}
+	discordActiveList = append(discordActiveList, b)
+}
+
+func unregisterActiveDiscordBridge(b *DiscordBridge) {
+	discordActiveMu.Lock()
+	defer discordActiveMu.Unlock()
+	for i, cur := range discordActiveList {
+		if cur == b {
+			discordActiveList = append(discordActiveList[:i], discordActiveList[i+1:]...)
+			return
+		}
+	}
+}
 
 const maxRememberedSpeakers = 500
 
@@ -49,6 +112,67 @@ type DiscordBridge struct {
 	token        string
 	reconnecting bool
 	onLost       func(reason string)
+	commands     map[string]SlashCommand
+}
+
+// SetCommands replaces the bridge's dynamic slash command catalog (reserving /link) and
+// bulk-overwrites global commands immediately if connected (`bridges/discord.ts:319-352`).
+func (b *DiscordBridge) SetCommands(cmds []SlashCommand) {
+	b.mu.Lock()
+	next := make(map[string]SlashCommand, len(cmds))
+	for _, c := range cmds {
+		name := strings.TrimSpace(strings.ToLower(c.Name))
+		if name == "" || name == "link" {
+			continue
+		}
+		c.Name = name
+		next[name] = c
+	}
+	b.commands = next
+	sess := b.session
+	b.mu.Unlock()
+	if sess != nil {
+		b.syncSlashCommands(sess, next)
+	}
+}
+
+func (b *DiscordBridge) syncSlashCommands(dg *discordgo.Session, cmds map[string]SlashCommand) {
+	if dg == nil || dg.State == nil || dg.State.User == nil {
+		return
+	}
+	catalog := make([]*discordgo.ApplicationCommand, 0, len(cmds)+1)
+	catalog = append(catalog, &discordgo.ApplicationCommand{
+		Name:        "link",
+		Description: "Link your Discord account to Kazusa, with the code it shows you",
+		Options: []*discordgo.ApplicationCommandOption{
+			{
+				Type:        discordgo.ApplicationCommandOptionString,
+				Name:        "code",
+				Description: "The six-letter code from Kazusa's Settings, Chat apps",
+				Required:    true,
+			},
+		},
+	})
+	for _, c := range cmds {
+		ac := &discordgo.ApplicationCommand{
+			Name:        c.Name,
+			Description: c.Description,
+		}
+		if c.AcceptsArgs {
+			ac.Options = []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Name:        "args",
+					Description: "Command arguments",
+					Required:    false,
+				},
+			}
+		}
+		catalog = append(catalog, ac)
+	}
+	if _, err := dg.ApplicationCommandBulkOverwrite(dg.State.User.ID, "", catalog); err != nil {
+		log.Printf("[discord] couldn't register bot commands: %v", err)
+	}
 }
 
 // SetOnLost registers a post-connect fatal disconnect callback matching `handlers.lost(reason)` in `bridges/discord.ts:494`.
@@ -203,27 +327,16 @@ func (b *DiscordBridge) Start(token string) error {
 	dg.AddHandler(b.onMessage)
 	dg.AddHandler(b.onInteraction)
 	dg.AddHandler(b.onDisconnect)
+	registerActiveDiscordBridge(b)
 	dg.Identify.Intents = discordgo.IntentsGuilds | discordgo.IntentsGuildMessages | discordgo.IntentsDirectMessages | discordgo.IntentMessageContent
 	if err := dg.Open(); err != nil {
+		unregisterActiveDiscordBridge(b)
 		msg := classifyDiscordOpenError(err)
 		b.lastErr = msg
 		return fmt.Errorf("%s", msg)
 	}
 	b.lastErr = ""
-	if dg.State != nil && dg.State.User != nil {
-		_, _ = dg.ApplicationCommandCreate(dg.State.User.ID, "", &discordgo.ApplicationCommand{
-			Name:        "link",
-			Description: "Link your Discord account to Kazusa, with the code it shows you",
-			Options: []*discordgo.ApplicationCommandOption{
-				{
-					Type:        discordgo.ApplicationCommandOptionString,
-					Name:        "code",
-					Description: "The six-letter code from Kazusa's Settings, Chat apps",
-					Required:    true,
-				},
-			},
-		})
-	}
+	b.syncSlashCommands(dg, b.commands)
 	b.session = dg
 	b.token = token
 	log.Println("[discord] bridge connected (CoreBridge transport active)")
@@ -231,14 +344,23 @@ func (b *DiscordBridge) Start(token string) error {
 }
 
 func (b *DiscordBridge) Stop() {
+	unregisterActiveDiscordBridge(b)
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.token = ""
-	if b.session != nil {
-		_ = b.session.Close()
-		b.session = nil
-	}
+	sess := b.session
+	b.session = nil
 	b.webhooks = make(map[string]*discordgo.Webhook)
+	b.speakers = make(map[string]*rememberedChannel)
+	b.posters = make(map[string]map[string]bool)
+	b.lastErr = ""
+	core := b.core
+	b.mu.Unlock()
+	if sess != nil {
+		_ = sess.Close()
+	}
+	if core != nil {
+		core.SetTransport(nil)
+	}
 }
 
 func (b *DiscordBridge) LinkChannel(channelID, locationID string) error {
@@ -299,6 +421,12 @@ func (b *DiscordBridge) Status() map[string]any {
 }
 
 func classifyDiscordOpenError(err error) string {
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) && ce != nil {
+		if msg, ok := discordRefusals[ce.Code]; ok {
+			return msg
+		}
+	}
 	s := err.Error()
 	for code, msg := range discordRefusals {
 		if strings.Contains(s, fmt.Sprintf("%d", code)) {
@@ -341,18 +469,27 @@ func (b *DiscordBridge) rememberLocked(channelID, userID string, names ...string
 
 func (b *DiscordBridge) webhookFor(s *discordgo.Session, channelID string) (*discordgo.Webhook, error) {
 	b.mu.Lock()
-	wh := b.webhooks[channelID]
-	b.mu.Unlock()
-	if wh != nil {
+	if wh := b.webhooks[channelID]; wh != nil {
+		b.mu.Unlock()
 		return wh, nil
 	}
+	b.mu.Unlock()
 	existing, err := s.ChannelWebhooks(channelID)
 	if err != nil {
 		return nil, err
 	}
+	appID := ""
+	if s.State != nil && s.State.User != nil {
+		appID = s.State.User.ID
+	}
 	for _, w := range existing {
-		if w.Name == "Kazusa" && w.Token != "" {
+		match := (appID != "" && w.ApplicationID == appID) || (appID == "" && w.Name == "Kazusa")
+		if match && w.Token != "" {
 			b.mu.Lock()
+			if cur := b.webhooks[channelID]; cur != nil {
+				b.mu.Unlock()
+				return cur, nil
+			}
 			b.webhooks[channelID] = w
 			b.mu.Unlock()
 			return w, nil
@@ -361,6 +498,9 @@ func (b *DiscordBridge) webhookFor(s *discordgo.Session, channelID string) (*dis
 	created, err := s.WebhookCreate(channelID, "Kazusa", "")
 	if err != nil {
 		return nil, err
+	}
+	if created == nil || created.Token == "" {
+		return nil, fmt.Errorf("discord created webhook without token")
 	}
 	b.mu.Lock()
 	b.webhooks[channelID] = created
@@ -401,7 +541,10 @@ func (b *DiscordBridge) Post(channelID string, line OutgoingLine) error {
 		}
 		b.mu.Unlock()
 		text, mentionedIDs := WithMentions(line.Text, spkCopy)
-		allowed := &discordgo.MessageAllowedMentions{}
+		if len(mentionedIDs) > 100 {
+			mentionedIDs = mentionedIDs[:100]
+		}
+		allowed := &discordgo.MessageAllowedMentions{Parse: []discordgo.AllowedMentionType{}}
 		if len(mentionedIDs) > 0 {
 			allowed.Users = mentionedIDs
 		}
@@ -506,7 +649,10 @@ func (b *DiscordBridge) Check(channelID string) ChannelCheck {
 	if ch.Type != discordgo.ChannelTypeGuildText && ch.Type != discordgo.ChannelTypeGuildNews {
 		return ChannelCheck{Name: ch.Name, Problem: "Only text and announcement channels can be linked."}
 	}
-	// Probe real webhook access (`bridges/discord.ts`: distinguishes 403 Manage Webhooks vs 404).
+	// Invalidate cached webhook before probing (`bridges/discord.ts:622`).
+	b.mu.Lock()
+	delete(b.webhooks, channelID)
+	b.mu.Unlock()
 	if _, werr := b.webhookFor(s, channelID); werr != nil {
 		var restErr *discordgo.RESTError
 		if errors.As(werr, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusForbidden {
@@ -524,15 +670,10 @@ func (b *DiscordBridge) Check(channelID string) ChannelCheck {
 }
 
 func (b *DiscordBridge) onInteraction(s *discordgo.Session, ic *discordgo.InteractionCreate) {
-	if ic.Type != discordgo.InteractionApplicationCommand || ic.ApplicationCommandData().Name != "link" {
+	if ic.Type != discordgo.InteractionApplicationCommand {
 		return
 	}
-	code := ""
-	for _, opt := range ic.ApplicationCommandData().Options {
-		if opt.Name == "code" {
-			code = opt.StringValue()
-		}
-	}
+	cmdName := ic.ApplicationCommandData().Name
 	userID, userName := "", ""
 	if ic.Member != nil && ic.Member.User != nil {
 		userID = ic.Member.User.ID
@@ -540,6 +681,39 @@ func (b *DiscordBridge) onInteraction(s *discordgo.Session, ic *discordgo.Intera
 	} else if ic.User != nil {
 		userID = ic.User.ID
 		userName = ic.User.Username
+	}
+	if cmdName != "link" {
+		b.mu.Lock()
+		cmd, ok := b.commands[cmdName]
+		b.mu.Unlock()
+		if !ok || cmd.Handler == nil {
+			return
+		}
+		args := ""
+		for _, opt := range ic.ApplicationCommandData().Options {
+			if opt.Name == "args" {
+				args = opt.StringValue()
+			}
+		}
+		reply, err := cmd.Handler(userID, userName, args)
+		if err != nil {
+			log.Printf("[discord] /%s failed: %v", cmdName, err)
+			reply = "The command could not be completed."
+		}
+		_ = s.InteractionRespond(ic.Interaction, &discordgo.InteractionResponse{
+			Type: discordgo.InteractionResponseChannelMessageWithSource,
+			Data: &discordgo.InteractionResponseData{
+				Content: reply,
+				Flags:   discordgo.MessageFlagsEphemeral,
+			},
+		})
+		return
+	}
+	code := ""
+	for _, opt := range ic.ApplicationCommandData().Options {
+		if opt.Name == "code" {
+			code = opt.StringValue()
+		}
 	}
 	reply := "Linking is unavailable."
 	b.mu.Lock()

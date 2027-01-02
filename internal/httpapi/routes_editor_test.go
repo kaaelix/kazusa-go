@@ -35,6 +35,7 @@ func TestWikiEditorAllSixRoutes(t *testing.T) {
 	}
 	defer st.Close()
 	_ = st.MigrateSimTables()
+	_ = st.UpsertCharacter(store.Character{ID: "kazusa", Name: "Kazusa"})
 	wm := location.NewWorldMap()
 	api := NewServer(cfg, st, sim.NewWorld(st), wm, nil, stage.NewManager(st), nil, nil, nil, nil, wikiDir, wsDir)
 	h := api.Handler()

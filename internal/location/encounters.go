@@ -75,7 +75,7 @@ type ActorLocation struct {
 
 // Crossings is a 1:1 port of `crossings` in kazusa-ref `location/encounters.ts`.
 func Crossings(a, b ActorLocation, now, windowMS int64) []Crossing {
-	var found []Crossing
+	found := make([]Crossing, 0)
 	both := func(placeID string, at int64) {
 		found = append(found,
 			Crossing{Observer: a.ID, Subject: b.ID, PlaceID: placeID, At: at},

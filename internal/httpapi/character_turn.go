@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -147,14 +148,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		defer s.slots.Release(charID, limit)
 	}
 
-	// Outer deadline allows tool waits (composing/speaking/floor) without burning thinking budget;
-	// RunLimiter enforces exact thinking-only time via per-call HookModelCallStarted/Ended.
-	outerTimeout := thinkTimeout * 3
-	if outerTimeout < 10*time.Minute {
-		outerTimeout = 10 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), outerTimeout)
-	defer cancel()
+	// Run limits own how long a brain thinks (thinking-only time via HookModelCallStarted/Ended);
+	// do not wrap the turn in a wall-clock timeout (`perception/brain-channel.ts:280-283`).
+	ctx := context.Background()
 	if s.limiter != nil {
 		var endLimit func()
 		ctx, endLimit = s.limiter.BeginWithMode(ctx, charID, reqID, isOp)
@@ -180,18 +176,19 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 		s.rt.Bus.Emit(ctx, runtime.HookBeforeAgentRun, runEv)
 		if runEv.Cancel {
+			s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, runEv)
 			return
 		}
 	}
 
-	// Use `selfID` (`core.SpeaksAs`) for wiki card & workspace when console wears a character's face (`context-engine/register.ts:306`).
+	// Match context-engine/register.ts:306-308: console turns are outsideWorld for life-in-world state,
+	// while a console wearing a character's face (`worn`) still loads that character's card, voice, memory, and skills.
 	cardID := selfID
 	if cardID == "" {
 		cardID = charID
 	}
-	// Console turns (including wearing a character's face) are ALWAYS outsideWorld (`context-engine/register.ts:293-370`).
 	outsideWorld := isOp
-	st := s.skillTextLoader(charID)
+	st := s.skillTextLoader(cardID)
 	if !isOp {
 		s.noteTurnStarted(charID, curSimMS)
 		defer s.ensureVoiceMoments().Over(selfID)
@@ -202,6 +199,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 	_ = curTask
 	_ = charLoc
 	resolvedProv := s.cfg.DefaultProv
+	_ = thinkTimeout
+	var llmInputEv *runtime.HookEvent
 	if s.rt != nil {
 		ev := &runtime.HookEvent{
 			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, System: sysPrompt, Prompt: userText, Model: mdl, Provider: resolvedProv,
@@ -220,6 +219,13 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 		}
 		s.rt.Bus.Emit(ctx, runtime.HookBeforeModelResolve, ev)
+		if ev.Cancel {
+			if ev.Err == nil && ev.Reason != "" {
+				ev.Err = fmt.Errorf("%s", ev.Reason)
+			}
+			s.rt.Bus.Emit(ctx, runtime.HookAgentEnd, ev)
+			return
+		}
 		if ev.Provider != "" {
 			resolvedProv = ev.Provider
 		}
@@ -234,8 +240,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		if ev.Model != "" {
 			mdl = ev.Model
 		}
-		ev.Meta["tools"] = []string{"send_message", "speak", "create_group", "manage_chat", "start_task", "remember", "recall"}
-		s.rt.Bus.Emit(ctx, runtime.HookLLMInput, ev)
+		llmInputEv = ev
 	}
 	if s.rt == nil && s.rec != nil {
 		s.rec.RecordPrompt(curSimMS, charID, reqID, "chat", sysPrompt, userText)
@@ -542,16 +547,30 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 	}
 
+	if llmInputEv != nil {
+		actualToolNames := make([]string, 0, len(tools))
+		for _, td := range tools {
+			actualToolNames = append(actualToolNames, td.Name)
+		}
+		llmInputEv.Meta["tools"] = actualToolNames
+		s.rt.Bus.Emit(ctx, runtime.HookLLMInput, llmInputEv)
+	}
+
 	spokeOrMessaged := false
 	var turnStepsMu sync.Mutex
 	var turnSteps []perception.BrainStep
 	execTool := func(tctx context.Context, name, argsJSON string) (string, error) {
 		_, _, ts := s.world.State()
 		tsMS := int64(ts * 1000)
+		callID := providers.ToolCallIDFromContext(tctx)
 		recordStep := func(out string, err error) {
 			turnStepsMu.Lock()
+			stepID := callID
+			if stepID == "" {
+				stepID = fmt.Sprintf("%s:t%d", reqID, len(turnSteps))
+			}
 			turnSteps = append(turnSteps, perception.BrainStep{
-				ID:      fmt.Sprintf("%s:t%d", reqID, len(turnSteps)),
+				ID:      stepID,
 				Name:    name,
 				Input:   argsJSON,
 				Result:  out,
@@ -560,9 +579,10 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			turnStepsMu.Unlock()
 		}
 		// Dispatch plugin tools through runtime.ToolRegistry (fires before_tool_call / after_tool_call).
+		brainSessionKey := "agent:" + charID + ":brain"
 		if !localNames[name] && s.rt != nil {
 			out, err := s.rt.Tools().Execute(tctx, s.rt.Bus, runtime.ToolContext{
-				AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: tsMS,
+				AgentID: charID, ChatID: cid, SessionKey: brainSessionKey, RunID: reqID, ToolCallID: callID, SimTimeMS: tsMS,
 			}, name, argsJSON)
 			recordStep(out, err)
 			return out, err
@@ -585,11 +605,17 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		var toolErr error
 		ev := &runtime.HookEvent{
 			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: tsMS, ToolName: name, ToolArgs: argsJSON,
+			Meta: map[string]any{"sessionKey": brainSessionKey},
+		}
+		if callID != "" {
+			ev.Meta["toolCallId"] = callID
 		}
 		if s.rt != nil {
 			s.rt.Bus.Emit(tctx, runtime.HookBeforeToolCall, ev)
 			if ev.Cancel {
-				return "", fmt.Errorf("%s", ev.Reason)
+				berr := fmt.Errorf("%s", ev.Reason)
+				recordStep("", berr)
+				return "", berr
 			}
 		}
 
@@ -611,7 +637,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 			text, _ := args["text"].(string)
 			roster := s.allRosterMap()
-			bubbles, berr := s.parseCharacterBubblesStrict(charID, text, false, "")
+			bubbles, berr := s.parseCharacterBubblesStrict(cardID, text, false, "")
 			if berr != nil {
 				toolErr = berr
 				break
@@ -793,6 +819,11 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					}
 					if usedSpeak {
 						outStr = formatSpeechReply(speechRes)
+						if ev.Meta == nil {
+							ev.Meta = map[string]any{}
+						}
+						ev.Meta["replySessionKey"] = speechRes.SessionKey
+						ev.Meta["messageIds"] = append([]string(nil), speechRes.MessageIDs...)
 					} else {
 						outStr = `{"status":"delivered"}`
 					}
@@ -824,6 +855,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							wakePeers = append(wakePeers, tgt)
 						}
 					}
+					aiFloorIdx := 0
 					for idx, peer := range wakePeers {
 						if s.stage == nil || s.stage.IsAIControlled(peer) {
 							if s.turnQ != nil {
@@ -831,12 +863,14 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 								wait := s.coalesceDelayFor(peer, perception.PendingItem{
 									SessionKey: peerSK, Sender: charID, OneToOne: !isGrpMsg,
 								})
+								curFloorIdx := aiFloorIdx
+								aiFloorIdx++
 								s.turnQ.enqueue(queuedStimulus{
 									chatID: lastChat, sessionKey: peerSK, deliveryIDs: speechRes.MessageIDs,
 									charID: peer, planID: fmt.Sprintf("%s-sm-%d-%d", reqID, lastSeq, idx),
 									senderID: charID, senderName: s.actorName(charID), text: lastText,
 									simMS: tsMS, isGroup: isGrpMsg, byPlayer: false,
-									baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
+									baseURL: bURL, apiKey: key, model: mdl, floorIdx: curFloorIdx,
 								}, wait)
 							}
 						}
@@ -966,8 +1000,8 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 									"chatId":  bChat,
 									"message": clientMessageMap(lm),
 								})
-								// Match voices/register.ts:1293-1307 (`followLines`): pre-synthesize aloud speech when `when == "always"`.
-								if (lm.Type == "" || lm.Type == "speech") && lm.Text != "" && s.tts != nil && s.store != nil {
+								// Match voices/register.ts:1293-1307 (`followLines`): pre-synthesize huddle speech when `when == "always"`.
+								if strings.HasPrefix(bChat, "huddle:") && (lm.Type == "" || lm.Type == "speech") && lm.Text != "" && s.tts != nil && s.store != nil {
 									if s.readVoiceSettingsMap()["when"] == "always" {
 										faceName := ""
 										if lm.Face != nil {
@@ -1007,6 +1041,11 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				}
 				if toolErr == nil && s.msgDB != nil {
 					if delivered {
+						if ev.Meta == nil {
+							ev.Meta = map[string]any{}
+						}
+						ev.Meta["replySessionKey"] = speakRes.SessionKey
+						ev.Meta["messageIds"] = append([]string(nil), speakRes.MessageIDs...)
 						for bi, line := range speakRes.Said {
 							mid := fmt.Sprintf("%s-%d", reqKey, bi)
 							if bi < len(speakRes.MessageIDs) {
@@ -1052,27 +1091,30 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					if allSpkText == "" {
 						wakeAudience = nil
 					}
+					aiFloorIdx := 0
 					for idx, peer := range wakeAudience {
-							if peer == charID || peer == meta.UserID || peer == "owner" || strings.HasPrefix(peer, "user:") {
-								continue
-							}
-							if s.stage != nil && !s.stage.IsAIControlled(peer) {
-								continue
-							}
-							if s.turnQ != nil {
-								peerSK := s.canonicalSendSessionKey(peer, bChat)
-								wait := s.coalesceDelayFor(peer, perception.PendingItem{
-									SessionKey: peerSK, Sender: charID, OneToOne: false,
-								})
-								s.turnQ.enqueue(queuedStimulus{
-									chatID: bChat, sessionKey: peerSK, deliveryIDs: speakRes.MessageIDs,
-									charID: peer, planID: fmt.Sprintf("%s-spk-%d-%d", reqID, sseq, idx),
-									senderID: charID, senderName: s.actorName(charID), text: allSpkText,
-									simMS: tsMS, isGroup: true, byPlayer: false,
-									baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
-								}, wait)
-							}
+						if peer == charID || peer == meta.UserID || peer == "owner" || strings.HasPrefix(peer, "user:") {
+							continue
 						}
+						if s.stage != nil && !s.stage.IsAIControlled(peer) {
+							continue
+						}
+						if s.turnQ != nil {
+							peerSK := s.canonicalSendSessionKey(peer, bChat)
+							wait := s.coalesceDelayFor(peer, perception.PendingItem{
+								SessionKey: peerSK, Sender: charID, OneToOne: false,
+							})
+							curFloorIdx := aiFloorIdx
+							aiFloorIdx++
+							s.turnQ.enqueue(queuedStimulus{
+								chatID: bChat, sessionKey: peerSK, deliveryIDs: speakRes.MessageIDs,
+								charID: peer, planID: fmt.Sprintf("%s-spk-%d-%d", reqID, sseq, idx),
+								senderID: charID, senderName: s.actorName(charID), text: allSpkText,
+								simMS: tsMS, isGroup: true, byPlayer: false,
+								baseURL: bURL, apiKey: key, model: mdl, floorIdx: curFloorIdx,
+							}, wait)
+						}
+					}
 					}
 				}
 		case "create_group":
@@ -1138,7 +1180,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			if s.msgSvc == nil {
 				outStr = "[]"
 			} else if skArg != "" {
-				if isOp && !strings.Contains(skArg, "user:") && !strings.Contains(skArg, meta.UserID) {
+				if isOp && !strings.Contains(skArg, "user:") && (meta.UserID == "" || !strings.Contains(skArg, meta.UserID)) {
 					toolErr = fmt.Errorf("Console can only read operator chats.")
 				} else if !isOp && strings.Contains(skArg, "user:") {
 					toolErr = fmt.Errorf("No chat found for %s.", skArg)
@@ -1193,7 +1235,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					toolErr = ferr
 				} else {
 					whoName := s.actorName(who)
-					if txt, ok, _ := s.skillTextLoader(charID).Maybe("kazusa-results#friend-"+string(ch), map[string]any{"who": whoName, "id": who}); ok && txt != "" {
+					if txt, ok, _ := st.Maybe("kazusa-results#friend-"+string(ch), map[string]any{"who": whoName, "id": who}); ok && txt != "" {
 						outStr = txt
 					} else {
 						outStr = friendResultFallback(ch, whoName, who)
@@ -1288,7 +1330,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 		case "recall":
 			q, _ := args["query"].(string)
-			outStr = s.activeRecallText(charID, q, tsMS)
+			outStr = s.activeRecallText(cardID, q, tsMS, cid)
 		case "memory_search":
 			q, _ := args["query"].(string)
 			q = strings.TrimSpace(q)
@@ -1325,7 +1367,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				return string(rs[:maxR]) + "…"
 			}
 			results := make([]memSearchHit, 0)
-			if ws := s.safeWorkspaceDir(charID); ws != "" {
+			if ws := s.safeWorkspaceDir(cardID); ws != "" {
 				// Scan MEMORY.md and memory/*.md for direct line matches.
 				var files []string
 				if _, err := os.Stat(filepath.Join(ws, "MEMORY.md")); err == nil {
@@ -1369,7 +1411,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						}
 						snip := clipRunes(strings.TrimSpace(strings.Join(fileLines[idx:end], "\n")), 400)
 						results = append(results, memSearchHit{
-							Path: rel, Scope: memory.PersonalScope(charID),
+							Path: rel, Scope: memory.PersonalScope(cardID),
 							StartLine: idx + 1, EndLine: end, Score: sc, Snippet: snip,
 						})
 						if len(results) >= maxRes*2 {
@@ -1380,14 +1422,14 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 			if mi := s.ensureFullMemoryIndex(); mi != nil {
 				_ = mi.World()
-				_ = mi.Personal(charID)
-				hits := mi.Search(charID, q, maxRes)
+				_ = mi.Personal(cardID)
+				hits := mi.Search(cardID, q, maxRes)
 				for _, h := range hits {
 					if h.Score < minScore {
 						continue
 					}
 					relPath := "shared/wiki/" + h.PageID + ".md"
-					if h.Scope == memory.PersonalScope(charID) {
+					if h.Scope == memory.PersonalScope(cardID) {
 						relPath = "wiki/" + h.PageID + ".md"
 					}
 					snip := clipRunes(strings.TrimSpace(h.Text), 450)
@@ -1428,7 +1470,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 					}
 				}
 			} else if slash == "MEMORY.md" || strings.HasPrefix(slash, "memory/") || strings.HasPrefix(slash, "wiki/") {
-				if ws := s.safeWorkspaceDir(charID); ws != "" {
+				if ws := s.safeWorkspaceDir(cardID); ws != "" {
 					fullPath = filepath.Join(ws, clean)
 					if _, err := os.Stat(fullPath); os.IsNotExist(err) && strings.HasPrefix(slash, "wiki/") && strings.Count(slash, "/") == 1 {
 						// Resolve flat wiki/<id>.md to personal wiki subfolders.
@@ -1511,7 +1553,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				toolErr = fmt.Errorf("certainty must be one of: sure, think so, suspect, doubt it")
 			} else {
 				dayStr := time.UnixMilli(tsMS).UTC().Format("2006-01-02")
-				if ws := s.safeWorkspaceDir(charID); ws != "" {
+				if ws := s.safeWorkspaceDir(cardID); ws != "" {
 					if strings.EqualFold(about, "me") || strings.EqualFold(about, "myself") {
 						onDate, _ := args["on"].(string)
 						onDate = strings.TrimSpace(onDate)
@@ -1522,7 +1564,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							toolErr = fmt.Errorf("on must be YYYY-MM-DD")
 							break
 						}
-						_ = s.writeOwn(charID, filepath.Join(ws, "MEMORY.md"), func(cur string, _ bool) string {
+						_ = s.writeOwn(cardID, filepath.Join(ws, "MEMORY.md"), func(cur string, _ bool) string {
 							return memory.WithPlan(cur, onDate, note)
 						})
 						outStr = "Noted in your plans."
@@ -1536,7 +1578,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 								if spkSlug, ok := wm.Resolve(rest); ok && spkSlug != "" {
 									teller = spkSlug
 								} else if s.msgSvc != nil {
-									if sp, ok := s.msgSvc.VisitorNamed(charID, strings.TrimSpace(strings.ReplaceAll(rest, "`", ""))); ok {
+									if sp, ok := s.msgSvc.VisitorNamed(cardID, strings.TrimSpace(strings.ReplaceAll(rest, "`", ""))); ok {
 										teller = sp.Name
 									}
 								}
@@ -1551,9 +1593,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						if toolErr != nil {
 							break
 						}
-						sub := s.subjectOf(charID, about)
+						sub := s.subjectOf(cardID, about)
 						allowNew, _ := args["new"].(bool)
-						if msg, blocked := s.knownOrNew(charID, sub, about, allowNew); blocked {
+						if msg, blocked := s.knownOrNew(cardID, sub, about, allowNew); blocked {
 							outStr = msg
 							break
 						}
@@ -1561,7 +1603,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 						src := memory.ReadSource(wikiPersonal, sub.ID, sub.Kind)
 						p := filepath.Join(wikiPersonal, filepath.FromSlash(src.Path))
 						var finalRaw string
-						if err := s.writeOwn(charID, p, func(cur string, exists bool) string {
+						if err := s.writeOwn(cardID, p, func(cur string, exists bool) string {
 							base := cur
 							if !exists || strings.TrimSpace(base) == "" {
 								base = memory.NewPage(sub.Name, source, sub.PersonID)
@@ -1575,9 +1617,9 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 							if pg.ID == "" {
 								pg.ID = sub.ID
 							}
-							_ = s.memIndex.UpsertPage("agent:"+charID, pg)
+							_ = s.memIndex.UpsertPage("agent:"+cardID, pg)
 						}
-						s.recordFamiliarityUse(charID, []string{sub.ID}, tsMS)
+						s.recordFamiliarityUse(cardID, []string{sub.ID}, tsMS)
 						go s.embedPendingMemoriesAsync()
 						outStr = "Noted, about " + sub.Name + "."
 					}
@@ -1592,7 +1634,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				toolErr = fmt.Errorf("skill name is required")
 			} else if skills.EngineSkills()[skName] {
 				toolErr = fmt.Errorf("skill not found: %s", skName)
-			} else if body, ok := s.skillTextLoader(charID).LoadBody(skName); ok && body != "" {
+			} else if body, ok := st.LoadBody(skName); ok && body != "" {
 				outStr = body
 			} else {
 				toolErr = fmt.Errorf("skill not found: %s", skName)
@@ -1740,7 +1782,12 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		eff := s.selectionStore().Read(charID)
 		thinkingLevel = strings.TrimSpace(eff.Thinking)
 		if s.rt == nil {
-			if prov, m := s.resolveCharacterModel(ctx, charID); prov != "" || m != "" {
+			prov, m, rerr := s.resolveCharacterModel(ctx, charID)
+			if rerr != nil {
+				log.Printf("[kazusa] model resolve error for %s: %v", charID, rerr)
+				return
+			}
+			if prov != "" || m != "" {
 				if prov != "" {
 					resolvedProv = prov
 				}
@@ -1756,13 +1803,26 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 		}
 	}
 	llmStart := time.Now()
+	lastTurnIdx := 0
 	consecutiveConsoleSends := 0
 	isIntentionalAbort := func(why string) bool {
-		return why == "a person plays them" || why == "a person took them over" || why == "aborted by owner" || why == "deleted"
+		return why == "a person plays them" ||
+			why == "a person took them over" ||
+			why == "aborted by owner" ||
+			why == "operator" ||
+			why == "the system agent wears someone else now" ||
+			why == "deleted"
+	}
+	// Match context-engine/register.ts:624-642,700-711: mid-run compaction and NoteContextUse
+	// apply strictly to the console (systemAgent), never normal character brain turns.
+	compactWindow := 0
+	if isOp {
+		compactWindow = maxContextToks
 	}
 	compactCfg := providers.CompactionConfig{
-		ContextWindowTokens: maxContextToks,
+		ContextWindowTokens: compactWindow,
 		ReserveTokens:       2048,
+		Stream:              true,
 		OnBeforeCompact: func(tokensBefore int) {
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookBeforeCompaction, &runtime.HookEvent{
@@ -1780,6 +1840,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 		},
 		OnModelCallStart: func(turn int) {
+			lastTurnIdx = turn
 			if s.rt != nil {
 				s.rt.Bus.Emit(ctx, runtime.HookModelCallStarted, &runtime.HookEvent{
 					AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS, Model: mdl, Provider: resolvedProv,
@@ -1788,13 +1849,19 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			}
 		},
 		OnModelCallEnd: func(turn int, promptToks, compToks int, durMS int64, callErr error) {
-			if s.limiter != nil && promptToks > 0 && maxContextToks > 0 {
-				s.limiter.NoteContextUse(reqID, promptToks, maxContextToks)
+			if isOp && s.limiter != nil && maxContextToks > 0 {
+				est := promptToks
+				if est <= 0 {
+					for _, m := range msgs {
+						est += (len(m.Content) + 3) / 4
+					}
+				}
+				s.limiter.NoteContextUse(reqID, est, maxContextToks)
 			}
 			reportedErr := callErr
 			if callErr != nil && s.limiter != nil {
 				if why, aborted := s.limiter.AbortReason(reqID); aborted {
-					if isIntentionalAbort(why) || spokeOrMessaged {
+					if isIntentionalAbort(why) {
 						reportedErr = nil
 					} else {
 						reportedErr = fmt.Errorf("Brain run limit: %s", why)
@@ -1833,9 +1900,13 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			return false
 		},
 	}
-	tres, err := s.llm.ChatWithToolsCompacting(ctx, bURL, key, mdl, msgs, tools, execTool, 512, maxModelCalls, thinkingLevel, compactCfg)
+	maxGenToks := 2048
+	if isOp {
+		maxGenToks = 4096
+	}
+	tres, err := s.llm.ChatWithToolsCompacting(ctx, bURL, key, mdl, msgs, tools, execTool, maxGenToks, maxModelCalls, thinkingLevel, compactCfg)
 	llmDurMS := time.Since(llmStart).Milliseconds()
-	if s.perception != nil {
+	if s.perception != nil && err == nil {
 		s.perception.Thought(charID)
 	}
 	if err != nil && s.limiter != nil {
@@ -1849,13 +1920,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 				}
 				return
 			}
-			// If the character already performed tool actions (e.g. start_task / speak) before hitting
-			// the thinking limit during wrap-up, finish cleanly instead of failing the turn.
-			if len(tres.ToolCalls) > 0 || spokeOrMessaged {
-				err = nil
-			} else {
-				err = fmt.Errorf("Brain run limit: %s", why)
-			}
+			err = fmt.Errorf("Brain run limit: %s", why)
 		}
 	}
 	if err != nil {
@@ -1910,7 +1975,7 @@ func (s *Server) runCharacterTurn(cid, charID, reqID, userText, bURL, key, mdl s
 			AgentID: charID, ChatID: cid, RunID: reqID, SimTimeMS: curSimMS,
 			Model: mdl, Provider: resolvedProv, Prompt: userText, Reply: reply, PromptTok: pt, CompTok: ct,
 			Meta: map[string]any{
-				"callId":     reqID + ":0",
+				"callId":     fmt.Sprintf("%s:%d", reqID, lastTurnIdx),
 				"durationMs": llmDurMS,
 				"cacheRead":  tres.CacheRead,
 				"cacheWrite": tres.CacheWrite,
@@ -1956,7 +2021,12 @@ func (s *Server) characterExpressionLists(charID string) (moods []string, sticke
 		if s.store.GetAgentJSON(charID, "stats", &stRec) {
 			if entry, ok := stRec.Own["outfit"]; ok {
 				if sv, ok := entry.Value.(string); ok {
-					worn = strings.TrimSpace(sv)
+					outfits := s.characterOutfitsUnified(charID)
+					declared := make([]string, len(outfits))
+					for i, o := range outfits {
+						declared[i] = o.Name
+					}
+					worn = stats.WornOutfit(strings.TrimSpace(sv), declared)
 				}
 			}
 		}

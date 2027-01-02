@@ -79,14 +79,18 @@ func (f *Floors) Contested(chatID, agentID, planID string) *FloorFacts {
 		}
 	}
 	seenSp := make(map[string]bool)
-	var speaking []string
+	speaking := make([]string, 0)
+	hasOtherPlan := false
 	for p, a := range r.speaking {
-		if p != planID && a != agentID && !seenSp[a] {
-			seenSp[a] = true
-			speaking = append(speaking, a)
+		if p != planID {
+			hasOtherPlan = true
+			if a != agentID && !seenSp[a] {
+				seenSp[a] = true
+				speaking = append(speaking, a)
+			}
 		}
 	}
-	if len(speaking) == 0 && others == 0 && (!r.turnOpen || r.turnPlan == planID) {
+	if !hasOtherPlan && others == 0 && (!r.turnOpen || r.turnPlan == planID) {
 		return nil
 	}
 	facts := &FloorFacts{
@@ -139,7 +143,24 @@ func (f *Floors) Take(ctx context.Context, chatID string, claim FloorClaim, rele
 	case <-w.grant:
 		return nil
 	case <-ctx.Done():
+		// Guard against simultaneous grant + cancel so r.speaking never leaks.
+		select {
+		case <-w.grant:
+			return nil
+		default:
+		}
 		f.mu.Lock()
+		stillWaiting := false
+		for _, cand := range r.waiting {
+			if cand == w {
+				stillWaiting = true
+				break
+			}
+		}
+		if !stillWaiting {
+			f.mu.Unlock()
+			return nil
+		}
 		f.removeWaiterLocked(chatID, w)
 		f.nextLocked(chatID)
 		f.mu.Unlock()

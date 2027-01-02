@@ -58,11 +58,14 @@ func mergeSelections(base, override ModelSelection) ModelSelection {
 		out.VoiceLanguage = override.VoiceLanguage
 	}
 	if len(override.Addresses) > 0 {
-		out.Addresses = make(map[string]string, len(base.Addresses)+len(override.Addresses))
-		for k, v := range base.Addresses {
+		// Shallow-replace addresses matching `models/selection.ts:81-86`.
+		out.Addresses = make(map[string]string, len(override.Addresses))
+		for k, v := range override.Addresses {
 			out.Addresses[k] = v
 		}
-		for k, v := range override.Addresses {
+	} else if len(base.Addresses) > 0 {
+		out.Addresses = make(map[string]string, len(base.Addresses))
+		for k, v := range base.Addresses {
 			out.Addresses[k] = v
 		}
 	}
@@ -157,8 +160,25 @@ func (s *SelectionStore) UpdateWithClearFields(agentID string, patch ModelSelect
 	if clears.Addresses {
 		next.Addresses = nil
 	}
-	s.all[key] = next
-	return next, s.store.SetWorldJSON("models", s.all)
+	prev, hadPrev := s.all[key]
+	isEmpty := next.Model == "" && next.Thinking == "" && next.Decision == "" &&
+		next.Embedding == "" && next.Picture == "" && next.Voice == "" &&
+		next.Translation == "" && next.VoiceWhen == "" && next.VoiceLanguage == "" &&
+		len(next.Addresses) == 0
+	if isEmpty {
+		delete(s.all, key)
+	} else {
+		s.all[key] = next
+	}
+	if err := s.store.SetWorldJSON("models", s.all); err != nil {
+		if hadPrev {
+			s.all[key] = prev
+		} else {
+			delete(s.all, key)
+		}
+		return ModelSelection{}, err
+	}
+	return next, nil
 }
 
 func (s *SelectionStore) UpdateWithClears(agentID string, patch ModelSelection, clearModel, clearThinking bool) (ModelSelection, error) {
@@ -180,8 +200,13 @@ func (s *SelectionStore) DeleteScope(agentID string) error {
 	if _, ok := s.all[key]; !ok {
 		return nil
 	}
+	prev := s.all[key]
 	delete(s.all, key)
-	return s.store.SetWorldJSON("models", s.all)
+	if err := s.store.SetWorldJSON("models", s.all); err != nil {
+		s.all[key] = prev
+		return err
+	}
+	return nil
 }
 
 func (s *SelectionStore) PickedProviders() []string {

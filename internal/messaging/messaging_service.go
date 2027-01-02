@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -71,8 +72,13 @@ func MakeChatSummary(chat ChatConversation, agentID string) ChatSummary {
 		}
 	}
 	title := chat.Title
-	if chat.Kind == "direct" {
-		title = ""
+	if chat.Kind == "direct" && title == "" {
+		for _, m := range chat.Members {
+			if m != agentID {
+				title = m
+				break
+			}
+		}
 	}
 	return ChatSummary{
 		SessionKey: sk,
@@ -124,8 +130,9 @@ type MessagingDeps struct {
 	ConsoleMember func() string
 	OnReceive     func(agentID string, stim perception.Stimulus)
 	Awaiting      func(agentID string, stim perception.Stimulus)
-	JustLeft      func(agentID string) []JustLeftEntry
-	SkillText     func(section, agentID string, vars map[string]any) string
+	JustLeft       func(agentID string) []JustLeftEntry
+	SkillText      func(section, agentID string, vars map[string]any) string
+	FriendsChanged func(agentID, who string, change FriendChange)
 }
 
 type ReceiptView struct {
@@ -186,7 +193,22 @@ func ClientMessage(d MessageDelivery, createdAt *int64) ClientMessageView {
 		Receipts:   receipts,
 	}
 	if d.Params.Type != "" && d.Params.Type != "speech" {
-		v.Type = d.Params.Type
+		switch d.Params.Type {
+		case "sticker":
+			if d.Params.Sticker != nil && d.Params.Sticker.Name != "" {
+				v.Type = d.Params.Type
+			}
+		case "picture":
+			if d.Params.Picture != "" {
+				v.Type = d.Params.Type
+			}
+		case "voice":
+			if d.Params.Voice != nil {
+				v.Type = d.Params.Type
+			}
+		default:
+			v.Type = d.Params.Type
+		}
 	}
 	if d.Params.Face != nil && d.Params.Face.Name != "" {
 		v.Face = &FaceView{Name: d.Params.Face.Name}
@@ -207,7 +229,7 @@ func ClientMessage(d MessageDelivery, createdAt *int64) ClientMessageView {
 	if d.Params.Picture != "" {
 		u := d.Params.Picture
 		if !strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "http") {
-			u = "/kazusa/sent-picture?id=" + u
+			u = "/kazusa/sent-picture?id=" + url.QueryEscape(u)
 		}
 		v.Picture = &PictureView{URL: u}
 	}
@@ -235,9 +257,7 @@ func MessageJournal(d MessageDelivery) MessageJournalRow {
 		}
 	}
 	preview := ReadAs(d.Params.Type, d.Params.Text, stickerName(d.Params.Sticker), voiceSound(d.Params.Voice))
-	if r := []rune(preview); len(r) > 100 {
-		preview = string(r[:100])
-	}
+	preview = truncateUTF16(preview, 100)
 	return MessageJournalRow{
 		SimTime: d.Timestamp,
 		Kind:    "message.sent",
@@ -293,6 +313,7 @@ type SendMessageResult struct {
 	Recipients []string          `json:"recipients"`
 	ChatID     string            `json:"chatId"`
 	Message    ClientMessageView `json:"message"`
+	Duplicate  bool              `json:"-"`
 }
 
 type ManageChatParams struct {
@@ -515,11 +536,18 @@ func renderRefusal(fn func(section, agentID string, vars map[string]any) string,
 	}
 	who, _ := vars["who"].(string)
 	place, _ := vars["place"].(string)
+	id, _ := vars["id"].(string)
 	switch key {
 	case "conversation-over":
 		return "That conversation is over. `speak` to start a new one here."
 	case "turned-away":
 		return who + " turned away before you finished, so they didn't hear the rest."
+	case "aloud-on-the-way":
+		return "You've set off, so nobody is close enough to hear you until you get there."
+	case "aloud-self":
+		return "You named yourself, so this did not run. Name the people you are talking to, or leave `to` out."
+	case "aloud-not-there":
+		return "You aren't there, so nobody in it can hear you."
 	case "aloud-not-here":
 		return who + " isn't here with you, so they can't hear you. Text them with `send_message`, or go where they are."
 	case "aloud-gone":
@@ -528,9 +556,41 @@ func renderRefusal(fn func(section, agentID string, vars map[string]any) string,
 		return who + " has already left, heading toward " + place + ", so they can't hear you. Text them with `send_message`, or go after them."
 	case "aloud-unheard":
 		return who + " didn't hear you: they're in another conversation over there."
+	case "chat-not-joinable":
+		return "That chat isn't open to join, so this did not run."
+	case "chat-join-first":
+		return "You aren't in that group, so this did not run. It's open to anyone: join it with `manage_chat` (action `join`) first."
+	case "chat-unavailable":
+		return "That chat is gone or you aren't in it, so this did not run. `list_chats` shows the chats you are in."
+	case "conversation-leave-only":
+		return "An in-person conversation can only be left, so this did not run."
+	case "guest-unreachable":
+		return who + " writes in from outside and can only be reached inside the chats they message into."
+	case "friend-needed":
+		return "You and " + who + " aren't friends, so this did not go through. Send a friend request with `manage_friend` (`" + id + "`)."
+	case "friend-waiting":
+		return who + " hasn't accepted your friend request yet, so this did not go through."
+	case "friend-unanswered":
+		return "You haven't accepted " + who + "'s friend request, so this did not go through. Accept it with `manage_friend` (action `add`, `" + id + "`) to send them a message."
+	case "friend-gone":
+		return "You're not on " + who + "'s friends list any more, so this did not go through."
 	default:
 		return key
 	}
+}
+
+// notHereLocked reads `m.goneNow[sender]` while `m.mu` is already held.
+func (m *Service) notHereLocked(sender, other string) string {
+	whoName := m.nameOf(other)
+	for _, g := range m.goneNow[sender] {
+		if g.ID == other {
+			if g.Toward != "" {
+				return m.refusalLocked("aloud-gone-toward", sender, map[string]any{"who": whoName, "place": g.Toward})
+			}
+			return m.refusalLocked("aloud-gone", sender, map[string]any{"who": whoName})
+		}
+	}
+	return m.refusalLocked("aloud-not-here", sender, map[string]any{"who": whoName})
 }
 
 // notHere mirrors `notHere` in kazusa-ref `messaging/messaging.ts:1759-1768`.
@@ -629,7 +689,7 @@ func (m *Service) validateMembersLocked(members []string, roster map[string]bool
 	people := 0
 	for _, mem := range members {
 		if isGuest(mem) {
-			return fmt.Errorf("%s can't be in this chat.", mem)
+			return errors.New(m.refusalLocked("guest-unreachable", mem, map[string]any{"who": m.nameOf(mem)}))
 		}
 		if m.leaving[mem] {
 			return fmt.Errorf("Unknown character agent: %s.", mem)
@@ -652,11 +712,25 @@ func (m *Service) validateMembersLocked(members []string, roster map[string]bool
 
 func (m *Service) saveChatLocked(chat ChatConversation) *MessagingEvent {
 	prev, existed := m.chats[chat.ID]
-	m.chats[chat.ID] = chat
 	if m.deps.Store != nil {
-		_ = m.deps.Store.SaveChatMeta(chat)
+		if err := m.deps.Store.SaveChatMeta(chat); err != nil {
+			return nil
+		}
 	}
-	if !existed || !slices.Equal(prev.Members, chat.Members) {
+	m.chats[chat.ID] = chat
+	if existed {
+		for _, old := range prev.Members {
+			if !slices.Contains(chat.Members, old) {
+				delete(m.faces, chat.ID+":"+old)
+				for key, ev := range m.typing {
+					if ev.ChatID == chat.ID && ev.SenderID == old {
+						delete(m.typing, key)
+					}
+				}
+			}
+		}
+	}
+	if !existed || !slices.Equal(prev.Members, chat.Members) || prev.Title != chat.Title || prev.Joinable != chat.Joinable {
 		seen := make(map[string]bool)
 		var aud []string
 		for _, id := range append(append([]string(nil), prev.Members...), chat.Members...) {
@@ -689,15 +763,16 @@ func (m *Service) requireFriends(sender string, others []string) error {
 			continue
 		}
 		between := m.deps.Friends.Between(sender, other)
+		who := m.nameOf(other)
 		switch {
 		case between.Asked != nil && between.Asked.By == sender:
-			return fmt.Errorf("friend request to %s is still pending", m.nameOf(other))
+			return &NotFriendsError{Msg: m.refusalLocked("friend-waiting", sender, map[string]any{"who": who, "id": other})}
 		case between.Asked != nil && !between.Asked.Declined:
-			return fmt.Errorf("%s sent you a friend request; accept it first", m.nameOf(other))
+			return &NotFriendsError{Msg: m.refusalLocked("friend-unanswered", sender, map[string]any{"who": who, "id": other})}
 		case between.EndedBy != "" && between.EndedBy != sender:
-			return fmt.Errorf("%s removed you as a friend", m.nameOf(other))
+			return &NotFriendsError{Msg: m.refusalLocked("friend-gone", sender, map[string]any{"who": who, "id": other})}
 		default:
-			return fmt.Errorf("you must be friends with %s first", m.nameOf(other))
+			return &NotFriendsError{Msg: m.refusalLocked("friend-needed", sender, map[string]any{"who": who, "id": other})}
 		}
 	}
 	return nil
@@ -716,17 +791,17 @@ func (m *Service) ManageFriend(agentID string, in ManageFriendInput, roster map[
 	if m.deps.Friends == nil {
 		return "", errors.New("This world has no friend lists.")
 	}
+	if !IsValidParticipantID(agentID) {
+		return "", errors.New("Invalid participant id.")
+	}
 	who := strings.TrimSpace(in.Who)
-	if who == "" {
-		return "", errors.New("who required")
+	if !IsValidAgentID(who) {
+		return "", errors.New("Invalid agent id.")
 	}
 	if who == agentID {
 		return "", errors.New("That's you.")
 	}
 	act := strings.TrimSpace(in.Action)
-	if act == "remove" {
-		act = "delete"
-	}
 	if act != "add" && act != "delete" {
 		return "", errors.New("Invalid friend action.")
 	}
@@ -734,11 +809,11 @@ func (m *Service) ManageFriend(agentID string, in ManageFriendInput, roster map[
 	members := []string{agentID, who}
 	sort.Strings(members)
 
+	if utf16Len(in.Message) > 200 {
+		return "", errors.New("Friend message must be at most 200 characters.")
+	}
 	words := strings.Join(strings.Fields(in.Message), " ")
 	words = strings.ReplaceAll(words, `"`, `'`)
-	if r := []rune(words); len(r) > 200 {
-		words = string(r[:200])
-	}
 	saying := ""
 	if words != "" {
 		saying = `: "` + words + `"`
@@ -809,19 +884,11 @@ func (m *Service) ManageFriend(agentID string, in ManageFriendInput, roster map[
 	for _, ev := range events {
 		m.emit(ev)
 	}
-	if m.deps.OnReceive != nil && noticeDel.ID != "" {
-		for _, c := range noticeDel.Copies {
-			if c.Role == "user" {
-				m.deps.OnReceive(c.AgentID, perception.Stimulus{
-					MessageID:  noticeDel.ID,
-					SessionKey: c.SessionKey,
-					Sender:     noticeDel.Sender,
-					Text:       HeardAsParams(noticeDel.Params),
-					Timestamp:  noticeDel.Timestamp,
-					OneToOne:   true,
-				})
-			}
-		}
+	if noticeDel.ID != "" {
+		m.notifyDelivery(noticeDel)
+	}
+	if m.deps.FriendsChanged != nil {
+		m.deps.FriendsChanged(agentID, who, ch)
 	}
 	m.emit(MessagingEvent{Type: "friends", Members: []string{agentID, who}})
 	return ch, nil
@@ -832,8 +899,8 @@ func (m *Service) CreateOpenGroup(title string) (string, error) {
 	if named == "" {
 		return "", errors.New("An open group needs a title.")
 	}
-	if r := []rune(named); len(r) > 160 {
-		named = string(r[:160])
+	if utf16Len(named) > 160 {
+		named = truncateUTF16(named, 160)
 	}
 	m.mu.Lock()
 	chat := ChatConversation{
@@ -863,11 +930,11 @@ func (m *Service) SetJoinable(chatID string, joinable bool) error {
 		return nil
 	}
 	chat.Joinable = joinable
-	m.chats[chatID] = chat
-	if m.deps.Store != nil {
-		_ = m.deps.Store.SaveChatMeta(chat)
-	}
+	ev := m.saveChatLocked(chat)
 	m.mu.Unlock()
+	if ev != nil {
+		m.emit(*ev)
+	}
 	return nil
 }
 
@@ -1168,6 +1235,7 @@ func (m *Service) acceptLocked(sender, senderName string, chat ChatConversation,
 	}
 	if m.deps.Store != nil {
 		if err := m.deps.Store.Register(del.ID, del, chat.PlaceID, nil); err != nil {
+			m.sequence--
 			return MessageDelivery{}, nil, err
 		}
 	}
@@ -1216,9 +1284,56 @@ func (m *Service) tellLocked(chat ChatConversation, actor string, keyParts []str
 	}, false, only)
 }
 
+// notifyDelivery dispatches AwaitAnswer and OnReceive outside m.mu for one newly accepted delivery,
+// matching `notifyCopy` in kazusa-ref `messaging/messaging.ts:3522-3565`.
+func (m *Service) notifyDelivery(del MessageDelivery) {
+	isHuddle := strings.HasPrefix(del.ChatID, "huddle:")
+	opening := false
+	if isHuddle && m.deps.Store != nil {
+		opening = m.deps.Store.LinesUpTo(del.ChatID, del.Sequence) <= 10
+	}
+	for _, c := range del.Copies {
+		if c.Role == "assistant" {
+			m.AwaitAnswer(del, c)
+		}
+		if c.Role == "user" && c.ReadAt == nil && m.deps.OnReceive != nil {
+			oneToOne := true
+			for _, a := range del.Audience {
+				if a != del.Sender && a != c.AgentID {
+					oneToOne = false
+					break
+				}
+			}
+			m.deps.OnReceive(c.AgentID, perception.Stimulus{
+				MessageID:  del.ID,
+				SessionKey: c.SessionKey,
+				Sender:     del.Sender,
+				SenderName: del.SenderName,
+				Text:       HeardAsParams(del.Params),
+				Timestamp:  del.Timestamp,
+				ByPlayer:   del.ByPlayer,
+				Outsider:   isOutsider(del.Sender),
+				OneToOne:   oneToOne,
+				Opening:    opening,
+			})
+		}
+	}
+}
+
+func (m *Service) emitAndNotify(evs []MessagingEvent) {
+	for _, ev := range evs {
+		m.emit(ev)
+	}
+	for _, ev := range evs {
+		if ev.Type == "message" && ev.Delivery != nil {
+			m.notifyDelivery(*ev.Delivery)
+		}
+	}
+}
+
 func (m *Service) Send(sender, senderName string, req SendRequest, roster map[string]bool, byPlayer bool) (SendMessageResult, error) {
-	if req.RequestID == "" {
-		req.RequestID = uuid.NewString()
+	if strings.TrimSpace(req.RequestID) == "" {
+		return SendMessageResult{}, errors.New("requestId required")
 	}
 	msgType := req.Type
 	if msgType == "" {
@@ -1235,14 +1350,50 @@ func (m *Service) Send(sender, senderName string, req SendRequest, roster map[st
 	}
 	id := MessagingID([]string{sender, req.RequestID})
 
+	// Match messaging.ts:2149-2160: read JustLeft outside m.mu on aloud sends targeting named people.
+	if req.Aloud && req.SessionKey == "" && len(req.Members) > 0 {
+		m.mu.Lock()
+		justLeftFn := m.deps.JustLeft
+		placeFn := m.deps.PlaceOf
+		var fallback []JustLeftEntry
+		if justLeftFn == nil && placeFn != nil {
+			if p, ok := placeFn(sender); ok {
+				nowMS := m.deps.NowSimMS()
+				for _, e := range m.recentLeft[p.PlaceID] {
+					if nowMS-e.At <= 10*60*1000 {
+						fallback = append(fallback, e)
+					}
+				}
+			}
+		}
+		m.mu.Unlock()
+		var gone []JustLeftEntry
+		if justLeftFn != nil {
+			gone = justLeftFn(sender)
+		} else {
+			gone = fallback
+		}
+		m.mu.Lock()
+		m.goneNow[sender] = gone
+		m.mu.Unlock()
+	}
+
 	m.mu.Lock()
 	var del MessageDelivery
 	var events []MessagingEvent
 	var chat ChatConversation
 	hasChat := false
+	isDuplicate := false
 	if m.deps.Store != nil {
 		if existing, ok := m.deps.Store.Lookup(id); ok {
+			eb, _ := json.Marshal(existing.Params)
+			pb, _ := json.Marshal(params)
+			if string(eb) != string(pb) {
+				m.mu.Unlock()
+				return SendMessageResult{}, errors.New("Request ID already belongs to a different message.")
+			}
 			del = *existing
+			isDuplicate = true
 			if c, ok := m.chats[del.ChatID]; ok {
 				chat = c
 				hasChat = true
@@ -1273,28 +1424,7 @@ func (m *Service) Send(sender, senderName string, req SendRequest, roster map[st
 	}
 	m.mu.Unlock()
 
-	for _, ev := range events {
-		m.emit(ev)
-	}
-	if m.deps.OnReceive != nil && len(events) > 0 {
-		for _, c := range del.Copies {
-			if c.Role == "assistant" {
-				m.AwaitAnswer(del, c)
-			}
-			if c.Role == "user" {
-				m.deps.OnReceive(c.AgentID, perception.Stimulus{
-					MessageID:  del.ID,
-					SessionKey: c.SessionKey,
-					Sender:     del.Sender,
-					Text:       HeardAsParams(del.Params),
-					Timestamp:  del.Timestamp,
-					ByPlayer:   del.ByPlayer,
-					Outsider:   isOutsider(del.Sender),
-					OneToOne:   len(del.Audience) == 2,
-				})
-			}
-		}
-	}
+	m.emitAndNotify(events)
 
 	sk := ""
 	if hasChat {
@@ -1302,7 +1432,7 @@ func (m *Service) Send(sender, senderName string, req SendRequest, roster map[st
 	} else if len(del.Copies) > 0 {
 		sk = del.Copies[0].SessionKey
 	}
-	var recipients []string
+	recipients := []string{}
 	for _, mem := range del.Audience {
 		if mem != del.Sender {
 			recipients = append(recipients, mem)
@@ -1315,6 +1445,7 @@ func (m *Service) Send(sender, senderName string, req SendRequest, roster map[st
 		Recipients: recipients,
 		ChatID:     del.ChatID,
 		Message:    ClientMessage(del, nil),
+		Duplicate:  isDuplicate,
 	}, nil
 }
 
@@ -1352,9 +1483,7 @@ func (m *Service) PostAsGuest(chatID, guest, name, text, requestID, picture stri
 	if err != nil {
 		return "", err
 	}
-	for _, ev := range evs {
-		m.emit(ev)
-	}
+	m.emitAndNotify(evs)
 	return id, nil
 }
 
@@ -1379,7 +1508,10 @@ func (m *Service) resolveChatLocked(sender string, req SendRequest, roster map[s
 		}
 		if exists {
 			if !slices.Contains(existing.Members, sender) {
-				return ChatConversation{}, nil, fmt.Errorf("%s is not a member of this chat", sender)
+				if existing.Kind == "group" && existing.Joinable {
+					return ChatConversation{}, nil, errors.New(m.refusalLocked("chat-join-first", sender, nil))
+				}
+				return ChatConversation{}, nil, errors.New(m.refusalLocked("chat-unavailable", sender, nil))
 			}
 			if parsed.Kind == "direct" {
 				if err := m.requireFriends(sender, []string{parsed.PeerOrGroupID}); err != nil {
@@ -1407,7 +1539,7 @@ func (m *Service) resolveChatLocked(sender string, req SendRequest, roster map[s
 			}
 			return chat, nil, nil
 		}
-		return ChatConversation{}, nil, fmt.Errorf("%s is not a member of this chat", sender)
+		return ChatConversation{}, nil, errors.New(m.refusalLocked("chat-unavailable", sender, nil))
 	}
 	if req.Aloud {
 		return m.startHuddleLocked(sender, req.Members)
@@ -1430,7 +1562,7 @@ func (m *Service) standingPlace(who string, alone bool) (PlaceRef, error) {
 			return p, nil
 		}
 	}
-	return PlaceRef{}, fmt.Errorf("%s is on the way and cannot speak aloud right now", who)
+	return PlaceRef{}, errors.New(m.refusalLocked("aloud-on-the-way", who, nil))
 }
 
 func (m *Service) joinedAtMap(chat ChatConversation, members, joining []string) map[string]int64 {
@@ -1485,7 +1617,7 @@ func (m *Service) leaveOtherHuddlesLocked(who, keep string) []MessagingEvent {
 
 func (m *Service) startHuddleLocked(sender string, others []string) (ChatConversation, []MessagingEvent, error) {
 	if slices.Contains(others, sender) {
-		return ChatConversation{}, nil, errors.New("Cannot speak aloud to yourself by name.")
+		return ChatConversation{}, nil, errors.New(m.refusalLocked("aloud-self", sender, nil))
 	}
 	place, err := m.standingPlace(sender, len(others) == 0)
 	if err != nil {
@@ -1497,7 +1629,7 @@ func (m *Service) startHuddleLocked(sender string, others []string) (ChatConvers
 		}
 		op, ok := m.deps.PlaceOf(other)
 		if !ok || op.PlaceID != place.PlaceID {
-			return ChatConversation{}, nil, fmt.Errorf("%s is not here", other)
+			return ChatConversation{}, nil, errors.New(m.notHereLocked(sender, other))
 		}
 	}
 	huddleOf := func(who string) (ChatConversation, bool) {
@@ -1577,7 +1709,7 @@ func (m *Service) startHuddleLocked(sender string, others []string) (ChatConvers
 	target.Members = members
 	target.JoinedAt = m.joinedAtMap(target, members, joining)
 	if ce := m.saveChatLocked(target); ce != nil {
-		evs = append([]MessagingEvent{*ce}, evs...)
+		evs = append(evs, *ce)
 	}
 	for _, o := range free {
 		evs = append(evs, m.leaveOtherHuddlesLocked(o, target.ID)...)
@@ -1604,7 +1736,7 @@ func (m *Service) joinHuddleLocked(sender string, addressed *ChatConversation) (
 	if m.deps.PlaceOf != nil {
 		p, ok := m.deps.PlaceOf(sender)
 		if !ok || p.PlaceID != chat.PlaceID {
-			return ChatConversation{}, nil, errors.New("You are not there.")
+			return ChatConversation{}, nil, errors.New(m.refusalLocked("aloud-not-there", sender, nil))
 		}
 	}
 	evs := m.leaveOtherHuddlesLocked(sender, chat.ID)
@@ -1668,7 +1800,13 @@ func (m *Service) TuneOut(agentID, sessionKey string) (*ChatSummary, bool) {
 	}
 	var evs []MessagingEvent
 	if len(members) == 1 {
-		evs = m.leaveHuddleLocked(chat, agentID, []string{"tune-out", agentID, chat.ID, fmt.Sprint(m.deps.NowSimMS())}, "turns away")
+		aside := "lets the talk drop and turns back to other things"
+		if m.deps.SkillText != nil {
+			if txt := strings.TrimSpace(m.deps.SkillText("kazusa-deliveries#tuned-out-aside", agentID, nil)); txt != "" {
+				aside = txt
+			}
+		}
+		evs = m.leaveHuddleLocked(chat, agentID, []string{"tune-out", agentID, chat.ID, fmt.Sprint(m.deps.NowSimMS())}, aside)
 	} else {
 		chat.Members = members
 		if ce := m.saveChatLocked(chat); ce != nil {
@@ -1676,9 +1814,7 @@ func (m *Service) TuneOut(agentID, sessionKey string) (*ChatSummary, bool) {
 		}
 	}
 	m.mu.Unlock()
-	for _, ev := range evs {
-		m.emit(ev)
-	}
+	m.emitAndNotify(evs)
 	s := MakeChatSummary(chat, agentID)
 	return &s, true
 }
@@ -1715,9 +1851,7 @@ func (m *Service) LeavePlace(who, placeID, toward string, at int64) {
 		m.recentLeft[placeID] = append(kept, JustLeftEntry{ID: who, Toward: toward, At: at})
 	}
 	m.mu.Unlock()
-	for _, ev := range evs {
-		m.emit(ev)
-	}
+	m.emitAndNotify(evs)
 }
 
 func (m *Service) ManageChat(agentID string, params ManageChatParams, roster map[string]bool) (ChatSummary, error) {
@@ -1732,7 +1866,7 @@ func (m *Service) ManageChat(agentID string, params ManageChatParams, roster map
 		chat, ok := m.chats[chatID]
 		if !ok || chat.Kind != "group" || !chat.Joinable {
 			m.mu.Unlock()
-			return ChatSummary{}, errors.New("This chat is not joinable.")
+			return ChatSummary{}, errors.New(m.refusalLocked("chat-not-joinable", agentID, nil))
 		}
 		if slices.Contains(chat.Members, agentID) {
 			m.mu.Unlock()
@@ -1769,7 +1903,7 @@ func (m *Service) ManageChat(agentID string, params ManageChatParams, roster map
 	if chat.Kind == "huddle" {
 		if params.Action != "leave" {
 			m.mu.Unlock()
-			return ChatSummary{}, errors.New("You can only leave a conversation in person.")
+			return ChatSummary{}, errors.New(m.refusalLocked("conversation-leave-only", agentID, nil))
 		}
 		evs = m.leaveHuddleLocked(chat, agentID, []string{"step-back", agentID, chat.ID, fmt.Sprint(m.deps.NowSimMS())}, "steps back from the conversation")
 		updated := m.chats[chat.ID]
@@ -1800,6 +1934,10 @@ func (m *Service) ManageChat(agentID string, params ManageChatParams, roster map
 				added = append(added, id)
 				members = append(members, id)
 			}
+		}
+		if err := m.validateMembersLocked(members, roster); err != nil {
+			m.mu.Unlock()
+			return ChatSummary{}, err
 		}
 		if err := m.requireFriends(agentID, added); err != nil {
 			m.mu.Unlock()
@@ -1836,7 +1974,7 @@ func (m *Service) ManageChat(agentID string, params ManageChatParams, roster map
 	case "rename":
 		if params.Title != chat.Title {
 			title = params.Title
-			changeText = fmt.Sprintf("renames the chat to %q", params.Title)
+			changeText = fmt.Sprintf("renames the chat to \"%s\"", params.Title)
 		}
 	default:
 		m.mu.Unlock()
@@ -1857,9 +1995,7 @@ func (m *Service) ManageChat(agentID string, params ManageChatParams, roster map
 		evs = append(evs, m.announceLocked(updated, agentID, key, changeText)...)
 	}
 	m.mu.Unlock()
-	for _, ev := range evs {
-		m.emit(ev)
-	}
+	m.emitAndNotify(evs)
 	return MakeChatSummary(updated, agentID), nil
 }
 
@@ -1888,9 +2024,7 @@ func (m *Service) LeaveGroups(who string) func(deleted bool) {
 		}
 	}
 	m.mu.Unlock()
-	for _, ev := range evs {
-		m.emit(ev)
-	}
+	m.emitAndNotify(evs)
 	return func(deleted bool) {
 		m.mu.Lock()
 		delete(m.leaving, who)
@@ -1910,9 +2044,7 @@ func (m *Service) LeaveGroups(who string) func(deleted bool) {
 			}
 		}
 		m.mu.Unlock()
-		for _, ev := range backEvs {
-			m.emit(ev)
-		}
+		m.emitAndNotify(backEvs)
 	}
 }
 
@@ -2013,6 +2145,9 @@ func (m *Service) MarkRead(agentID string, keys, sessionKeys []string) {
 	}
 	readAt := m.deps.NowSimMS()
 	var events []MessagingEvent
+	// Serialize UnreadFrom -> modify -> Register under m.mu so concurrent MarkRead calls
+	// cannot overwrite each other's ReadAt copy timestamps.
+	m.mu.Lock()
 	for cid := range chatIDs {
 		cands := m.deps.Store.UnreadFrom(agentID, cid)
 		var upTo int64
@@ -2069,6 +2204,7 @@ func (m *Service) MarkRead(agentID string, keys, sessionKeys []string) {
 			for a := range audSet {
 				aud = append(aud, a)
 			}
+			sort.Strings(aud)
 			events = append(events, MessagingEvent{
 				Type:     "read",
 				Read:     &ReadEvent{Type: "read", ChatID: cid, ReaderID: agentID, ReadAt: readAt, MessageIDs: ids},
@@ -2076,6 +2212,7 @@ func (m *Service) MarkRead(agentID string, keys, sessionKeys []string) {
 			})
 		}
 	}
+	m.mu.Unlock()
 	for _, ev := range events {
 		m.emit(ev)
 	}
@@ -2326,6 +2463,7 @@ func (m *Service) RecentLines(agentID string, sessionKeys []string, now int64, e
 				continue
 			}
 			took = append(took, ChunkLine{
+				ID:         d.ID,
 				Sequence:   d.Sequence,
 				Timestamp:  d.Timestamp,
 				Sender:     d.Sender,
@@ -2335,6 +2473,7 @@ func (m *Service) RecentLines(agentID string, sessionKeys []string, now int64, e
 		}
 		for _, cl := range TailOf(took, after, now, shape) {
 			out = append(out, ChatLine{
+				ID:         cl.ID,
 				SessionKey: sk,
 				Sender:     cl.Sender,
 				SenderName: cl.SenderName,
@@ -2446,4 +2585,85 @@ func (m *Service) GetTyping(viewerID string) []TypingEvent {
 		out = append(out, ev)
 	}
 	return out
+}
+
+// ClearTyping clears active typing/speaking indicators for agentID in sessionKey (`messaging.ts:727`).
+func (m *Service) ClearTyping(agentID, sessionKey string) {
+	cid, err := CanonicalConversationID(agentID, sessionKey)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	var evs []MessagingEvent
+	for k, ev := range m.typing {
+		if ev.ChatID == cid && ev.SenderID == agentID {
+			delete(m.typing, k)
+			ev.IsTyping = false
+			ev.Speech = nil
+			cp := ev
+			var aud []string
+			if c, ok := m.chats[cid]; ok {
+				aud = append([]string(nil), c.Members...)
+			}
+			evs = append(evs, MessagingEvent{Type: "typing", Typing: &cp, Audience: aud})
+		}
+	}
+	m.mu.Unlock()
+	for _, ev := range evs {
+		m.emit(ev)
+	}
+}
+
+// ShownFace returns the last face mood shown by agentID in chatID (`messaging.ts:847`).
+func (m *Service) ShownFace(chatID, agentID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.faces[chatID+":"+agentID]
+}
+
+// ChatOf returns a copy of the conversation metadata by ID (`messaging.ts:1426`).
+func (m *Service) ChatOf(chatID string) (ChatConversation, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.chats[chatID]
+	if !ok {
+		return ChatConversation{}, false
+	}
+	c.Members = append([]string(nil), c.Members...)
+	return c, true
+}
+
+// SetStartingFriends sets whether two characters start as friends (#294, `messaging.ts:1074`).
+func (m *Service) SetStartingFriends(a, b string, areFriends bool) error {
+	if m.deps.Friends == nil {
+		return errors.New("This world has no friend lists.")
+	}
+	if err := m.deps.Friends.SetStart(a, b, areFriends); err != nil {
+		return err
+	}
+	m.emitAndNotify([]MessagingEvent{{Type: "friends", Members: []string{a, b}}})
+	return nil
+}
+
+// FriendsOf returns the friend list for agentID among others (`messaging.ts:1074`).
+func (m *Service) FriendsOf(agentID string, others []string) FriendList {
+	if m.deps.Friends == nil {
+		return FriendList{
+			Friends:  nonNilStrings(others),
+			Incoming: []string{},
+			Outgoing: []string{},
+			Starting: []string{},
+			Settled:  []string{},
+			Ended:    []string{},
+		}
+	}
+	return m.deps.Friends.ListOf(agentID, others)
+}
+
+// MessageLog proxies `MessageStore.Log` (`messaging.ts:1379`).
+func (m *Service) MessageLog(w LogWindow) []MessageDelivery {
+	if m.deps.Store == nil {
+		return []MessageDelivery{}
+	}
+	return m.deps.Store.Log(w)
 }

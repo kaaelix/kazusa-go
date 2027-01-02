@@ -52,7 +52,7 @@ func CompanyIn(agentID string, lines []CompanyLine, chatOf func(chatID string) (
 			people[id] = c
 			order = append(order, id)
 		}
-		if name != "" && c.Name == "" {
+		if name != "" {
 			c.Name = name
 		}
 		if inPerson {

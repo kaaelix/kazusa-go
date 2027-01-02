@@ -25,6 +25,11 @@ func (c *CharactersFilter) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &ids); err != nil {
 		return err
 	}
+	for _, id := range ids {
+		if id == "" {
+			return fmt.Errorf("stories.characters must not contain empty ids")
+		}
+	}
 	c.Everyone = false
 	c.IDs = ids
 	return nil

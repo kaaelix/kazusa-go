@@ -42,7 +42,7 @@ func TestDecisionsFormatsCatalogCallAndHTTP(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "jev-latest",
 			"answers": map[string]any{
-				"wake":  map[string]any{"type": "choice", "choice": "WAKE"},
+				"wake":  map[string]any{"type": "choice", "choice": "WAKE", "probabilities": map[string]any{"WAKE": 0.9, "IGNORE": 0.1}},
 				"agree": map[string]any{"type": "noul", "noul": 0.9},
 			},
 			"usage": map[string]any{"input_tokens": 100, "output_tokens": 10, "cost": 0.002},

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"sync"
@@ -183,6 +184,7 @@ type SpeechHooks struct {
 	Rates       ComposingRates
 	JudgeSpeech func(agentID string, facts *FloorFacts) FloorChoice
 	SleepSim    func(ctx context.Context, ms int64, hurry <-chan struct{}) (paced bool)
+	Speaking    func(agentID string, speaking bool)
 }
 
 func (m *Service) SetSpeechHooks(h SpeechHooks) {
@@ -259,6 +261,44 @@ func (m *Service) FlushOutbox(ctx context.Context, roster map[string]bool) int {
 	return count
 }
 
+// liveChatLocked follows any merge chain and returns the chat only if it still has members.
+func (m *Service) liveChatLocked(chatID string) (ChatConversation, bool) {
+	chat, ok := m.chats[chatID]
+	if !ok {
+		return ChatConversation{}, false
+	}
+	for chat.MergedInto != "" {
+		next, exists := m.chats[chat.MergedInto]
+		if !exists {
+			return ChatConversation{}, false
+		}
+		chat = next
+	}
+	if len(chat.Members) == 0 {
+		return ChatConversation{}, false
+	}
+	return chat, true
+}
+
+// conversationForLocked mirrors `conversationFor` in kazusa-ref `messaging/messaging.ts:2685-2705`:
+// after the first bubble, follow a moved speaker to their current huddle at the same placeId
+// instead of re-joining the old huddle via addrSession.
+func (m *Service) conversationForLocked(sender, firstChatID string) (ChatConversation, bool) {
+	chat, ok := m.liveChatLocked(firstChatID)
+	if !ok {
+		return ChatConversation{}, false
+	}
+	if chat.Kind != "huddle" || slices.Contains(chat.Members, sender) {
+		return chat, true
+	}
+	for _, other := range m.chats {
+		if other.Kind == "huddle" && other.PlaceID == chat.PlaceID && slices.Contains(other.Members, sender) {
+			return other, true
+		}
+	}
+	return chat, true
+}
+
 func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, roster map[string]bool, unpaced bool) (SpeechResult, error) {
 	hooks := m.getSpeechHooks()
 	sender, senderName, params := plan.Sender, plan.SenderName, plan.Params
@@ -314,6 +354,10 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 
 	paced := live && !unpaced
 	if live && !unpaced {
+		if hooks.Speaking != nil {
+			hooks.Speaking(sender, true)
+			defer hooks.Speaking(sender, false)
+		}
 		m.mu.Lock()
 		ahead := make([]*activeSpeech, len(m.speeches[sender]))
 		copy(ahead, m.speeches[sender])
@@ -325,7 +369,19 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 			case <-spCtx.Done():
 				m.removeSpeech(sender, sp)
 				sp.markEnded()
-				return SpeechResult{}, spCtx.Err()
+				sp.mu.Lock()
+				wasInt := sp.interrupted
+				mw := sp.meanwhile
+				sp.mu.Unlock()
+				if wasInt {
+					return SpeechResult{
+						Status:    "interrupted",
+						Said:      []string{},
+						Unsaid:    append([]string(nil), planned...),
+						Meanwhile: mw,
+					}, nil
+				}
+				return SpeechResult{}, parentCtx.Err()
 			}
 		}
 	}
@@ -376,7 +432,7 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 	var saying *sayingState
 	defer func() {
 		if saying != nil {
-			_ = m.SetTyping(sender, senderName, saying.sessionKey, false, "")
+			_ = m.SetTyping(sender, senderName, saying.sessionKey, false, saying.medium)
 			if saying.medium == "speaking" {
 				m.floors.Done(saying.chatID, plan.ID)
 			}
@@ -399,8 +455,19 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 		}
 		if paced && b.Type != "action" {
 			if _, already := m.AcceptedSend(sender, reqID); !already {
+				var chat ChatConversation
+				var chatEvs []MessagingEvent
+				var err error
 				m.mu.Lock()
-				chat, chatEvs, err := m.resolveChatLocked(sender, req, roster)
+				if len(sent) > 0 {
+					if c, ok := m.conversationForLocked(sender, sent[0].ChatID); ok {
+						chat = c
+					} else {
+						err = &ConversationOverError{Msg: m.refusalLocked("conversation-over", sender, nil)}
+					}
+				} else {
+					chat, chatEvs, err = m.resolveChatLocked(sender, req, roster)
+				}
 				m.mu.Unlock()
 				if err != nil {
 					var convOver *ConversationOverError
@@ -435,6 +502,7 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 					saved := plan
 					saved.Params.SessionKey = sk
 					saved.Params.Members = nil
+					saved.Params.Title = ""
 					saved.Params.Aloud = false
 					_ = hooks.Outbox.Save(saved)
 				}
@@ -475,6 +543,12 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 						sp.waitingForFloor = false
 						sp.mu.Unlock()
 						if err != nil {
+							sp.mu.Lock()
+							wasInt := sp.interrupted
+							sp.mu.Unlock()
+							if !wasInt && parentCtx.Err() != nil {
+								return SpeechResult{}, parentCtx.Err()
+							}
 							break
 						}
 					}
@@ -520,27 +594,41 @@ func (m *Service) play(parentCtx context.Context, plan OutboxPlan, live bool, ro
 		}
 
 		if spCtx.Err() != nil {
-			if saying != nil && saying.medium == "speaking" && sp.interrupted {
+			sp.mu.Lock()
+			wasInt := sp.interrupted
+			sp.mu.Unlock()
+			if !wasInt && parentCtx.Err() != nil {
+				return SpeechResult{}, parentCtx.Err()
+			}
+			if saying != nil && saying.medium == "speaking" && wasInt {
 				frac := 0.0
 				if saying.ms > 0 {
 					frac = float64(m.deps.NowSimMS()-saying.startedAt) / float64(saying.ms)
 				}
 				if heard := CutOff(saying.text, frac, hooks.Rates); heard != "" {
-					cutReq := SendRequest{
-						SessionKey: saying.sessionKey,
-						RequestID:  MessagingID([]string{params.RequestID, saying.index, "cut"}),
-						Text:       heard,
-						Face:       saying.face,
-					}
-					if res, err := m.Send(sender, senderName, cutReq, roster, false); err == nil {
-						sent = append(sent, res)
-						if heard != saying.text {
-							cut = heard
-							hasCut = true
+					m.mu.Lock()
+					liveC, okLive := m.liveChatLocked(saying.chatID)
+					stillIn := okLive && slices.Contains(liveC.Members, sender)
+					m.mu.Unlock()
+					if stillIn {
+						cutReq := SendRequest{
+							SessionKey: saying.sessionKey,
+							RequestID:  MessagingID([]string{params.RequestID, saying.index, "cut"}),
+							Text:       heard,
+							Face:       saying.face,
 						}
-						sp.mu.Lock()
-						sp.said = append(sp.said, heard)
-						sp.mu.Unlock()
+						if res, err := m.Send(sender, senderName, cutReq, roster, false); err == nil {
+							sent = append(sent, res)
+							if heard != saying.text {
+								cut = heard
+								hasCut = true
+							}
+							sp.mu.Lock()
+							sp.said = append(sp.said, heard)
+							sp.mu.Unlock()
+						} else {
+							log.Printf("[messaging] cut-off send failed for %s: %v", sender, err)
+						}
 					}
 				}
 			}

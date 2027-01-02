@@ -54,10 +54,6 @@ func visibleLinks(p markdown.Page, depth Depth) []string {
 	if at >= depthOrder[DepthIntimate] {
 		out = append(out, p.LinksAt.Close...)
 	}
-	// Fallback when a page has links but no tiered breakdown (e.g. legacy synthetic tests).
-	if len(out) == 0 && len(p.LinksAt.Heard) == 0 && len(p.LinksAt.Knows) == 0 && len(p.LinksAt.Close) == 0 && at >= depthOrder[DepthHeardOf] {
-		out = append(out, p.Links...)
-	}
 	return out
 }
 
@@ -67,7 +63,7 @@ func normText(s string) string {
 
 func isLatinStr(s string) bool {
 	for _, r := range s {
-		if !unicode.In(r, unicode.Latin) && !unicode.IsDigit(r) && r != ' ' {
+		if !unicode.In(r, unicode.Latin) && !unicode.IsNumber(r) && r != ' ' {
 			return false
 		}
 	}
@@ -750,11 +746,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		}
 		for _, h := range hits {
 			if keptSet[h.PageID] && h.Score >= best*KeywordFloor {
-				normSc := 0.5
-				if best > 0 {
-					normSc = 0.45 + 0.55*(h.Score/best)
-				}
-				reach(h.PageID, h.Text, normSc)
+				reach(h.PageID, h.Text, 0)
 			}
 		}
 		kwGroups = append(kwGroups, kept)
@@ -796,100 +788,51 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 	}
 	lists[SigSemantic] = interleave(semGroups)
 
-	// 6. Familiarity signal (`memory/retrieve.ts`): rank eligible pages by current activation.
-	if len(req.Familiarity) > 0 {
-		type famPair struct {
-			id  string
-			val float64
-		}
-		var fp []famPair
-		for id, val := range req.Familiarity {
-			if val <= 0 || !eligible(id) {
+	// 7. Salience signal (`memory/retrieve.ts:772-794`): unanswered first in request order,
+	// then personal pages (incl. day) with open threads or recent notes sorted (newestNote DESC, openThreads DESC).
+	{
+		seenSal := make(map[string]bool)
+		salIDs := make([]string, 0)
+		for _, u := range req.Unanswered {
+			id := PageIDOf(u)
+			if id == "" || seenSal[id] || !eligible(id) {
 				continue
 			}
 			if _, ok := pageOf(id); ok {
-				fp = append(fp, famPair{id: id, val: val})
+				seenSal[id] = true
+				salIDs = append(salIDs, id)
 			}
 		}
-		sort.Slice(fp, func(i, j int) bool {
-			if fp[i].val != fp[j].val {
-				return fp[i].val > fp[j].val
-			}
-			return fp[i].id < fp[j].id
-		})
-		famIDs := make([]string, 0, len(fp))
-		for _, p := range fp {
-			famIDs = append(famIDs, p.id)
-		}
-		lists[SigFamiliarity] = famIDs
-	}
-
-	// 7. Salience signal (`memory/retrieve.ts`): unanswered senders + personal pages with open threads or recent notes.
-	{
+		cutoffDay := time.UnixMilli(req.Now - RecentMS).UTC().Format("2006-01-02")
 		type salPair struct {
-			id     string
-			unans  bool
-			latest string
-			score  int
+			id      string
+			latest  string
+			threads int
 		}
-		unansSet := make(map[string]bool, len(req.Unanswered))
-		for _, u := range req.Unanswered {
-			if id := PageIDOf(u); id != "" {
-				unansSet[id] = true
-			}
-		}
-		cutoffDay := ""
-		if req.Now > 0 {
-			cutoffDay = time.UnixMilli(req.Now - RecentMS).UTC().Format("2006-01-02")
-		}
-		seenSal := make(map[string]bool)
 		var sp []salPair
 		for id, pg := range personal {
-			if pg.Kind == "day" || !eligible(id) {
-				continue
-			}
-			sc := len(pg.OpenThreads) * 2
-			latest := pg.Frontmatter.Seen
-			if cutoffDay != "" {
-				for _, nt := range pg.Notes {
-					if nt.Date > latest {
-						latest = nt.Date
-					}
-					if nt.Date >= cutoffDay {
-						sc++
-					}
-				}
-			}
-			isUnans := unansSet[id]
-			if isUnans {
-				sc += 4
-			}
-			if sc > 0 {
-				seenSal[id] = true
-				sp = append(sp, salPair{id: id, unans: isUnans, latest: latest, score: sc})
-			}
-		}
-		for id := range unansSet {
 			if seenSal[id] || !eligible(id) {
 				continue
 			}
-			if _, ok := pageOf(id); ok {
-				sp = append(sp, salPair{id: id, unans: true, score: 4})
+			latest := ""
+			for _, nt := range pg.Notes {
+				if nt.Date > latest {
+					latest = nt.Date
+				}
+			}
+			if len(pg.OpenThreads) > 0 || (latest != "" && latest >= cutoffDay) {
+				sp = append(sp, salPair{id: id, latest: latest, threads: len(pg.OpenThreads)})
 			}
 		}
 		sort.Slice(sp, func(i, j int) bool {
-			if sp[i].unans != sp[j].unans {
-				return sp[i].unans
-			}
 			if sp[i].latest != sp[j].latest {
 				return sp[i].latest > sp[j].latest
 			}
-			if sp[i].score != sp[j].score {
-				return sp[i].score > sp[j].score
+			if sp[i].threads != sp[j].threads {
+				return sp[i].threads > sp[j].threads
 			}
 			return sp[i].id < sp[j].id
 		})
-		salIDs := make([]string, 0, len(sp))
 		for _, p := range sp {
 			salIDs = append(salIDs, p.id)
 		}
@@ -934,22 +877,26 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		lists[SigNews] = newsIDs
 	}
 
-	// 9. Graph / associations signal (`memory/retrieve.ts`): 1-hop depth-gated links, parent, touched, & personal backlinks.
-	if req.Associations == nil || *req.Associations {
+	// 9. Graph signal (`memory/retrieve.ts:699-729`): 1-hop depth-gated links, place parent, touched, & personal backlinks.
+	// Always computed for seeds+mentions regardless of req.Associations (which only gates passage-text associations).
+	{
 		hits := map[string]int{}
-		directCueSources := append(append([]string(nil), seeds...), mentions...)
-		if len(lists[SigKeyword]) > 0 {
-			capK := len(lists[SigKeyword])
-			if capK > 4 {
-				capK = 4
+		cueSet := make(map[string]bool, len(seeds)+len(mentions))
+		var directCueSources []string
+		for _, id := range seeds {
+			if !cueSet[id] {
+				cueSet[id] = true
+				directCueSources = append(directCueSources, id)
 			}
-			directCueSources = append(directCueSources, lists[SigKeyword][:capK]...)
 		}
-		cueSet := make(map[string]bool, len(directCueSources))
-		for _, id := range directCueSources {
-			cueSet[id] = true
+		for _, id := range mentions {
+			if !cueSet[id] {
+				cueSet[id] = true
+				directCueSources = append(directCueSources, id)
+			}
 		}
 		for _, srcID := range directCueSources {
+			seenOut := map[string]bool{}
 			var links []string
 			if o, ok := personal[srcID]; ok {
 				links = append(links, o.Links...)
@@ -958,28 +905,86 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			}
 			if c, ok := world.Pages[srcID]; ok {
 				links = append(links, visibleLinks(c, knowledgeOf(srcID).Depth)...)
-				if c.Frontmatter.Parent != "" {
+				if c.Place && c.Frontmatter.Parent != "" {
 					links = append(links, c.Frontmatter.Parent)
 				}
 			}
-			for _, target := range links {
-				if target == "" || target == srcID || isStory(target) || !eligible(target) {
+			for _, rawTarget := range links {
+				target := rawTarget
+				if r, ok := world.Resolve(rawTarget); ok {
+					target = r
+				}
+				if target == "" || target == srcID || seenOut[target] || isStory(target) || !eligible(target) {
 					continue
 				}
+				seenOut[target] = true
 				if _, ok := pageOf(target); ok {
 					hits[target]++
 				}
 			}
 		}
-		// Reverse personal backlinks: personal pages that link to one of the direct cues.
+		// Reverse personal backlinks: count once per matching cue source across links & touched.
 		for pid, op := range personal {
-			if cueSet[pid] || isStory(pid) || !eligible(pid) {
+			if isStory(pid) || !eligible(pid) {
 				continue
 			}
-			for _, lk := range op.Links {
-				if cueSet[lk] {
+			matchedSrc := map[string]bool{}
+			allRefs := append(append(append([]string(nil), op.Links...), op.Touched...), op.Frontmatter.Touched...)
+			for _, lk := range allRefs {
+				target := lk
+				if r, ok := world.Resolve(lk); ok {
+					target = r
+				}
+				if target != pid && cueSet[target] && !matchedSrc[target] {
+					matchedSrc[target] = true
 					hits[pid]++
-					break
+				}
+			}
+		}
+		// Associations (`memory/retrieve.ts:730-765`): what a named non-person thing's own readable text brings to mind.
+		if req.Associations == nil || *req.Associations {
+			for _, srcID := range lists[SigMention] {
+				pg, ok := pageOf(srcID)
+				if !ok || pg.Kind == "person" {
+					continue
+				}
+				for _, passage := range mi.Passages(req.AgentID, srcID) {
+					if passage.Layer == LayerL0 || !visible(passage) {
+						continue
+					}
+					rawHits := mi.Search(req.AgentID, passage.Text, 0)
+					var aHits []SearchHit
+					for _, h := range rawHits {
+						if h.PageID != srcID && h.Layer != LayerL0 && !isStory(h.PageID) && visible(h) {
+							aHits = append(aHits, h)
+						}
+					}
+					if len(aHits) == 0 {
+						continue
+					}
+					best := aHits[0].Score
+					var near []SearchHit
+					nearIDs := make([]string, 0, len(aHits))
+					seenNear := map[string]bool{}
+					for _, h := range aHits {
+						if h.Score >= best*KeywordFloor {
+							near = append(near, h)
+							if !seenNear[h.PageID] {
+								seenNear[h.PageID] = true
+								nearIDs = append(nearIDs, h.PageID)
+							}
+						}
+					}
+					wm := mi.WordsMatched(req.AgentID, passage.Text, nearIDs)
+					for _, h := range near {
+						if !eligible(h.PageID) {
+							continue
+						}
+						if h.Scope != scope && wm[h.PageID] < MinKeywordWords {
+							continue
+						}
+						reach(h.PageID, h.Text, 0)
+					}
 				}
 			}
 		}
@@ -1029,7 +1034,7 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 				continue
 			}
 			theirs := false
-			for _, ref := range append(append([]string(nil), pg.Touched...), pg.Links...) {
+			for _, ref := range append(append(append([]string(nil), pg.Touched...), pg.Frontmatter.Touched...), pg.Links...) {
 				resolved := ref
 				if r, ok := world.Resolve(ref); ok {
 					resolved = r
@@ -1073,9 +1078,47 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 		lists[SigStory] = sList
 	}
 
+	// Match retrieve.ts:845-853: SigFamiliarity re-ranks already-retrieved candidate IDs only.
+	if len(req.Familiarity) > 0 {
+		seenRet := map[string]bool{}
+		type famPair struct {
+			id  string
+			val float64
+		}
+		var fp []famPair
+		for _, ids := range lists {
+			for _, id := range ids {
+				if seenRet[id] {
+					continue
+				}
+				seenRet[id] = true
+				if val, ok := req.Familiarity[id]; ok {
+					fp = append(fp, famPair{id: id, val: val})
+				}
+			}
+		}
+		sort.Slice(fp, func(i, j int) bool {
+			if fp[i].val != fp[j].val {
+				return fp[i].val > fp[j].val
+			}
+			return fp[i].id < fp[j].id
+		})
+		famIDs := make([]string, 0, len(fp))
+		for _, p := range fp {
+			famIDs = append(famIDs, p.id)
+		}
+		lists[SigFamiliarity] = famIDs
+	}
+
+	// Deterministic signal order matching retrieve.ts.
+	sigOrder := []RetrievalSignal{
+		SigSeed, SigMention, SigEpisode, SigKeyword, SigSemantic,
+		SigFamiliarity, SigSalience, SigNews, SigGraph, SigStory,
+	}
 	scores := map[string]float64{}
 	sigMap := map[string][]RetrievalSignal{}
-	for sig, ids := range lists {
+	for _, sig := range sigOrder {
+		ids := lists[sig]
 		w := SignalWeights[sig]
 		for rank, id := range ids {
 			scores[id] += w / (RankConstant + float64(rank))
@@ -1116,31 +1159,83 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			cp := c
 			canonPtr = &cp
 		}
-		var reachedList []string
-		var passages []ScoredPassage
+		openingSet := map[string]bool{}
+		for _, pg := range []*markdown.Page{ownPtr, canonPtr} {
+			if pg == nil {
+				continue
+			}
+			parts := make([]string, 0, 2+len(pg.Aliases))
+			if pg.Name != "" {
+				parts = append(parts, pg.Name)
+			}
+			parts = append(parts, pg.Aliases...)
+			if pg.Summary != "" {
+				parts = append(parts, pg.Summary)
+			}
+			if len(parts) > 0 {
+				openingSet[strings.Join(parts, " · ")] = true
+			}
+		}
+		unitQ := make([][]float32, 0, len(vectors))
+		for _, qv := range vectors {
+			if len(qv) > 0 {
+				unitQ = append(unitQ, Unit(qv, true))
+			}
+		}
+		reachedList := make([]string, 0, len(reached[id]))
 		for txt := range reached[id] {
+			if openingSet[txt] {
+				continue
+			}
 			reachedList = append(reachedList, txt)
+		}
+		sort.Strings(reachedList)
+		passages := make([]ScoredPassage, 0, len(reachedList))
+		for _, txt := range reachedList {
 			sc := passageScore[id][txt]
+			if sc <= 0 && len(unitQ) > 0 {
+				if pv := mi.VectorOf(txt); len(pv) > 0 {
+					for _, uq := range unitQ {
+						if len(uq) == len(pv) {
+							if d := Dot(uq, pv); d > sc {
+								sc = d
+							}
+						}
+					}
+				}
+			}
 			if sc <= 0 {
-				sc = scores[id]
+				sc = PassageFloor
 			}
 			passages = append(passages, ScoredPassage{Text: txt, Score: sc})
 		}
 		sort.SliceStable(passages, func(i, j int) bool { return passages[i].Score > passages[j].Score })
-		var groups []string
-		if canonPtr != nil && canonPtr.Kind == "person" {
-			for _, gr := range canonPtr.Frontmatter.In {
-				if gr.Ref != "" {
-					groups = append(groups, gr.Ref)
-				}
+		groups := make([]string, 0)
+		if world.Upgraded() && canonPtr != nil && canonPtr.Kind == "person" {
+			mem := world.Memberships(*canonPtr)
+			type grpPair struct {
+				id  string
+				lvl string
 			}
-			for _, gr := range canonPtr.Frontmatter.LegacyGroups {
-				if gr.Ref != "" {
-					groups = append(groups, gr.Ref)
+			gp := make([]grpPair, 0, len(mem))
+			for gid, lvl := range mem {
+				if gid == req.AgentID || depthOrder[knowledgeOf(gid).Depth] < depthOrder[DepthFamiliar] {
+					continue
 				}
+				gp = append(gp, grpPair{id: gid, lvl: string(lvl)})
+			}
+			sort.SliceStable(gp, func(i, j int) bool {
+				li, lj := levelOrder[markdown.Level(gp[i].lvl)], levelOrder[markdown.Level(gp[j].lvl)]
+				if li != lj {
+					return li > lj
+				}
+				return gp[i].id < gp[j].id
+			})
+			for _, g := range gp {
+				groups = append(groups, g.id)
 			}
 		}
-		var hist []markdown.HistoryLine
+		hist := make([]markdown.HistoryLine, 0)
 		if canonPtr != nil {
 			for _, h := range canonPtr.History {
 				if heardOf(id, h) {
@@ -1160,6 +1255,8 @@ func RetrieveFull(mi *MemoryIndex, req FullRetrievalRequest) []RenderEntityInput
 			World:     canonPtr,
 			Knowledge: knowledgeOf(id),
 			Signals:   sigMap[id],
+			Score:     scores[id],
+			Matched:   len(sigMap[id]) > 0,
 			Groups:    groups,
 			History:   hist,
 			Reached:   reachedList,
@@ -1188,16 +1285,22 @@ func LinkedPages(mi *MemoryIndex, req FullRetrievalRequest, text string, skip ma
 	personal := mi.Personal(req.AgentID)
 	contactSet := make(map[string]bool, len(req.Contact))
 	for _, c := range req.Contact {
+		if cid := PageIDOf(c); cid != "" {
+			contactSet[cid] = true
+		}
 		contactSet[c] = true
 	}
+	sight := SightOf(mi, req)
 	cands := make([]markdown.Page, 0, len(world.Pages)+len(personal))
 	byID := make(map[string]markdown.Page, len(world.Pages)+len(personal))
 	for id, p := range world.Pages {
-		cands = append(cands, p)
+		if sight.Eligible(id) {
+			cands = append(cands, p)
+		}
 		byID[id] = p
 	}
 	for id, p := range personal {
-		if p.Kind == "day" {
+		if !sight.Eligible(id) {
 			continue
 		}
 		if _, exists := byID[id]; !exists {
@@ -1234,26 +1337,27 @@ func LinkedPages(mi *MemoryIndex, req FullRetrievalRequest, text string, skip ma
 		if k.Depth == DepthNone && ownPtr == nil {
 			continue
 		}
-		names := []string{}
-		seenN := map[string]bool{}
-		addName := func(s string) {
-			s = strings.TrimSpace(s)
-			if s != "" && !seenN[s] {
-				seenN[s] = true
-				names = append(names, s)
+		merged := p
+		if ownPtr != nil {
+			merged = *ownPtr
+			if canonPtr != nil {
+				if merged.ShortName == "" {
+					merged.ShortName = canonPtr.ShortName
+				}
+				aSeen := map[string]bool{}
+				var aliases []string
+				for _, a := range append(append(append([]string{}, merged.Aliases...), canonPtr.Aliases...), canonPtr.Name) {
+					if a != "" && !aSeen[a] {
+						aSeen[a] = true
+						aliases = append(aliases, a)
+					}
+				}
+				merged.Aliases = aliases
 			}
 		}
-		addName(p.Name)
-		addName(p.ShortName)
-		for _, al := range p.Aliases {
-			addName(al)
-		}
-		if canonPtr != nil {
-			addName(canonPtr.Name)
-			addName(canonPtr.ShortName)
-			for _, al := range canonPtr.Aliases {
-				addName(al)
-			}
+		names := PageNames(merged)
+		if names == nil {
+			names = []string{}
 		}
 		var wordParts []string
 		if ownPtr != nil {
@@ -1274,10 +1378,25 @@ func LinkedPages(mi *MemoryIndex, req FullRetrievalRequest, text string, skip ma
 				wordParts = append(wordParts, canonPtr.Lead)
 			}
 		}
+		var vecs [][]float32
+		if mi.VectorsModel() != "" {
+			for _, h := range mi.Passages(req.AgentID, id) {
+				if h.Layer != LayerL0 && h.Layer != LayerL1 {
+					continue
+				}
+				if h.Scope == WorldScope && k.Depth == DepthNone {
+					continue
+				}
+				if v := mi.VectorOf(h.Text); len(v) > 0 {
+					vecs = append(vecs, v)
+				}
+			}
+		}
 		out = append(out, PageLink{
-			ID:    id,
-			Names: names,
-			Words: strings.Join(wordParts, " "),
+			ID:      id,
+			Names:   names,
+			Words:   strings.Join(wordParts, " "),
+			Vectors: vecs,
 		})
 	}
 	return out

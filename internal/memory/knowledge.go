@@ -185,7 +185,7 @@ func (w *WorldModel) Group(ref string) (string, bool) {
 
 // Collisions returns all normalized names/aliases claimed by more than one page.
 func (w *WorldModel) Collisions() []AliasCollision {
-	var out []AliasCollision
+	out := make([]AliasCollision, 0)
 	for _, key := range w.nameOrder {
 		owners := w.names[key]
 		if len(owners) > 1 {
@@ -260,7 +260,7 @@ func (w *WorldModel) Homes() map[string]bool {
 
 // Members returns the ids of all characters in the given group (in page insertion order).
 func (w *WorldModel) Members(groupID string) []string {
-	var out []string
+	out := make([]string, 0)
 	for _, id := range w.order {
 		p := w.Pages[id]
 		if p.Kind != "person" {

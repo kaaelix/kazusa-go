@@ -165,7 +165,7 @@ func (s *Server) translateSimEventForViewer(ev sim.StreamEvent, viewerRole, view
 				return true
 			}
 		}
-		if isOwner && ((meta.SystemAgent != "" && strings.HasPrefix(chatID, "direct:"+meta.SystemAgent)) || (meta.UserID != "" && strings.Contains(chatID, meta.UserID))) {
+		if isOwner && ((meta.SystemAgent != "" && (chatID == "direct:"+meta.SystemAgent || strings.HasPrefix(chatID, "direct:"+meta.SystemAgent+":"))) || (meta.UserID != "" && (chatID == "direct:"+meta.UserID || strings.HasPrefix(chatID, "direct:"+meta.UserID+":")))) {
 			return true
 		}
 		return false
@@ -217,6 +217,9 @@ func (s *Server) translateSimEventForViewer(ev sim.StreamEvent, viewerRole, view
 		}
 	case "move", "travel", "arrive":
 		for _, id := range ev.Actors {
+			if !manages && meta.SystemAgent != "" && id == meta.SystemAgent {
+				continue
+			}
 			if rec := s.buildWireLocation(id); rec != nil {
 				out = append(out, map[string]any{
 					"type":        "location",
@@ -372,19 +375,23 @@ func (s *Server) handleKazusaEventsSSE(w http.ResponseWriter, r *http.Request) {
 		viewerRole = "visitor"
 	}
 
-	writeSSE := func(frame map[string]any) {
+	writeSSE := func(frame map[string]any) bool {
 		b, err := json.Marshal(frame)
 		if err != nil {
-			return
+			return true
 		}
 		evType, _ := frame["type"].(string)
 		if evType != "" {
-			// Matches messaging/http.ts:689 (`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evType, b)
+			if _, werr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", evType, b); werr != nil {
+				return false
+			}
 		} else {
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			if _, werr := fmt.Fprintf(w, "data: %s\n\n", b); werr != nil {
+				return false
+			}
 		}
 		flusher.Flush()
+		return true
 	}
 
 	// Track collaborator page presence so idle collaborators auto-release after 30m (`stage/absence.ts`).
@@ -431,11 +438,18 @@ func (s *Server) handleKazusaEventsSSE(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ping.C:
-			_, _ = fmt.Fprint(w, ": ping\n\n")
+			if _, werr := fmt.Fprint(w, ": ping\n\n"); werr != nil {
+				return
+			}
 			flusher.Flush()
-		case ev := <-ch:
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
 			for _, frame := range s.translateSimEventForViewer(ev, viewerRole, viewerID) {
-				writeSSE(frame)
+				if !writeSSE(frame) {
+					return
+				}
 			}
 		}
 	}

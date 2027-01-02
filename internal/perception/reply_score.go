@@ -139,8 +139,10 @@ func WeighReply(scores map[string]string, habit Habit, counts ReplyCounts, w Rep
 	sparkWeights := map[string]float64{"NO": 0, "SOME": w.Spark / 2, "STRONG": w.Spark}
 	habitWeights := map[Habit]float64{HabitSlow: w.Slow, HabitOrdinary: 0, HabitFloods: w.Floods}
 
-	if need != "NOTHING" && needWeights[need] == 0 {
-		return ReplyVerdict{}, false
+	if need != "NOTHING" {
+		if _, ok := needWeights[need]; !ok {
+			return ReplyVerdict{}, false
+		}
 	}
 	if _, ok := pullWeights[pullRaw]; !ok {
 		return ReplyVerdict{}, false
@@ -150,6 +152,11 @@ func WeighReply(scores map[string]string, habit Habit, counts ReplyCounts, w Rep
 	}
 	if _, ok := sparkWeights[spark]; !ok {
 		return ReplyVerdict{}, false
+	}
+	if counts.Group != nil {
+		if d := scores["duty"]; d != "NO" && d != "YES" {
+			return ReplyVerdict{}, false
+		}
 	}
 	if need == "NOTHING" {
 		return ReplyVerdict{When: "rest"}, true

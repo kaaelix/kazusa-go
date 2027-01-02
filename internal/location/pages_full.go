@@ -1,7 +1,6 @@
 package location
 
 import (
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -201,12 +200,83 @@ func RenamePlacePages(wikiDir string, workspaces []string, from, to, cwd string)
 }
 
 var reCardName = regexp.MustCompile(`(?m)^(---\r?\n[\s\S]*?)^name:.*$`)
+var reH1TitleLine = regexp.MustCompile(`(?m)^# .+$`)
+
+// takenNames mirrors `takenNames` in kazusa-ref `location/pages.ts:166-189`:
+// returns the lowercased ids, names, and aliases used by pages among `files`.
+func takenNames(files []string, names []string) map[string]bool {
+	taken := make(map[string]bool)
+	if len(names) == 0 {
+		return taken
+	}
+	for _, file := range files {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		text := string(raw)
+		parts := []string{filepath.Base(file)}
+		if m := reOpeningFM.FindString(text); m != "" {
+			parts = append(parts, m)
+		}
+		parts = append(parts, reH1TitleLine.FindAllString(text, -1)...)
+		head := strings.Join(parts, "\n")
+		lower := strings.ToLower(head)
+		hit := strings.Contains(head, "\\")
+		if !hit {
+			for _, name := range names {
+				if name != "" && strings.Contains(lower, name) {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			continue
+		}
+		pg := markdown.ParsePage(text, file)
+		if pg.ID != "" {
+			taken[strings.ToLower(pg.ID)] = true
+		}
+		if pg.Name != "" {
+			taken[strings.ToLower(pg.Name)] = true
+		}
+		for _, al := range pg.Aliases {
+			if al != "" {
+				taken[strings.ToLower(al)] = true
+			}
+		}
+	}
+	return taken
+}
+
+func unlinkLostNames(allNames []string, inWorld, here map[string]bool) []string {
+	only := make([]string, 0, len(allNames))
+	for _, n := range allNames {
+		if !inWorld[n] && !here[n] {
+			only = append(only, n)
+		}
+	}
+	return only
+}
+
+func normalizeLinkNames(name string, aliases []string) []string {
+	out := make([]string, 0, len(aliases)+1)
+	if n := strings.ToLower(strings.TrimSpace(name)); n != "" {
+		out = append(out, n)
+	}
+	for _, al := range aliases {
+		if a := strings.ToLower(strings.TrimSpace(al)); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
 
 // RenameCards mirrors `renameCards` in kazusa-ref `location/pages.ts`.
 func RenameCards(workspaces []string, id, name, cwd string) []string {
-	var changed []string
-	nb, _ := json.Marshal(name)
-	line := "name: " + string(nb)
+	changed := make([]string, 0)
+	line := "name: " + marshalNoEscape(name)
 	for _, ws := range workspaces {
 		for _, dir := range []string{"concepts", filepath.Join("entities", "places")} {
 			card := filepath.Join(ws, "wiki", dir, id+".md")
@@ -215,7 +285,12 @@ func RenameCards(workspaces []string, id, name, cwd string) []string {
 				continue
 			}
 			text := string(raw)
-			next := reCardName.ReplaceAllString(text, "${1}"+line)
+			next := reCardName.ReplaceAllStringFunc(text, func(match string) string {
+				if sub := reCardName.FindStringSubmatch(match); len(sub) >= 2 {
+					return sub[1] + line
+				}
+				return match
+			})
 			if next == text {
 				continue
 			}
@@ -247,7 +322,9 @@ func RemovePlacePages(wikiDir string, workspaces []string, id, file, cwd string,
 		parent = p
 	}
 	if keepAs == nil {
-		_ = os.Remove(source)
+		if err := os.Remove(source); err != nil && !os.IsNotExist(err) {
+			return "", nil, err
+		}
 	} else if err := WritePlaceAtomic(source, *keepAs); err != nil {
 		return "", nil, err
 	}
@@ -269,7 +346,7 @@ func RemovePlacePages(wikiDir string, workspaces []string, id, file, cwd string,
 			return nil, err
 		}
 		seen := map[string]bool{}
-		var out []string
+		out := make([]string, 0)
 		for _, e := range mended {
 			if !seen[e.Path] {
 				seen[e.Path] = true
@@ -286,6 +363,8 @@ func RemovePlacePages(wikiDir string, workspaces []string, id, file, cwd string,
 			}
 			return w
 		}()...)
+		names := normalizeLinkNames(page.Name, page.Aliases)
+		inWorld := takenNames(markdownUnder(wikiDir), names)
 		for _, wiki := range wikis {
 			files := markdownUnder(wiki)
 			hasSameID := false
@@ -298,8 +377,13 @@ func RemovePlacePages(wikiDir string, workspaces []string, id, file, cwd string,
 			if hasSameID {
 				continue
 			}
+			here := inWorld
+			if wiki != wikiDir {
+				here = takenNames(files, names)
+			}
+			only := unlinkLostNames(names, inWorld, here)
 			unlinked, uErr := rewriteAllPages(files, cwd, func(s, _ string) string {
-				return WithoutLinks(s, id, page.Name, page.Aliases)
+				return WithoutLinks(s, id, page.Name, only)
 			})
 			if uErr != nil {
 				undoPageEdits(mended, cwd)
@@ -318,7 +402,7 @@ func RemovePlacePages(wikiDir string, workspaces []string, id, file, cwd string,
 }
 
 // UnlinkPage scrubs incoming `[[id]]` links across world and personal wikis when a non-place page is deleted
-// (`unlinkPage` in kazusa-ref `location/pages.ts`).
+// (`unlinkPage` in kazusa-ref `location/pages.ts:197-228`).
 func UnlinkPage(wikiDir string, workspaces []string, id, name string, aliases []string, cwd string) ([]string, error) {
 	wikis := make([]string, 0, len(workspaces)+1)
 	if wikiDir != "" {
@@ -329,8 +413,15 @@ func UnlinkPage(wikiDir string, workspaces []string, id, name string, aliases []
 			wikis = append(wikis, filepath.Join(ws, "wiki"))
 		}
 	}
+	names := normalizeLinkNames(name, aliases)
+	var inWorld map[string]bool
+	if wikiDir != "" {
+		inWorld = takenNames(markdownUnder(wikiDir), names)
+	} else {
+		inWorld = map[string]bool{}
+	}
 	seen := make(map[string]bool)
-	var changed []string
+	changed := make([]string, 0)
 	for _, wiki := range wikis {
 		files := markdownUnder(wiki)
 		hasSameID := false
@@ -343,8 +434,13 @@ func UnlinkPage(wikiDir string, workspaces []string, id, name string, aliases []
 		if hasSameID {
 			continue
 		}
+		here := inWorld
+		if wiki != wikiDir {
+			here = takenNames(files, names)
+		}
+		only := unlinkLostNames(names, inWorld, here)
 		edits, err := rewriteAllPages(files, cwd, func(s, _ string) string {
-			return WithoutLinks(s, id, name, aliases)
+			return WithoutLinks(s, id, name, only)
 		})
 		if err != nil {
 			return changed, err

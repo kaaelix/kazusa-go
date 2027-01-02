@@ -52,6 +52,8 @@ type RenderEntityInput struct {
 	World     *markdown.Page
 	Knowledge Knowledge
 	Signals   []RetrievalSignal
+	Score     float64
+	Matched   bool
 	Groups    []string
 	History   []markdown.HistoryLine
 	Reached   []string
@@ -686,7 +688,10 @@ func RenderRoster(pages []markdown.Page, limit int, worldName func(id string) st
 		}
 		return people[i].ID < people[j].ID
 	})
-	if limit > 0 && len(people) > limit {
+	if limit <= 0 {
+		return ""
+	}
+	if len(people) > limit {
 		people = people[:limit]
 	}
 	out := make([]string, len(people))

@@ -30,6 +30,20 @@ type RecallWeights struct {
 	Source       float64
 }
 
+// PartialRecallWeights mirrors `Partial<RecallWeights>` in kazusa-ref `messaging/episodes.ts:250,317`.
+type PartialRecallWeights struct {
+	Text         *float64
+	Context      *float64
+	Words        *float64
+	ContextWords *float64
+	Age          *float64
+	SameChat     *float64
+	Speaker      *float64
+	Open         *float64
+	Link         *float64
+	Source       *float64
+}
+
 func DefaultRecallWeights() RecallWeights {
 	return RecallWeights{
 		Text:         0.4,
@@ -51,7 +65,7 @@ func ChunkWords(lines []ChunkLine) map[string]struct{} {
 	for _, l := range lines {
 		var cur strings.Builder
 		for _, r := range strings.ToLower(l.Text) {
-			if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '\'' {
+			if unicode.IsLetter(r) || unicode.IsNumber(r) || r == '\'' {
 				cur.WriteRune(r)
 			} else if cur.Len() > 0 {
 				if len([]rune(cur.String())) >= ShortWordLen {

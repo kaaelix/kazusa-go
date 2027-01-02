@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
 
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
@@ -144,6 +145,17 @@ func pauseOf(medium messaging.ChatMedium) int64 {
 	return pauseMS
 }
 
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+		if n < 0 {
+			n = 0
+		}
+	}
+	return n
+}
+
 func stretchesOf(lines []Line) [][]Line {
 	type openBlock struct {
 		idx   int
@@ -152,17 +164,18 @@ func stretchesOf(lines []Line) [][]Line {
 	open := make(map[string]*openBlock)
 	var blocks [][]Line
 	for _, line := range lines {
+		lChars := utf16Len(line.Text)
 		ob, ok := open[line.ChatID]
 		if ok && len(blocks[ob.idx]) > 0 {
 			last := blocks[ob.idx][len(blocks[ob.idx])-1]
-			if line.At-last.At <= pauseOf(line.Medium) && ob.chars+len(line.Text) <= stretchChars {
+			if line.At-last.At <= pauseOf(line.Medium) && ob.chars+lChars <= stretchChars {
 				blocks[ob.idx] = append(blocks[ob.idx], line)
-				ob.chars += len(line.Text)
+				ob.chars += lChars
 				continue
 			}
 		}
 		blocks = append(blocks, []Line{line})
-		open[line.ChatID] = &openBlock{idx: len(blocks) - 1, chars: len(line.Text)}
+		open[line.ChatID] = &openBlock{idx: len(blocks) - 1, chars: lChars}
 	}
 	return blocks
 }
@@ -294,7 +307,16 @@ func BlocksOf(lines []Line) []Block {
 
 // TakenPartIn keeps in-person stretches and text stretches the character spoke in.
 func TakenPartIn(lines []Line) []Line {
-	kept := make(map[int64]bool)
+	// Track kept stretches by occurrence index (matching JS Set<Line> object identity)
+	// rather than l.Sequence, so duplicate sequence numbers never conflate distinct lines.
+	type lineKey struct {
+		seq   int64
+		chat  string
+		at    int64
+		own   bool
+		text  string
+	}
+	kept := make(map[lineKey]bool)
 	for _, st := range stretchesOf(lines) {
 		keep := st[0].Medium == messaging.ChatMediumInPerson
 		if !keep {
@@ -307,13 +329,13 @@ func TakenPartIn(lines []Line) []Line {
 		}
 		if keep {
 			for _, l := range st {
-				kept[l.Sequence] = true
+				kept[lineKey{seq: l.Sequence, chat: l.ChatID, at: l.At, own: l.Own, text: l.Text}] = true
 			}
 		}
 	}
 	var out []Line
 	for _, l := range lines {
-		if kept[l.Sequence] {
+		if kept[lineKey{seq: l.Sequence, chat: l.ChatID, at: l.At, own: l.Own, text: l.Text}] {
 			out = append(out, l)
 		}
 	}
@@ -415,8 +437,21 @@ func statesIn(text string) any {
 	return v
 }
 
+var (
+	rePlaceK = regexp.MustCompile(`\bK(\d+)`)
+	rePlaceP = regexp.MustCompile(`\bP(\d+)`)
+)
+
 func placeOf(text, mark string, most int) *int {
-	re := regexp.MustCompile(`\b` + mark + `(\d+)`)
+	var re *regexp.Regexp
+	switch mark {
+	case "K":
+		re = rePlaceK
+	case "P":
+		re = rePlaceP
+	default:
+		re = regexp.MustCompile(`\b` + regexp.QuoteMeta(mark) + `(\d+)`)
+	}
 	m := re.FindStringSubmatch(text)
 	if len(m) != 2 {
 		return nil
@@ -516,7 +551,11 @@ func AnswerIn(reply string, count AnswerCounts) (Answer, error) {
 		}
 		if pageVal, hasPage := one["PAGE"]; hasPage {
 			pg := placeOf(pageVal, "P", count.Pages)
-			name := bareS(rePageTagSuffix.ReplaceAllString(one["NAME"], ""))
+			rawName := one["NAME"]
+			if loc := rePageTagSuffix.FindStringIndex(rawName); loc != nil {
+				rawName = rawName[:loc[0]] + rawName[loc[1]:]
+			}
+			name := bareS(rawName)
 			if name == "" && pg == nil {
 				continue
 			}

@@ -148,6 +148,7 @@ type Frontmatter struct {
 	Renown       string       `yaml:"renown"`
 	KnownBy      []string     `yaml:"known_by"`
 	Relation     string       `yaml:"relation"`
+	Friends      *bool        `yaml:"friends"`
 	Learned      string       `yaml:"learned"`
 	PersonID     string       `yaml:"peer_id"`
 	Seen         string       `yaml:"seen"`
@@ -255,12 +256,14 @@ func ParsePage(raw string, relPath string) Page {
 	var fm Frontmatter
 	var problems []string
 	body := raw
+	var hasName, hasSummary bool
 
 	if m := openingRe.FindStringSubmatchIndex(raw); m != nil {
 		yamlText := raw[m[2]:m[3]]
 		body = raw[m[1]:]
-		parsedFM, fmProblems := parseFrontmatterYAML(yamlText, kind)
+		parsedFM, fmProblems, hn, hs := parseFrontmatterYAML(yamlText, kind)
 		fm = parsedFM
+		hasName, hasSummary = hn, hs
 		problems = append(problems, fmProblems...)
 	}
 
@@ -268,11 +271,11 @@ func ParsePage(raw string, relPath string) Page {
 	problems = append(problems, bodyProblems...)
 
 	name := fm.Name
-	if name == "" {
+	if !hasName {
 		name = title
-	}
-	if name == "" {
-		name = id
+		if name == "" {
+			name = id
+		}
 	}
 
 	// Filter unique aliases not equal to name.
@@ -287,7 +290,7 @@ func ParsePage(raw string, relPath string) Page {
 	}
 
 	summary := fm.Summary
-	if summary == "" {
+	if !hasSummary {
 		summary = FirstSentence(lead)
 	}
 
@@ -394,19 +397,20 @@ func ParsePage(raw string, relPath string) Page {
 	}
 }
 
-func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) {
+func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string, bool, bool) {
 	var fm Frontmatter
 	var problems []string
+	var hasName, hasSummary bool
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(yamlText), &doc); err != nil {
-		return fm, []string{fmt.Sprintf("front matter is not YAML: %v", err)}
+		return fm, []string{fmt.Sprintf("front matter is not YAML: %v", err)}, false, false
 	}
 	if doc.Kind == 0 || len(doc.Content) == 0 {
-		return fm, nil
+		return fm, nil, false, false
 	}
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode {
-		return fm, []string{"front matter: expected a YAML mapping"}
+		return fm, []string{"front matter: expected a YAML mapping"}, false, false
 	}
 
 	var issues []string
@@ -420,7 +424,7 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 		valNode := root.Content[i+1]
 		key := keyNode.Value
 
-		if numSet[key] && valNode.Kind == yaml.ScalarNode && valNode.Tag != "!!null" {
+		if numSet[key] {
 			problems = append(problems, fmt.Sprintf("`%s` is a number; use `relation` words", key))
 			continue
 		}
@@ -429,6 +433,7 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 		case "name":
 			if s, ok := scalarString(valNode); ok {
 				fm.Name = s
+				hasName = true
 			}
 		case "short_name":
 			if kind == "person" {
@@ -441,6 +446,7 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 		case "summary":
 			if s, ok := scalarString(valNode); ok {
 				fm.Summary = s
+				hasSummary = true
 			}
 		case "known":
 			refs, bad := parseGroupsNode(valNode, "known")
@@ -484,6 +490,11 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 			if s, ok := scalarString(valNode); ok {
 				fm.Relation = s
 			}
+		case "friends":
+			if valNode.Tag == "!!bool" {
+				b := strings.EqualFold(strings.TrimSpace(valNode.Value), "true")
+				fm.Friends = &b
+			}
 		case "learned":
 			if s, ok := scalarString(valNode); ok {
 				fm.Learned = s
@@ -508,12 +519,6 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 			var f float64
 			if err := valNode.Decode(&f); err == nil && f >= 0 && f <= 100 {
 				fm.Strength = &f
-			}
-		case "everyone":
-			if s, ok := scalarString(valNode); ok {
-				if lvl, ok := LevelOf(s); ok {
-					fm.Everyone = lvl
-				}
 			}
 		case "entry_minutes":
 			var f float64
@@ -540,11 +545,11 @@ func parseFrontmatterYAML(yamlText string, kind string) (Frontmatter, []string) 
 	if len(issues) > 0 {
 		problems = append([]string{"front matter: " + strings.Join(issues, "; ")}, problems...)
 	}
-	return fm, problems
+	return fm, problems, hasName, hasSummary
 }
 
 func scalarString(n *yaml.Node) (string, bool) {
-	if n == nil || n.Kind != yaml.ScalarNode || n.Tag == "!!null" {
+	if n == nil || n.Kind != yaml.ScalarNode || n.Tag == "!!null" || n.Tag == "!!bool" {
 		return "", false
 	}
 	return n.Value, true
@@ -580,16 +585,7 @@ func parseGroupsNode(n *yaml.Node, field string) ([]GroupRef, []string) {
 	case yaml.SequenceNode:
 		for _, item := range n.Content {
 			if item.Kind == yaml.MappingNode {
-				var gr GroupRef
-				if err := item.Decode(&gr); err == nil && strings.TrimSpace(gr.Ref) != "" {
-					if lvl, ok := LevelOf(string(gr.Level)); ok {
-						gr.Ref = strings.TrimSpace(gr.Ref)
-						gr.Level = lvl
-						out = append(out, gr)
-						continue
-					}
-				}
-				issues = append(issues, fmt.Sprintf("%s: invalid entry", field))
+				issues = append(issues, fmt.Sprintf("%s must be strings or a mapping", field))
 			} else if s, ok := scalarString(item); ok {
 				if ref := strings.TrimSpace(s); ref != "" {
 					out = append(out, GroupRef{Ref: ref, Level: LevelKnows})
@@ -656,7 +652,7 @@ func listItems(body string) []string {
 func sectionOf(title, body string) Section {
 	// Split on first blank line paragraph boundary.
 	normalized := strings.ReplaceAll(body, "\r\n", "\n")
-	parts := regexp.MustCompile(`\n\s*\n`).Split(normalized, -1)
+	parts := paragraphSep.Split(normalized, -1)
 	first := ""
 	if len(parts) > 0 {
 		first = parts[0]
@@ -756,8 +752,8 @@ func parseBodyFull(body string) (
 					})
 				} else {
 					snippet := strings.TrimSpace(line)
-					if len(snippet) > 80 {
-						snippet = snippet[:80]
+					if sr := []rune(snippet); len(sr) > 80 {
+						snippet = string(sr[:80])
 					}
 					problems = append(problems, "malformed note: "+snippet)
 				}
@@ -784,8 +780,8 @@ func parseBodyFull(body string) (
 					})
 				} else {
 					snippet := strings.TrimSpace(line)
-					if len(snippet) > 80 {
-						snippet = snippet[:80]
+					if sr := []rune(snippet); len(sr) > 80 {
+						snippet = string(sr[:80])
 					}
 					problems = append(problems, "malformed history: "+snippet)
 				}
@@ -807,7 +803,8 @@ func FirstSentence(text string) string {
 		return ""
 	}
 	runes := []rune(flat)
-	for i, r := range runes {
+	for i := 1; i < len(runes); i++ {
+		r := runes[i]
 		if (r == '.' || r == '!' || r == '?' || r == '。' || r == '！' || r == '？') &&
 			(i+1 == len(runes) || runes[i+1] == ' ' || runes[i+1] == '\t' || runes[i+1] == '\n') {
 			return string(runes[:i+1])

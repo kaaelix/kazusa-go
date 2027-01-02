@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -114,8 +115,8 @@ func parseLibraryVoice(raw map[string]any) VoiceOption {
 		descParts = append(descParts, d)
 	}
 	desc := strings.Join(descParts, ". ")
-	if len(desc) > 300 {
-		desc = desc[:300]
+	if dr := []rune(desc); len(dr) > 300 {
+		desc = string(dr[:300])
 	}
 	lang := str(raw, "language")
 	if lang == "" {
@@ -235,15 +236,19 @@ func WaveSeconds(data []byte) float64 {
 	offset := 12
 	for offset+8 <= len(data) {
 		id := string(data[offset : offset+4])
-		size := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+		sizeU := binary.LittleEndian.Uint32(data[offset+4 : offset+8])
 		if id == "data" {
-			avail := len(data) - offset - 8
-			if size < avail {
-				avail = size
+			avail := uint64(len(data) - offset - 8)
+			if uint64(sizeU) < avail {
+				avail = uint64(sizeU)
 			}
 			return float64(avail) / float64(rate)
 		}
-		offset += 8 + size + (size % 2)
+		step := uint64(8) + uint64(sizeU) + uint64(sizeU%2)
+		if uint64(offset)+step > uint64(len(data)) {
+			break
+		}
+		offset += int(step)
 	}
 	return 0
 }
@@ -288,7 +293,7 @@ func ReadVoiceProfile(ws string) (VoiceFile, string) {
 	}
 	ver := ""
 	if fi, err := os.Stat(voiceRefPath(ws)); err == nil {
-		ver = strings.ReplaceAll(time.UnixMilli(fi.ModTime().UnixMilli()).Format("20060102150405.000"), ".", "")
+		ver = strconv.FormatInt(fi.ModTime().UnixMilli(), 36)
 	}
 	return vf, ver
 }
@@ -511,7 +516,7 @@ func ReadSpeechCpp(ctx context.Context, addr, key string, client *http.Client) (
 		return out, nil
 	}
 	if own, err := fetchJSON(base + "/speech/models"); err == nil {
-		var cats []CatalogModel
+		cats := make([]CatalogModel, 0)
 		if cat, ok := own["catalog"].(map[string]any); ok {
 			if ms, ok := cat["models"].([]any); ok {
 				for _, r := range ms {
@@ -535,7 +540,7 @@ func ReadSpeechCpp(ctx context.Context, addr, key string, client *http.Client) (
 						continue
 					}
 					clone, _ := m["voice_files"].(bool)
-					var langs []string
+					langs := make([]string, 0)
 					if ls, ok := m["languages"].([]any); ok {
 						for _, lv := range ls {
 							if s, ok := lv.(string); ok && s != "" {
@@ -612,6 +617,7 @@ func LoadSpeechCppModel(ctx context.Context, addr, name, key string, client *htt
 		return fmt.Errorf("speech.cpp couldn't load %s (%d): %s", name, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	sc := bufio.NewScanner(io.LimitReader(resp.Body, 4<<20))
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	var dataLines []string
 	flush := func() (done bool, ferr error) {
 		if len(dataLines) == 0 {

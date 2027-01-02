@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -12,6 +13,53 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/models"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 )
+
+func providerEnvAPIKey(prov string) string {
+	norm := strings.ToUpper(strings.ReplaceAll(prov, "-", "_"))
+	if v := strings.TrimSpace(os.Getenv(norm + "_API_KEY")); v != "" {
+		return v
+	}
+	switch prov {
+	case "google":
+		return strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
+	case "huggingface":
+		if v := strings.TrimSpace(os.Getenv("HF_TOKEN")); v != "" {
+			return v
+		}
+		return strings.TrimSpace(os.Getenv("HUGGINGFACE_HUB_TOKEN"))
+	case "lmstudio":
+		return strings.TrimSpace(os.Getenv("LM_API_TOKEN"))
+	case "moonshot":
+		return strings.TrimSpace(os.Getenv("KIMI_API_KEY"))
+	case "qwen":
+		if v := strings.TrimSpace(os.Getenv("MODELSTUDIO_API_KEY")); v != "" {
+			return v
+		}
+		return strings.TrimSpace(os.Getenv("DASHSCOPE_API_KEY"))
+	case "elevenlabs":
+		return strings.TrimSpace(os.Getenv("XI_API_KEY"))
+	case "zai":
+		return strings.TrimSpace(os.Getenv("Z_AI_API_KEY"))
+	case "volcengine":
+		return strings.TrimSpace(os.Getenv("VOLCANO_ENGINE_API_KEY"))
+	case "opencode-go":
+		if v := strings.TrimSpace(os.Getenv("OPENCODE_API_KEY")); v != "" {
+			return v
+		}
+		return strings.TrimSpace(os.Getenv("OPENCODE_ZEN_API_KEY"))
+	}
+	return ""
+}
+
+func (s *Server) isConsoleAgentID(agentID string) bool {
+	if agentID == "" {
+		return false
+	}
+	if sys := s.loadWorldMeta().SystemAgent; sys != "" && agentID == sys {
+		return true
+	}
+	return agentID == s.consoleIDs().Agent
+}
 
 // isProviderConfigured mirrors `providerKeyConfigured` in `providers/keys.ts` + local addresses.
 func (s *Server) isProviderConfigured(prov string) bool {
@@ -30,10 +78,7 @@ func (s *Server) isProviderConfigured(prov string) bool {
 			return true
 		}
 	}
-	if os.Getenv(strings.ToUpper(prov)+"_API_KEY") != "" {
-		return true
-	}
-	return false
+	return providerEnvAPIKey(prov) != ""
 }
 
 // ensureStartingModels computes & persists `model_starting` and `model_starting_console`
@@ -78,7 +123,11 @@ func (s *Server) ensureStartingModels(ctx context.Context) (string, string) {
 		}
 		spec := providers.BuiltinCatalog[id]
 		if spec.DefaultModel != "" {
-			addCand(id, spec.DefaultModel, spec.DefaultModel)
+			mdlID := spec.DefaultModel
+			if strings.HasPrefix(mdlID, id+"/") {
+				mdlID = strings.TrimPrefix(mdlID, id+"/")
+			}
+			addCand(id, mdlID, mdlID)
 		}
 	}
 	var customProvs []providers.CustomProvider
@@ -116,21 +165,21 @@ func (s *Server) ensureStartingModels(ctx context.Context) (string, string) {
 }
 
 // resolveCharacterModel mirrors `model(agentId)` + `ensureInOwnCatalog` in `models/register.ts:79-195`.
-func (s *Server) resolveCharacterModel(ctx context.Context, agentID string) (provider, model string) {
+func (s *Server) resolveCharacterModel(ctx context.Context, agentID string) (provider, model string, err error) {
 	if s.store == nil {
-		return "", ""
+		return "", "", nil
 	}
 	selStore := s.selectionStore()
 	override := strings.TrimSpace(selStore.Overrides(agentID).Model)
 	if override != "" {
 		if p, m, ok := models.SplitModelRef(override); ok && s.isProviderConfigured(p) {
 			s.ensureModelInOwnCatalog(ctx, agentID, override)
-			return p, m
+			return p, m, nil
 		}
 	}
 
 	worldStarting, consoleStarting := s.ensureStartingModels(ctx)
-	isConsole := agentID != "" && agentID == s.loadWorldMeta().SystemAgent
+	isConsole := s.isConsoleAgentID(agentID)
 	fallback := ""
 	if isConsole && consoleStarting != "" {
 		fallback = consoleStarting
@@ -145,21 +194,21 @@ func (s *Server) resolveCharacterModel(ctx context.Context, agentID string) (pro
 		if p, m, ok := models.SplitModelRef(fallback); ok && s.isProviderConfigured(p) {
 			log.Printf("[kazusa] Character %q model override %q has no configured key; falling back to world model %q", agentID, override, fallback)
 			s.ensureModelInOwnCatalog(ctx, agentID, fallback)
-			return p, m
+			return p, m, nil
 		}
-		if p, m, ok := models.SplitModelRef(override); ok {
-			return p, m
-		}
-		return "", override
+		return "", "", fmt.Errorf("No API key configured for %s's model (%s), and world model (%s) is also unreachable.", agentID, override, fallback)
 	}
 	if fallback == "" {
-		return "", ""
+		return "", "", nil
 	}
 	if p, m, ok := models.SplitModelRef(fallback); ok {
+		if !s.isProviderConfigured(p) {
+			return "", "", fmt.Errorf("No API key configured for world model (%s) for %s.", fallback, agentID)
+		}
 		s.ensureModelInOwnCatalog(ctx, agentID, fallback)
-		return p, m
+		return p, m, nil
 	}
-	return "", fallback
+	return "", fallback, nil
 }
 
 func (s *Server) ensureModelInOwnCatalog(ctx context.Context, agentID, modelRef string) {
@@ -172,7 +221,7 @@ func (s *Server) ensureModelInOwnCatalog(ctx context.Context, agentID, modelRef 
 			entries = append(entries, models.CatalogEntry{Provider: s.cfg.DefaultProv, ID: s.cfg.DefaultModel})
 		}
 		for id, spec := range providers.BuiltinCatalog {
-			if spec.DefaultModel != "" {
+			if spec.DefaultModel != "" && s.isProviderConfigured(id) {
 				entries = append(entries, models.CatalogEntry{Provider: id, ID: spec.DefaultModel})
 			}
 		}
@@ -193,6 +242,9 @@ func (s *Server) ensureModelInOwnCatalog(ctx context.Context, agentID, modelRef 
 				rctx, cancel := context.WithTimeout(lctx, 2*time.Second)
 				res := providers.LookUp(rctx, bURL, key, client)
 				cancel()
+				if res.Problem != "" {
+					return entries, fmt.Errorf("%s", res.Problem)
+				}
 				for _, m := range res.Models {
 					entries = append(entries, models.CatalogEntry{Provider: p, ID: m.ID})
 				}
@@ -200,5 +252,7 @@ func (s *Server) ensureModelInOwnCatalog(ctx context.Context, agentID, modelRef 
 		}
 		return entries, nil
 	}
-	_ = s.ownCatalogTracker().EnsureInOwnCatalog(ctx, agentID, modelRef, loader)
+	if err := s.ownCatalogTracker().EnsureInOwnCatalog(ctx, agentID, modelRef, loader); err != nil {
+		log.Printf("[kazusa] Own catalog refresh for %s (%s): %v", agentID, modelRef, err)
+	}
 }

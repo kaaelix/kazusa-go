@@ -33,9 +33,9 @@ func SilenceOf(m ChatMedium) int64 {
 	return EpisodeSilenceTextMS
 }
 
-// LineCost estimates tokens for `[sender HH:mm] text`.
+// LineCost estimates tokens for `[sender HH:mm] text` using UTF-16 code units (`chunks.ts:39-42`).
 func LineCost(sender, text string) int {
-	return int(math.Ceil(float64(len(sender)+len(text)+9) / 4.0))
+	return int(math.Ceil(float64(utf16Len(sender)+utf16Len(text)+9) / 4.0))
 }
 
 // FormatChunkLine formats one line inside a chunk's text.
@@ -44,6 +44,7 @@ func FormatChunkLine(senderName, text string) string {
 }
 
 type ChunkLine struct {
+	ID         string
 	Sequence   int64
 	Timestamp  int64
 	Sender     string
@@ -88,7 +89,7 @@ func TailOf(lines []ChunkLine, afterSeq, nowMS int64, shape TailShape) []ChunkLi
 			wanted = append(wanted, l)
 		}
 	}
-	var rev []ChunkLine
+	rev := make([]ChunkLine, 0)
 	tokens := 0
 	for i := len(wanted) - 1; i >= 0; i-- {
 		tokens += LineCost(wanted[i].Sender, wanted[i].Text)

@@ -56,15 +56,6 @@ func markdownFilesInDir(dir string) []string {
 func LoadWorld(wikiDir string, backdrops map[string]bool) (*WorldFull, error) {
 	var backdropsKey string
 	var backdropsDir string
-	if backdrops == nil {
-		backdropsDir = scene.BackdropsBeside(wikiDir)
-		lib := scene.ReadBackdrops(backdropsDir)
-		backdropsKey = lib.Key
-		backdrops = make(map[string]bool, len(lib.Sets))
-		for name := range lib.Sets {
-			backdrops[name] = true
-		}
-	}
 	var problems []MapProblem
 	files := map[string]string{}
 	var places []Place
@@ -80,19 +71,22 @@ func LoadWorld(wikiDir string, backdrops map[string]bool) (*WorldFull, error) {
 			names[strings.TrimSuffix(file, ".md")] = nm[1]
 		}
 	}
-	read := func(dir, file string) string {
+	read := func(dir, file string) (string, error) {
 		raw, err := os.ReadFile(filepath.Join(dir, file))
 		if err != nil {
-			return ""
+			return "", err
 		}
 		text := string(raw)
 		hasher.Write([]byte(dir + "/" + file + "\x00" + text + "\x00"))
-		return text
+		return text, nil
 	}
 
 	for _, dir := range wikilayout.PlaceDirs(wikiDir) {
 		for _, file := range markdownFilesInDir(dir) {
-			text := read(dir, file)
+			text, rErr := read(dir, file)
+			if rErr != nil {
+				return nil, fmt.Errorf("read place file %s: %w", filepath.Join(dir, file), rErr)
+			}
 			nameIn(file, text)
 			if !wikilayout.HasPlace(text) {
 				continue
@@ -120,38 +114,48 @@ func LoadWorld(wikiDir string, backdrops map[string]bool) (*WorldFull, error) {
 		return nil, nil
 	}
 
-	if backdropsDir != "" {
-		hasher.Write([]byte(backdropsDir + "\x00" + backdropsKey + "\x00"))
+	backdropsDir = scene.BackdropsBeside(wikiDir)
+	lib := scene.ReadBackdrops(backdropsDir)
+	backdropsKey = lib.Key
+	if backdrops == nil {
+		backdrops = make(map[string]bool, len(lib.Sets))
+		for name := range lib.Sets {
+			backdrops[name] = true
+		}
 	}
+	hasher.Write([]byte(backdropsDir + "\x00" + backdropsKey + "\x00"))
 	built := BuildMap(places, backdrops)
 	problems = append(problems, built.Problems...)
 	homes := map[string]string{}
 	castDir := wikilayout.CharactersDir(wikiDir)
 	for _, file := range markdownFilesInDir(castDir) {
-		text := read(castDir, file)
+		text, rErr := read(castDir, file)
+		if rErr != nil {
+			return nil, fmt.Errorf("read character file %s: %w", filepath.Join(castDir, file), rErr)
+		}
 		nameIn(file, text)
 		m := reOpeningFM.FindStringSubmatch(text)
 		if len(m) < 2 {
 			continue
 		}
 		var fm struct {
-			CharacterID string `yaml:"character_id"`
-			Home        string `yaml:"home"`
+			CharacterID *string `yaml:"character_id"`
+			Home        *string `yaml:"home"`
 		}
-		if err := yaml.Unmarshal([]byte(m[1]), &fm); err != nil || fm.Home == "" {
+		if err := yaml.Unmarshal([]byte(m[1]), &fm); err != nil || fm.Home == nil {
 			continue
 		}
-		id := fm.CharacterID
-		if id == "" {
-			id = strings.TrimSuffix(file, ".md")
+		id := strings.TrimSuffix(file, ".md")
+		if fm.CharacterID != nil {
+			id = *fm.CharacterID
 		}
-		if _, ok := built.Places[fm.Home]; !ok {
+		if _, ok := built.Places[*fm.Home]; !ok {
 			problems = append(problems, MapProblem{
-				Message: fmt.Sprintf("%s's home %s isn't on the map, so they have none for now", id, fm.Home),
+				Message: fmt.Sprintf("%s's home %s isn't on the map, so they have none for now", id, *fm.Home),
 			})
 			continue
 		}
-		homes[id] = fm.Home
+		homes[id] = *fm.Home
 	}
 	for id, p := range built.Places {
 		names[id] = p.Name
@@ -171,7 +175,7 @@ func LoadWorld(wikiDir string, backdrops map[string]bool) (*WorldFull, error) {
 // RenamesBetween detects place ids renamed between two world snapshots.
 func RenamesBetween(before, after *WorldFull, pending map[string]string) map[string]string {
 	renames := map[string]string{}
-	if before == nil || after == nil {
+	if before == nil || after == nil || before.Map == nil || after.Map == nil {
 		return renames
 	}
 	gone := func(id string) bool { _, ok := after.Map.Places[id]; return !ok }
@@ -207,7 +211,7 @@ func LintMap(wikiDir string) []LintFinding {
 		return []LintFinding{{Level: "error", Page: "world/map", Message: err.Error()}}
 	}
 	if w == nil {
-		return nil
+		return []LintFinding{}
 	}
 	out := make([]LintFinding, len(w.Problems))
 	for i, p := range w.Problems {
@@ -235,15 +239,19 @@ type WorldHandlers struct {
 
 // SharedWorld mirrors `sharedWorld` in kazusa-ref `location/world.ts`.
 type SharedWorld struct {
-	mu         sync.Mutex
-	wikiDir    string
-	world      *WorldFull
-	handlers   WorldHandlers
-	pending    map[string]string
-	logged     string
-	lastStatFP string
-	stopCh     chan struct{}
-	closed     bool
+	mu          sync.Mutex
+	reloadMu    sync.Mutex
+	wg          sync.WaitGroup
+	wikiDir     string
+	world       *WorldFull
+	handlers    WorldHandlers
+	pending     map[string]string
+	logged      string
+	lastErr     string
+	lastStatFP  string
+	initialized bool
+	stopCh      chan struct{}
+	closed      bool
 }
 
 // worldStatFingerprint computes a fast metadata-only (mtime + size) fingerprint of
@@ -309,7 +317,9 @@ func OpenSharedWorld(wikiDir string, handlers WorldHandlers, pollInterval time.D
 	}
 	sw.Reload()
 	if pollInterval > 0 {
+		sw.wg.Add(1)
 		go func() {
+			defer sw.wg.Done()
 			t := time.NewTicker(pollInterval)
 			defer t.Stop()
 			for {
@@ -329,7 +339,7 @@ func OpenSharedWorld(wikiDir string, handlers WorldHandlers, pollInterval time.D
 func (sw *SharedWorld) pollReload() {
 	fp := worldStatFingerprint(sw.wikiDir)
 	sw.mu.Lock()
-	unchanged := sw.world != nil && fp == sw.lastStatFP
+	unchanged := sw.initialized && fp == sw.lastStatFP
 	sw.mu.Unlock()
 	if unchanged {
 		return
@@ -337,14 +347,15 @@ func (sw *SharedWorld) pollReload() {
 	sw.reloadWithFP(fp)
 }
 
-// Close stops background polling.
+// Close stops background polling and waits for any in-flight poll to exit.
 func (sw *SharedWorld) Close() {
 	sw.mu.Lock()
-	defer sw.mu.Unlock()
 	if !sw.closed {
 		sw.closed = true
 		close(sw.stopCh)
 	}
+	sw.mu.Unlock()
+	sw.wg.Wait()
 }
 
 // Current returns the currently loaded world snapshot.
@@ -374,6 +385,8 @@ func (sw *SharedWorld) Reload() {
 }
 
 func (sw *SharedWorld) reloadWithFP(statFP string) {
+	sw.reloadMu.Lock()
+	defer sw.reloadMu.Unlock()
 	sw.mu.Lock()
 	before := sw.world
 	handlers := sw.handlers
@@ -381,7 +394,14 @@ func (sw *SharedWorld) reloadWithFP(statFP string) {
 
 	after, err := LoadWorld(sw.wikiDir, nil)
 	if err != nil {
-		if handlers.Warn != nil {
+		msg := err.Error()
+		sw.mu.Lock()
+		shouldWarn := msg != sw.lastErr
+		sw.lastErr = msg
+		sw.lastStatFP = statFP
+		sw.initialized = true
+		sw.mu.Unlock()
+		if shouldWarn && handlers.Warn != nil {
 			handlers.Warn(fmt.Sprintf("Location: keeping the current map, the new one doesn't load: %v", err))
 		}
 		return
@@ -402,6 +422,8 @@ func (sw *SharedWorld) reloadWithFP(statFP string) {
 	sw.mu.Lock()
 	sw.world = after
 	sw.lastStatFP = statFP
+	sw.initialized = true
+	sw.lastErr = ""
 	shouldWarn := joined != "" && joined != sw.logged
 	sw.logged = joined
 	renames := RenamesBetween(before, after, sw.pending)

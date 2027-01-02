@@ -90,7 +90,7 @@ func MergeTiers[R any, K comparable](tiers []WeightedRows[R], key func(R) K, sco
 	for i, id := range order {
 		out[i] = *merged[id]
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].Score > out[j].Score
 	})
 	return out

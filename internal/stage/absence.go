@@ -34,6 +34,10 @@ func NewAbsence(left func(person string), away time.Duration) *Absence {
 func (a *Absence) Expect(person string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.expectLocked(person)
+}
+
+func (a *Absence) expectLocked(person string) {
 	if a.open[person] > 0 {
 		return
 	}
@@ -75,8 +79,8 @@ func (a *Absence) Here(person string) func() {
 			a.mu.Lock()
 			if a.open[person] <= 1 {
 				delete(a.open, person)
+				a.expectLocked(person)
 				a.mu.Unlock()
-				a.Expect(person)
 				return
 			}
 			a.open[person]--

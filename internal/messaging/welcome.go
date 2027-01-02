@@ -1,6 +1,9 @@
 package messaging
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // SendWelcomeOnce mirrors `sendWelcome` in kazusa-ref `messaging/welcome.ts`:
 // only sends if the user has no chats anywhere in the message DB yet.
@@ -15,8 +18,23 @@ func SendWelcomeOnce(db *MessageDB, agentID, agentName, userID string, messages 
 	if len(chats) > 0 {
 		return false, nil
 	}
-	chatID := ConversationID("direct", []string{agentID, userID})
-	for i, text := range messages {
+	var cleaned []string
+	for _, m := range messages {
+		if t := strings.TrimSpace(m); t != "" {
+			cleaned = append(cleaned, t)
+			if len(cleaned) >= 9 {
+				break
+			}
+		}
+	}
+	if len(cleaned) == 0 {
+		return false, nil
+	}
+	chatID, err := CanonicalConversationID(agentID, "agent:"+agentID+":chat:direct:"+userID)
+	if err != nil {
+		chatID = ConversationID("direct", []string{agentID, userID})
+	}
+	for i, text := range cleaned {
 		_, err := db.Append(StoredMessage{
 			ID:         fmt.Sprintf("welcome:%d", i),
 			ChatID:     chatID,

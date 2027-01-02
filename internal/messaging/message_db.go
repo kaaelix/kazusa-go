@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS chunks (
 	medium TEXT NOT NULL,
 	place TEXT NOT NULL DEFAULT '',
 	closed TEXT NOT NULL DEFAULT '',
+	closed_seq INTEGER NOT NULL DEFAULT 0,
 	ids TEXT NOT NULL DEFAULT '[]',
 	audience TEXT NOT NULL DEFAULT '[]',
 	text TEXT NOT NULL DEFAULT ''
@@ -223,12 +224,17 @@ func (m *MessageDB) Append(msg StoredMessage) (int64, error) {
 		msg.SenderName = msg.Sender
 	}
 	audJSON, _ := json.Marshal(msg.Audience)
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db == nil {
 		return 0, sql.ErrConnDone
 	}
-	res, err := m.db.Exec(
+	tx, err := m.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(
 		`INSERT INTO messages (id, chat_id, sender, sender_name, text, msg_type, sim_time, created_at, audience, place)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, msg.ChatID, msg.Sender, msg.SenderName, msg.Text, msg.Type, msg.Timestamp, msg.CreatedAt, string(audJSON), msg.Place,
@@ -236,27 +242,35 @@ func (m *MessageDB) Append(msg StoredMessage) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	seq, _ := res.LastInsertId()
+	seq, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
 	msg.Sequence = seq
-	_ = m.updateChunk(msg)
+	if err := m.updateChunkTx(tx, msg); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
 	return seq, nil
 }
 
-func (m *MessageDB) updateChunk(msg StoredMessage) error {
+func (m *MessageDB) updateChunkTx(tx *sql.Tx, msg StoredMessage) error {
 	med := MediumOf(msg.ChatID)
 	silence := SilenceOf(med)
 	lineText := msg.SenderName + ": " + msg.Text
 
 	var open Chunk
 	var idsRaw, audRaw string
-	err := m.db.QueryRow(
+	err := tx.QueryRow(
 		`SELECT n, chat_id, first_seq, last_seq, first_at, last_at, lines, medium, place, closed, ids, audience, text
 		 FROM chunks WHERE chat_id = ? AND closed = '' ORDER BY n DESC LIMIT 1`,
 		msg.ChatID,
 	).Scan(&open.N, &open.ChatID, &open.FirstSequence, &open.LastSequence, &open.FirstAt, &open.LastAt, &open.Lines, &open.Medium, &open.Place, &open.Closed, &idsRaw, &audRaw, &open.Text)
 
 	if err == sql.ErrNoRows {
-		return m.insertChunk(msg.ChatID, msg.Sequence, msg.Sequence, msg.Timestamp, msg.Timestamp, 1, string(med), msg.Place, []string{msg.ID}, msg.Audience, lineText)
+		return m.insertChunkTx(tx, msg.ChatID, msg.Sequence, msg.Sequence, msg.Timestamp, msg.Timestamp, 1, string(med), msg.Place, []string{msg.ID}, msg.Audience, lineText)
 	}
 	if err != nil {
 		return err
@@ -264,20 +278,24 @@ func (m *MessageDB) updateChunk(msg StoredMessage) error {
 	_ = json.Unmarshal([]byte(idsRaw), &open.IDs)
 	_ = json.Unmarshal([]byte(audRaw), &open.Audience)
 
-	// Close on silence -> new chunk shares NO overlap lines.
-	if msg.Timestamp-open.LastAt >= silence {
-		_, _ = m.db.Exec(`UPDATE chunks SET closed = 'silence' WHERE n = ?`, open.N)
-		return m.insertChunk(msg.ChatID, msg.Sequence, msg.Sequence, msg.Timestamp, msg.Timestamp, 1, string(med), msg.Place, []string{msg.ID}, msg.Audience, lineText)
+	// Close on silence strictly (`message-database.ts:1346-1357`) -> new chunk shares NO overlap lines.
+	if msg.Timestamp-open.LastAt > silence {
+		if _, err := tx.Exec(`UPDATE chunks SET closed = 'silence', closed_seq = (SELECT COALESCE(MAX(closed_seq), 0) + 1 FROM chunks) WHERE n = ?`, open.N); err != nil {
+			return err
+		}
+		return m.insertChunkTx(tx, msg.ChatID, msg.Sequence, msg.Sequence, msg.Timestamp, msg.Timestamp, 1, string(med), msg.Place, []string{msg.ID}, msg.Audience, lineText)
 	}
 
 	nextText := open.Text + "\n" + lineText
 	nextIDs := append(open.IDs, msg.ID)
 	nextAud := mergeStrings(open.Audience, msg.Audience)
-	estTokens := (len(nextText) + 3) / 4
+	estTokens := LineCost("", nextText)
 
-	// Close on size cap -> next chunk carries ChunkOverlap (3) lines from the end.
+	// Close on size cap -> next chunk carries up to ChunkOverlap lines from the end.
 	if estTokens > EpisodeTokens && open.Lines >= ChunkOverlap {
-		_, _ = m.db.Exec(`UPDATE chunks SET closed = 'size' WHERE n = ?`, open.N)
+		if _, err := tx.Exec(`UPDATE chunks SET closed = 'size', closed_seq = (SELECT COALESCE(MAX(closed_seq), 0) + 1 FROM chunks) WHERE n = ?`, open.N); err != nil {
+			return err
+		}
 		lines := strings.Split(open.Text, "\n")
 		keepFrom := len(lines) - (ChunkOverlap - 1)
 		if keepFrom < 0 {
@@ -289,24 +307,24 @@ func (m *MessageDB) updateChunk(msg StoredMessage) error {
 			idFrom = 0
 		}
 		overlapIDs := append(append([]string(nil), open.IDs[idFrom:]...), msg.ID)
-		return m.insertChunk(msg.ChatID, open.LastSequence, msg.Sequence, open.LastAt, msg.Timestamp, len(overlapIDs), string(med), msg.Place, overlapIDs, nextAud, overlapText)
+		return m.insertChunkTx(tx, msg.ChatID, open.LastSequence, msg.Sequence, open.LastAt, msg.Timestamp, len(overlapIDs), string(med), msg.Place, overlapIDs, nextAud, overlapText)
 	}
 
 	idsOut, _ := json.Marshal(nextIDs)
 	audOut, _ := json.Marshal(nextAud)
-	_, err = m.db.Exec(
-		`UPDATE chunks SET last_seq = ?, last_at = ?, lines = ?, ids = ?, audience = ?, text = ? WHERE n = ?`,
-		msg.Sequence, msg.Timestamp, open.Lines+1, string(idsOut), string(audOut), nextText, open.N,
+	_, err = tx.Exec(
+		`UPDATE chunks SET last_seq = ?, last_at = ?, lines = ?, place = CASE WHEN place = '' THEN ? ELSE place END, ids = ?, audience = ?, text = ? WHERE n = ?`,
+		msg.Sequence, msg.Timestamp, open.Lines+1, msg.Place, string(idsOut), string(audOut), nextText, open.N,
 	)
 	return err
 }
 
-func (m *MessageDB) insertChunk(chatID string, firstSeq, lastSeq, firstAt, lastAt int64, lines int, medium, place string, ids, audience []string, text string) error {
+func (m *MessageDB) insertChunkTx(tx *sql.Tx, chatID string, firstSeq, lastSeq, firstAt, lastAt int64, lines int, medium, place string, ids, audience []string, text string) error {
 	idsJSON, _ := json.Marshal(ids)
 	audJSON, _ := json.Marshal(audience)
-	_, err := m.db.Exec(
-		`INSERT INTO chunks (chat_id, first_seq, last_seq, first_at, last_at, lines, medium, place, closed, ids, audience, text)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+	_, err := tx.Exec(
+		`INSERT INTO chunks (chat_id, first_seq, last_seq, first_at, last_at, lines, medium, place, closed, closed_seq, ids, audience, text)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, ?, ?, ?)`,
 		chatID, firstSeq, lastSeq, firstAt, lastAt, lines, medium, place, string(idsJSON), string(audJSON), text,
 	)
 	return err
@@ -322,7 +340,7 @@ func (m *MessageDB) LastClosed(chatID string) (*Chunk, error) {
 	var idsRaw, audRaw string
 	err := m.db.QueryRow(
 		`SELECT n, chat_id, first_seq, last_seq, first_at, last_at, lines, medium, place, closed, ids, audience, text
-		 FROM chunks WHERE chat_id = ? AND closed != '' ORDER BY n DESC LIMIT 1`,
+		 FROM chunks WHERE chat_id = ? AND closed != '' ORDER BY last_seq DESC, n DESC LIMIT 1`,
 		chatID,
 	).Scan(&c.N, &c.ChatID, &c.FirstSequence, &c.LastSequence, &c.FirstAt, &c.LastAt, &c.Lines, &c.Medium, &c.Place, &c.Closed, &idsRaw, &audRaw, &c.Text)
 	if err == sql.ErrNoRows {
@@ -393,7 +411,11 @@ func (m *MessageDB) SearchChunks(query, readerID string, limit int) ([]FoundChun
 	if m.db == nil {
 		return nil, sql.ErrConnDone
 	}
-	cleanQ := `"` + strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`) + `"`
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return []FoundChunk{}, nil
+	}
+	cleanQ := `"` + strings.ReplaceAll(trimmed, `"`, `""`) + `"`
 	rows, err := m.db.Query(
 		`SELECT c.n, c.chat_id, c.first_seq, c.last_seq, c.first_at, c.last_at, c.lines, c.medium, c.place, c.closed, c.ids, c.audience, c.text, -bm25(chunks_fts) AS score
 		 FROM chunks_fts

@@ -164,14 +164,14 @@ func RegisterBrainTraceHTTP(mux *http.ServeMux, deps BrainTraceHTTPDeps) {
 			owner := deps.IsViewerOwner != nil && deps.IsViewerOwner(r)
 			if !owner {
 				httphelper.SendJSON(w, http.StatusForbidden, map[string]string{
-					"error": "Only the owner can view the system agent's trace.",
+					"error": "Only the owner can read the system agent's thoughts and memory.",
 				})
 				return
 			}
 		}
 		limit := DefaultTraceTurns
 		if raw := q.Get("limit"); raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n, err := strconv.Atoi(raw); err == nil && n != 0 {
 				limit = n
 			}
 		}

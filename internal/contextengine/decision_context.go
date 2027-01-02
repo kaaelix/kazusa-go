@@ -83,6 +83,7 @@ type DecisionContextRequest struct {
 	RecentChannelContext []string
 	PersonalWiki         []string
 	PendingQueue         []string
+	StructuredPending    []map[string]any
 	IncomingBundle       []string
 	StructuredIncoming   []map[string]any
 	CurrentActivity      map[string]any
@@ -113,14 +114,46 @@ func AssembleDecisionContext(req DecisionContextRequest) (map[string]any, error)
 		}
 	}
 	hist := append([]string(nil), req.RecentChannelContext...)
-	pending := append([]string(nil), req.PendingQueue...)
+	var pending any = append([]string(nil), req.PendingQueue...)
+	pendingLen := len(req.PendingQueue)
+	if len(req.StructuredPending) > 0 {
+		sp := append([]map[string]any(nil), req.StructuredPending...)
+		pending = sp
+		pendingLen = len(sp)
+	}
+	if pendingLen == 0 {
+		pending = []map[string]any{}
+	}
 	var curAttn any
 	if req.BrainStatus == "busy_thinking" {
-		curAttn = TruncateText(req.CurrentAttention, minInt(cfg.DecisionBrainMaxTokens, budget/8))
+		attn := req.CurrentAttention
+		if attn == "" {
+			attn = "Current input unavailable"
+		}
+		curAttn = TruncateText(attn, minInt(cfg.DecisionBrainMaxTokens, budget/8))
 	}
 	var incoming any = req.IncomingBundle
 	if len(req.StructuredIncoming) > 0 {
 		incoming = req.StructuredIncoming
+	}
+	if incoming == nil {
+		incoming = []map[string]any{}
+	}
+	var curSpeech any
+	if req.CurrentSpeech != nil {
+		curSpeech = req.CurrentSpeech
+	}
+	var curAct any
+	if req.CurrentActivity != nil {
+		curAct = req.CurrentActivity
+	}
+	convs := req.Conversations
+	if convs == nil {
+		convs = []map[string]any{}
+	}
+	var speech any
+	if req.Speech != nil {
+		speech = req.Speech
 	}
 	result := map[string]any{
 		"character": map[string]any{
@@ -130,33 +163,23 @@ func AssembleDecisionContext(req DecisionContextRequest) (map[string]any, error)
 			"memory":   TruncateText(req.Files.Memory, minInt(cfg.DecisionMemoryMaxTokens, budget/6)),
 		},
 		"simulationTime":       FormatSimTime(req.SimTimeMS),
+		"currentActivity":      curAct,
 		"brainStatus":          req.BrainStatus,
+		"queuedReview":         req.QueuedReview,
 		"currentAttention":     curAttn,
+		"currentSpeech":        curSpeech,
+		"conversations":        convs,
 		"recentChannelContext": hist,
 		"personalWiki":         wiki,
 		"pendingQueue":         pending,
 		"incomingBundle":       incoming,
-	}
-	if req.CurrentActivity != nil {
-		result["currentActivity"] = req.CurrentActivity
-	}
-	if len(req.Conversations) > 0 {
-		result["conversations"] = req.Conversations
+		"speech":               speech,
 	}
 	if req.Phone != nil {
 		result["phone"] = req.Phone
 	}
 	if req.QuietIn != nil {
 		result["quietIn"] = req.QuietIn
-	}
-	if req.CurrentSpeech != nil {
-		result["currentSpeech"] = req.CurrentSpeech
-	}
-	if req.Speech != nil {
-		result["speech"] = req.Speech
-	}
-	if req.QueuedReview {
-		result["queuedReview"] = true
 	}
 	fits := func() bool {
 		b, _ := json.Marshal(result)
@@ -167,8 +190,18 @@ func AssembleDecisionContext(req DecisionContextRequest) (map[string]any, error)
 		case len(hist) > 0:
 			hist = hist[:len(hist)-1]
 			result["recentChannelContext"] = hist
-		case len(pending) > 0:
-			pending = pending[1:]
+		case pendingLen > 0:
+			if sp, ok := pending.([]map[string]any); ok {
+				sp = sp[1:]
+				pending = sp
+				pendingLen = len(sp)
+			} else if ss, ok := pending.([]string); ok {
+				ss = ss[1:]
+				pending = ss
+				pendingLen = len(ss)
+			} else {
+				pendingLen = 0
+			}
 			result["pendingQueue"] = pending
 		case len(wiki) > 0:
 			wiki = wiki[:len(wiki)-1]
@@ -176,6 +209,9 @@ func AssembleDecisionContext(req DecisionContextRequest) (map[string]any, error)
 		case curAttn != nil:
 			curAttn = nil
 			result["currentAttention"] = nil
+		case curSpeech != nil:
+			curSpeech = nil
+			result["currentSpeech"] = nil
 		default:
 			return nil, fmt.Errorf("decision evidence cannot fit budget %d", budget)
 		}

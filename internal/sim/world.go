@@ -43,7 +43,7 @@ func NewWorld(st *store.Store) *World {
 	}
 	if st.GetWorldJSON("clock", &saved) {
 		w.running = saved.Running
-		if saved.Speed > 0 {
+		if saved.Speed >= 0 {
 			w.speed = saved.Speed
 		}
 		w.simTime = saved.SimTime
@@ -62,7 +62,7 @@ func (w *World) SetClock(running *bool, speed *float64) {
 	if running != nil {
 		w.running = *running
 	}
-	if speed != nil && *speed > 0 {
+	if speed != nil && *speed >= 0 {
 		w.speed = *speed
 	}
 	r, sp, st := w.running, w.speed, w.simTime
@@ -100,11 +100,14 @@ func (w *World) Subscribe() (<-chan StreamEvent, func()) {
 	w.subsMu.Lock()
 	w.subs[ch] = struct{}{}
 	w.subsMu.Unlock()
+	var once sync.Once
 	return ch, func() {
-		w.subsMu.Lock()
-		delete(w.subs, ch)
-		close(ch)
-		w.subsMu.Unlock()
+		once.Do(func() {
+			w.subsMu.Lock()
+			delete(w.subs, ch)
+			close(ch)
+			w.subsMu.Unlock()
+		})
 	}
 }
 
@@ -144,13 +147,13 @@ func (w *World) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			w.mu.Lock()
-			if w.running {
+			if w.running && w.speed > 0 {
 				w.simTime += w.speed
 			}
 			running, speed, simTime := w.running, w.speed, w.simTime
 			w.mu.Unlock()
 
-			if running {
+			if running && speed > 0 {
 				saveCount++
 				if saveCount%15 == 0 {
 					w.persistClock()

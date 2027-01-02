@@ -4,12 +4,20 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/voices"
+)
+
+var (
+	voicePreSynthMu     sync.Mutex
+	voicePreSynthQ      chan voiceSpeakInput
+	voicePreSynthServer *Server
 )
 
 type voiceFlightCall struct {
@@ -70,6 +78,43 @@ func (s *Server) describeCharacterVoice(ctx context.Context, ws, description, sa
 	vBase, vKey := s.voiceProviderConfig("speechcpp")
 	if vBase == "" {
 		return fmt.Errorf("speech.cpp address not configured")
+	}
+	// Match `makeVoice` in `voices/register.ts:908-916`: hold model and check `voice_caption` (`describe`) capability.
+	s.speechLoadMu.Lock()
+	_, held, rerr := voices.ReadSpeechCpp(ctx, vBase, vKey, nil)
+	if rerr != nil {
+		s.speechLoadMu.Unlock()
+		return rerr
+	}
+	if modelName != "" && (held == nil || held.Name != modelName) {
+		if lerr := voices.LoadSpeechCppModel(ctx, vBase, modelName, vKey, nil); lerr != nil {
+			s.speechLoadMu.Unlock()
+			return lerr
+		}
+		s.speechGivenMu.Lock()
+		s.speechGiven = make(map[string]string)
+		s.speechGivenMu.Unlock()
+		_, held, rerr = voices.ReadSpeechCpp(ctx, vBase, vKey, nil)
+		if rerr != nil {
+			s.speechLoadMu.Unlock()
+			return rerr
+		}
+	}
+	s.speechLoadMu.Unlock()
+	if held != nil {
+		hasCaption := false
+		for _, opt := range held.Options {
+			if opt == "voice_caption" {
+				hasCaption = true
+				break
+			}
+		}
+		if !hasCaption {
+			return fmt.Errorf("active voice model does not support generating a voice from a description")
+		}
+		if held.ID != "" {
+			modelName = held.ID
+		}
 	}
 	smp := strings.TrimSpace(sample)
 	if smp == "" {
@@ -139,7 +184,7 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 						kept = "openrp/" + maker
 					}
 				}
-				cloneCapable := prov == "speechcpp" || prov == "speech-cpp" || prov == "openrp" || prov == "fish-audio"
+				cloneCapable := s.isCloneCapableVoiceModel(ctx, prov, model)
 				if v, ok := voices.VoiceFor(vf, ver, kept, cloneCapable, cid); ok {
 					voiceID = v.ID
 					voiceSource = v.Source
@@ -152,11 +197,10 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 	}
 
 	mood := strings.TrimSpace(in.Mood)
+	// Match voices/register.ts:754-757: portrait's mood, never its filename (`swimsuit-shy` -> `shy`).
 	if face := strings.TrimSpace(in.Face); face != "" && charWS != "" {
 		if p, ok := scene.ReadPortraits(charWS).Portraits[face]; ok && p.Mood != "" {
 			mood = p.Mood
-		} else if mood == "" {
-			mood = face
 		}
 	}
 	cue := voices.SpeakingCue(style, voiceSource, mood, strings.Contains(strings.ToLower(sel.Voice), "gemini"))
@@ -203,10 +247,12 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 	s.voiceFlight[ck] = call
 	s.voiceFlightMu.Unlock()
 
-	defer func() {
-		call.audio = audio
-		call.ct = ct
-		call.err = err
+	// Detach synthesis context from first caller so a disconnecting caller never breaks concurrent waiters (`voices/register.ts:727,789-790`).
+	jobCtx, jobCancel := context.WithTimeout(context.Background(), 90*time.Second)
+	go func() {
+		defer jobCancel()
+		a, c, e := s.synthesizeCharacterVoiceUncached(jobCtx, in, prov, model, voiceID, voiceSource, style, charWS, text, cue, mood, targetLang, directions, sel.Voice, ck, cc)
+		call.audio, call.ct, call.err = a, c, e
 		close(call.done)
 		s.voiceFlightMu.Lock()
 		if s.voiceFlight[ck] == call {
@@ -214,7 +260,17 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 		}
 		s.voiceFlightMu.Unlock()
 	}()
+	select {
+	case <-call.done:
+		return call.audio, call.ct, true, call.err
+	case <-ctx.Done():
+		return nil, "", true, ctx.Err()
+	}
+}
 
+func (s *Server) synthesizeCharacterVoiceUncached(ctx context.Context, in voiceSpeakInput, prov, model, voiceID, voiceSource, style, charWS, text, cue, mood, targetLang, directions, selVoice, ck string, cc *voices.ClipCache) (audio []byte, ct string, err error) {
+	stLoader := s.skillTextLoader(strings.TrimSpace(in.ID))
+	vs := s.readVoiceSettingsMap()
 	spokenText := text
 	reworkedOK := false
 	if (directions != "" || targetLang != "") && s.llm != nil {
@@ -266,25 +322,26 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 				}
 			}
 			if sysPrompt != "" {
-				tctx, tcancel := context.WithTimeout(ctx, 30*time.Second)
+				tctx, tcancel := context.WithTimeout(ctx, 60*time.Second)
 				reworked, terr := s.llm.ChatCompletion(tctx, bURL, key, mdl, []providers.ChatMessage{
 					{Role: "system", Content: sysPrompt},
 					{Role: "user", Content: userLine},
-				}, 512)
+				}, 4000)
 				tcancel()
 				if terr == nil && strings.TrimSpace(reworked) != "" {
 					spokenText = strings.TrimSpace(reworked)
 					reworkedOK = true
+				} else if terr != nil && targetLang != "" {
+					return nil, "", terr
 				}
 			}
 		}
 	}
-	// Match voices/register.ts:820-824: if voice message translation failed when a target language is set, surface error;
-	// if acting failed without targetLang, still prepend `[cue]`.
-	if in.Message && targetLang != "" && !reworkedOK && s.llm != nil {
-		return nil, "", true, fmt.Errorf("The translation model said nothing.")
+	// Match voices/register.ts:811-824: fail whenever translation was requested and did not succeed.
+	if targetLang != "" && !reworkedOK {
+		return nil, "", fmt.Errorf("The translation model said nothing.")
 	}
-	if (!reworkedOK || directions == "") && cue != "" && (prov == "elevenlabs" || prov == "speechcpp" || prov == "speech-cpp" || prov == "openrp" || prov == "google" || prov == "gemini") {
+	if (!reworkedOK || directions == "") && cue != "" {
 		spokenText = cue + " " + spokenText
 	}
 
@@ -303,37 +360,67 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 			recWav = wav
 		}
 	}
-	if prov == "speechcpp" || prov == "speech-cpp" {
-		speakReq.ResponseFormat = "wav"
-		_, held, _ := voices.ReadSpeechCpp(ctx, vBase, vKey, nil)
-		// Match `hold(model)` in `voices/register.ts:593-618`: load selected speech.cpp model if not currently held.
-		if model != "" && (held == nil || held.Name != model) && vBase != "" {
-			if lerr := voices.LoadSpeechCppModel(ctx, vBase, model, vKey, nil); lerr == nil {
-				_, held, _ = voices.ReadSpeechCpp(ctx, vBase, vKey, nil)
+	isSpeechCpp := prov == "speechcpp" || prov == "speech-cpp"
+	holdSpeechCpp := func(forceReload bool) (*voices.HeldModel, error) {
+		s.speechLoadMu.Lock()
+		defer s.speechLoadMu.Unlock()
+		_, held, rerr := voices.ReadSpeechCpp(ctx, vBase, vKey, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if model != "" && (forceReload || held == nil || held.Name != model) && vBase != "" {
+			if lerr := voices.LoadSpeechCppModel(ctx, vBase, model, vKey, nil); lerr != nil {
+				return nil, lerr
+			}
+			// Clear cached uploaded voices only after reload completes so in-flight old-model calls cannot poison it.
+			s.speechGivenMu.Lock()
+			s.speechGiven = make(map[string]string)
+			s.speechGivenMu.Unlock()
+			_, held, rerr = voices.ReadSpeechCpp(ctx, vBase, vKey, nil)
+			if rerr != nil {
+				return nil, rerr
 			}
 		}
-		if held != nil {
-			if held.ID != "" {
-				speakReq.Model = held.ID
-			}
-			asked := map[string]any{"seed": 1}
-			effectiveLang := targetLang
-			if effectiveLang == "" && len(held.Languages) == 1 {
-				effectiveLang = held.Languages[0]
-			}
-			if effectiveLang != "" {
-				for _, l := range held.Languages {
-					if l == effectiveLang {
-						asked["language"] = effectiveLang
-						break
-					}
+		return held, nil
+	}
+	applySpeechCpp := func(held *voices.HeldModel) {
+		if held == nil {
+			return
+		}
+		if held.ID != "" {
+			speakReq.Model = held.ID
+		}
+		asked := map[string]any{"seed": 1}
+		effectiveLang := targetLang
+		if effectiveLang == "" && len(held.Languages) == 1 {
+			effectiveLang = held.Languages[0]
+		}
+		if effectiveLang != "" {
+			for _, l := range held.Languages {
+				if l == effectiveLang {
+					asked["language"] = effectiveLang
+					break
 				}
 			}
-			speakReq.ExtraBody = voices.TakenOptions(*held, asked)
 		}
-		if len(recWav) > 0 && vBase != "" {
-			if sid, gerr := s.ensureSpeechCppVoice(ctx, vBase, vKey, voiceID, recWav, false); gerr == nil && sid != "" {
-				speakReq.VoiceID = sid
+		speakReq.ExtraBody = voices.TakenOptions(*held, asked)
+	}
+	if isSpeechCpp {
+		speakReq.ResponseFormat = "wav"
+		if vBase != "" {
+			held, herr := holdSpeechCpp(false)
+			if herr != nil {
+				return nil, "", herr
+			}
+			applySpeechCpp(held)
+			if len(recWav) > 0 {
+				sid, gerr := s.ensureSpeechCppVoice(ctx, vBase, vKey, voiceID, recWav, false)
+				if gerr != nil {
+					return nil, "", gerr
+				}
+				if sid != "" {
+					speakReq.VoiceID = sid
+				}
 			}
 		}
 	} else if len(recWav) > 0 {
@@ -341,27 +428,31 @@ func (s *Server) synthesizeCharacterVoice(ctx context.Context, in voiceSpeakInpu
 		speakReq.VoiceID = ""
 	}
 	audio, ct, err = s.tts.Speak(ctx, speakReq)
-	if err != nil && (prov == "speechcpp" || prov == "speech-cpp") && len(recWav) > 0 && vBase != "" {
-		if sid, gerr := s.ensureSpeechCppVoice(ctx, vBase, vKey, voiceID, recWav, true); gerr == nil && sid != "" {
-			speakReq.VoiceID = sid
+	if err != nil && isSpeechCpp && vBase != "" {
+		if held, herr := holdSpeechCpp(true); herr == nil {
+			applySpeechCpp(held)
+		}
+		if len(recWav) > 0 {
+			if sid, gerr := s.ensureSpeechCppVoice(ctx, vBase, vKey, voiceID, recWav, true); gerr == nil && sid != "" {
+				speakReq.VoiceID = sid
+			}
 		}
 		audio, ct, err = s.tts.Speak(ctx, speakReq)
 	}
 	if err != nil {
-		return nil, "", true, err
+		return nil, "", err
 	}
 	// Match voices/register.ts:847: only persist to cache if requested translation/acting succeeded.
 	if (directions == "" && targetLang == "") || reworkedOK {
 		cc.Put(ck, ct, audio)
 	}
-	return audio, ct, true, nil
+	return audio, ct, nil
 }
 
-// ensureSpeechCppVoice mirrors `giveRecording` + `given` set in kazusa-ref `voices/register.ts:700-725`:
-// uploads `reference.wav` once per server+voiceName and caches the server's returned `voice_id`
-// (or `voiceName` on stock speech.cpp) so every subsequent line reuses the exact cloned voice ID.
+// ensureSpeechCppVoice mirrors `giveRecording` + `given` set in kazusa-ref `voices/register.ts:700-725`.
 func (s *Server) ensureSpeechCppVoice(ctx context.Context, addr, apiKey, voiceName string, wav []byte, force bool) (string, error) {
-	key := strings.TrimRight(strings.TrimSpace(addr), "/") + "\x00" + voiceName
+	base := strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(addr), "/"), "/v1")
+	key := base + "\x00" + voiceName
 	if !force {
 		s.speechGivenMu.Lock()
 		if sid, ok := s.speechGiven[key]; ok && sid != "" {
@@ -383,12 +474,62 @@ func (s *Server) ensureSpeechCppVoice(ctx context.Context, addr, apiKey, voiceNa
 	return sid, nil
 }
 
-// synthesizeCharacterVoiceAsync pre-synthesizes a clip in the background through the exact same
-// pipeline and ClipCache key as `POST /kazusa/voice/speak`.
+// isCloneCapableVoiceModel checks per-model clone capability (`model.option.clone` in `voices/register.ts`).
+func (s *Server) isCloneCapableVoiceModel(ctx context.Context, prov, model string) bool {
+	switch prov {
+	case "speechcpp", "speech-cpp":
+		if vBase, vKey := s.voiceProviderConfig("speechcpp"); vBase != "" {
+			if cats, held, err := voices.ReadSpeechCpp(ctx, vBase, vKey, nil); err == nil {
+				if held != nil && (model == "" || held.Name == model || held.ID == model) {
+					return held.Clone
+				}
+				for _, cm := range cats {
+					if cm.Name == model {
+						return cm.Clone
+					}
+				}
+			}
+		}
+		return false
+	case "fish-audio":
+		return true
+	case "openrp":
+		if models, err := voices.FetchOpenRPSpeechModels(ctx, nil); err == nil {
+			for _, m := range models {
+				if m.ID == model {
+					return m.Clone
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// synthesizeCharacterVoiceAsync queues pre-synthesis in FIFO order on a single worker
+// matching `queue = queue.then(...)` in kazusa-ref `voices/register.ts:253-277`.
 func (s *Server) synthesizeCharacterVoiceAsync(in voiceSpeakInput) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		_, _, _, _ = s.synthesizeCharacterVoice(ctx, in)
-	}()
+	voicePreSynthMu.Lock()
+	if voicePreSynthQ == nil || voicePreSynthServer != s {
+		ch := make(chan voiceSpeakInput, 64)
+		voicePreSynthQ = ch
+		voicePreSynthServer = s
+		go func(srv *Server, q <-chan voiceSpeakInput) {
+			for item := range q {
+				ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+				if _, _, _, err := srv.synthesizeCharacterVoice(ctx, item); err != nil {
+					fmt.Fprintf(os.Stderr, "[voice] pre-synth failed for %s: %v\n", item.ID, err)
+				}
+				cancel()
+			}
+		}(s, ch)
+	}
+	q := voicePreSynthQ
+	voicePreSynthMu.Unlock()
+	select {
+	case q <- in:
+	default:
+		fmt.Fprintf(os.Stderr, "[voice] pre-synth queue full; skipping clip for %s\n", in.ID)
+	}
 }

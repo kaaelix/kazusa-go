@@ -68,7 +68,7 @@ func EndedOnUnsaidSpeech(raw string) bool {
 // NotesWithin keeps the first note plus the newest notes fitting within `maxTokens`.
 func NotesWithin(notes []TurnNote, maxTokens int, cost func(TurnNote) int) []TurnNote {
 	if len(notes) == 0 {
-		return nil
+		return []TurnNote{}
 	}
 	first := notes[0]
 	room := maxTokens - cost(first)
@@ -77,7 +77,7 @@ func NotesWithin(notes []TurnNote, maxTokens int, cost func(TurnNote) int) []Tur
 		if cost(last) <= maxTokens {
 			return []TurnNote{last}
 		}
-		return nil
+		return []TurnNote{}
 	}
 	var rev []TurnNote
 	for i := len(notes) - 1; i >= 1; i-- {

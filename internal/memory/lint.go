@@ -111,7 +111,7 @@ func LintWorld(wm *WorldModel, heldPersonally ...map[string]bool) []LintFinding 
 	if len(heldPersonally) > 0 {
 		held = heldPersonally[0]
 	}
-	var findings []LintFinding
+	findings := make([]LintFinding, 0)
 	add := func(level, pageID, msg string) {
 		findings = append(findings, LintFinding{
 			Level:   level,
@@ -144,6 +144,9 @@ func LintWorld(wm *WorldModel, heldPersonally ...map[string]bool) []LintFinding 
 				add("warning", page.ID, "`parent` is only read on a place: link to what it belongs to instead")
 			}
 			for _, kg := range page.Frontmatter.Known {
+				if kg.Ref == "" {
+					continue
+				}
 				targetID, ok := wm.Resolve(kg.Ref)
 				if !ok {
 					add("error", page.ID, fmt.Sprintf("`known` %q resolves to no page", kg.Ref))
@@ -152,6 +155,9 @@ func LintWorld(wm *WorldModel, heldPersonally ...map[string]bool) []LintFinding 
 				}
 			}
 			for _, ig := range page.Frontmatter.In {
+				if ig.Ref == "" {
+					continue
+				}
 				targetID, ok := wm.Resolve(ig.Ref)
 				if !ok {
 					add("error", page.ID, fmt.Sprintf("`in` %q resolves to no page", ig.Ref))
@@ -222,7 +228,7 @@ func LintWorld(wm *WorldModel, heldPersonally ...map[string]bool) []LintFinding 
 // LintPersonal validates a character's personal wiki pages against the WorldModel.
 // Matches kazusa-ref `lintPersonal`.
 func LintPersonal(agentID string, pages []markdown.Page, wm *WorldModel) []LintFinding {
-	var findings []LintFinding
+	findings := make([]LintFinding, 0)
 	for _, page := range pages {
 		label := agentID + "/" + page.ID
 		for _, prob := range page.Problems {

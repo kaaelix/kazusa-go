@@ -62,13 +62,13 @@ func DefaultConfig() Config {
 		},
 		Initial: "fine",
 		Catalog: []DesireDef{
-			{Name: "energy", Drain: 4, Description: "Physical and mental wakefulness."},
-			{Name: "satiety", Drain: 8, Description: "Hunger and the pleasure of food."},
-			{Name: "social", Drain: 2, Description: "Your social battery."},
-			{Name: "stimulation", Drain: 4, Description: "Fun and novelty."},
-			{Name: "composure", Drain: 2, Description: "Calm, comfort and cleanliness."},
-			{Name: "purpose", Drain: 2, Description: "Feeling useful and making progress."},
-			{Name: "expression", Drain: 2, Description: "Having made or voiced what is inside you."},
+			{Name: "energy", Drain: 4, Description: "Physical and mental wakefulness. Full is wide awake; depleted is barely keeping your eyes open."},
+			{Name: "satiety", Drain: 8, Description: "Hunger and the pleasure of food. Full is well fed; depleted is starving."},
+			{Name: "social", Drain: 2, Description: "Your social battery. Full is having had the right amount of people for who you are; depleted is lonely, or worn out by others."},
+			{Name: "stimulation", Drain: 4, Description: "Fun and novelty. Full is engaged and entertained; depleted is bored stiff and restless."},
+			{Name: "composure", Drain: 2, Description: "Calm, comfort and cleanliness. Full is relaxed and refreshed; depleted is frazzled, stressed or grimy."},
+			{Name: "purpose", Drain: 2, Description: "Feeling useful and making progress. Full is accomplished; depleted is adrift or guilty about slacking."},
+			{Name: "expression", Drain: 2, Description: "Having made or voiced what is inside you. Full is creatively spent; depleted is pent up and itching to create or say something."},
 		},
 	}
 }
@@ -299,7 +299,7 @@ func TargetOf(transition string) string {
 func IsUnchanged(transition string) bool {
 	idx := strings.Index(transition, arrow)
 	if idx < 0 {
-		return false
+		return transition == ""
 	}
 	return transition[:idx] == TargetOf(transition)
 }

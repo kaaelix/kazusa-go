@@ -50,14 +50,15 @@ type EpisodeVectors struct {
 }
 
 type EpisodeLimits struct {
-	MaxEpisodes  *int
-	Diversity    float64
-	Floor        *float64
-	Weights      *RecallWeights
-	LinkSpreads  *float64
-	LinksPerPage *int
-	HubShare     *float64
-	NamesFirst   *bool
+	MaxEpisodes    *int
+	Diversity      float64
+	Floor          *float64
+	Weights        *RecallWeights
+	PartialWeights *PartialRecallWeights
+	LinkSpreads    *float64
+	LinksPerPage   *int
+	HubShare       *float64
+	NamesFirst     *bool
 }
 
 type EpisodeSearchQuery struct {
@@ -157,12 +158,44 @@ func curveOfFoundChunks(hits []FoundChunk) (mean, spread float64, ok bool) {
 	return CurveOf(scores)
 }
 
-func applyRecallWeights(base RecallWeights, override *RecallWeights) RecallWeights {
-	if override == nil {
-		return base
+func applyRecallWeights(base RecallWeights, override *RecallWeights, partial *PartialRecallWeights) RecallWeights {
+	out := base
+	if override != nil {
+		out = *override
 	}
-	// Caller passes a full RecallWeights struct if overriding.
-	return *override
+	if partial != nil {
+		if partial.Text != nil {
+			out.Text = *partial.Text
+		}
+		if partial.Context != nil {
+			out.Context = *partial.Context
+		}
+		if partial.Words != nil {
+			out.Words = *partial.Words
+		}
+		if partial.ContextWords != nil {
+			out.ContextWords = *partial.ContextWords
+		}
+		if partial.Age != nil {
+			out.Age = *partial.Age
+		}
+		if partial.SameChat != nil {
+			out.SameChat = *partial.SameChat
+		}
+		if partial.Speaker != nil {
+			out.Speaker = *partial.Speaker
+		}
+		if partial.Open != nil {
+			out.Open = *partial.Open
+		}
+		if partial.Link != nil {
+			out.Link = *partial.Link
+		}
+		if partial.Source != nil {
+			out.Source = *partial.Source
+		}
+	}
+	return out
 }
 
 // RankChunks is the full 100% port of kazusa-ref `rankChunks` in `messaging/episodes.ts`.
@@ -185,7 +218,7 @@ func RankChunks(store *MessageStore, agentID string, query EpisodeSearchQuery) [
 	if query.Limits != nil {
 		limits = *query.Limits
 	}
-	weights := applyRecallWeights(DefaultRecallWeights(), limits.Weights)
+	weights := applyRecallWeights(DefaultRecallWeights(), limits.Weights, limits.PartialWeights)
 	allWithin := ChunkWithin{Limit: math.MaxInt32, Since: since}
 	allWithHidden := ChunkWithin{Limit: math.MaxInt32, Since: since, Hidden: query.Hidden}
 
@@ -461,8 +494,14 @@ func RankChunks(store *MessageStore, agentID string, query EpisodeSearchQuery) [
 					if bi != bj {
 						return bi > bj
 					}
-					return sortedChunks[i].FirstAt < sortedChunks[j].FirstAt
+					if sortedChunks[i].FirstAt != sortedChunks[j].FirstAt {
+						return sortedChunks[i].FirstAt < sortedChunks[j].FirstAt
+					}
+					return sortedChunks[i].N < sortedChunks[j].N
 				})
+				if linksPerPage < 0 {
+					linksPerPage = 0
+				}
 				if len(sortedChunks) > linksPerPage {
 					sortedChunks = sortedChunks[:linksPerPage]
 				}
@@ -589,8 +628,14 @@ func RankChunks(store *MessageStore, agentID string, query EpisodeSearchQuery) [
 				if si != sj {
 					return si > sj
 				}
-				return list[i].LastAt > list[j].LastAt
+				if list[i].LastAt != list[j].LastAt {
+					return list[i].LastAt > list[j].LastAt
+				}
+				return list[i].N < list[j].N
 			})
+			if linksPerPage < 0 {
+				linksPerPage = 0
+			}
 			if len(list) > linksPerPage {
 				list = list[:linksPerPage]
 			}
@@ -617,7 +662,10 @@ func RankChunks(store *MessageStore, agentID string, query EpisodeSearchQuery) [
 			}
 		}
 		sort.Slice(spkChunks, func(i, j int) bool {
-			return spkChunks[i].LastAt > spkChunks[j].LastAt
+			if spkChunks[i].LastAt != spkChunks[j].LastAt {
+				return spkChunks[i].LastAt > spkChunks[j].LastAt
+			}
+			return spkChunks[i].N < spkChunks[j].N
 		})
 		for rank, c := range spkChunks {
 			spokenRank[c.N] = rank
@@ -674,15 +722,23 @@ func RankChunks(store *MessageStore, agentID string, query EpisodeSearchQuery) [
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score
 		}
-		return out[i].Chunk.LastAt > out[j].Chunk.LastAt
+		if out[i].Chunk.LastAt != out[j].Chunk.LastAt {
+			return out[i].Chunk.LastAt > out[j].Chunk.LastAt
+		}
+		return out[i].Chunk.N < out[j].Chunk.N
 	})
+	if out == nil {
+		out = []RankedChunk{}
+	}
 	return out
 }
 
 // FindEpisodes is the full 100% port of kazusa-ref `findEpisodes` in `messaging/episodes.ts`.
 func FindEpisodes(store *MessageStore, agentID string, query EpisodeSearchQuery, budget int) []Episode {
-	if budget <= 0 {
+	if budget < 0 {
 		budget = EpisodesTokens
+	} else if budget == 0 {
+		return []Episode{}
 	}
 	hidden := make(map[string]bool)
 	if query.Hidden != nil {

@@ -24,6 +24,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/draw"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
+	"github.com/f1yingbanana/kazusa-go/internal/machine"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/milestones"
@@ -35,6 +36,7 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/sentpictures"
 	"github.com/f1yingbanana/kazusa-go/internal/sim"
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
+	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/stickers"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 	"github.com/f1yingbanana/kazusa-go/internal/stories"
@@ -57,8 +59,19 @@ type Server struct {
 	msgSvc        *messaging.Service
 	friends       *messaging.FriendsManager
 	memIndex      *memory.IndexDB
-	fullMemIdx    *memory.MemoryIndex
-	fullMemMu     sync.Mutex
+	fullMemIdx      *memory.MemoryIndex
+	fullMemMu       sync.Mutex
+	clearAlwaysKnew func()
+	familiarityMu   sync.Mutex
+	statsMu         sync.Mutex
+	statsCatMu      sync.Mutex
+	statsCat        *stats.CatalogFile
+	statsCatPath    string
+	taskWakeGenMu   sync.Mutex
+	taskWakeGen     map[string]uint64
+	embedRunMu    sync.Mutex
+	embedRunning  bool
+	embedAgain    bool
 	embedSvc      *memory.EmbeddingModelsService
 	picDescriber  *sentpictures.Describer
 	vecStore      *memory.VectorStore
@@ -74,9 +87,12 @@ type Server struct {
 	slots         *perception.BrainSlots
 	limiter       *perception.RunLimiter
 	cont          *perception.Continuations
-	turns         *core.TurnTracker
-	ledger        *core.LedgerStore
-	userSettings  *core.UserSettingsStore
+	turns          *core.TurnTracker
+	ledger         *core.LedgerStore
+	userSettings   *core.UserSettingsStore
+	userSettingsMu sync.Mutex
+	bridgeLinkMu   sync.Mutex
+	modelsReady    func() bool
 	simSettings   *perception.SimulationSettingsStore
 	simSettingsMu sync.Mutex
 	taskWakes     *taskman.WakeSchedule
@@ -96,6 +112,8 @@ type Server struct {
 	voiceFlight    map[string]*voiceFlightCall
 	speechGivenMu  sync.Mutex
 	speechGiven    map[string]string
+	speechLoadMu   sync.Mutex
+	tripArriveMu   sync.Mutex
 	voiceMoments   *voices.MomentTracker
 	voiceMomentsMu sync.Mutex
 	recordsFromMu  sync.Mutex
@@ -113,6 +131,8 @@ type Server struct {
 	pluginCfg      *config.PluginConfig
 	sharedWorldMu  sync.Mutex
 	sharedWorld    *location.SharedWorld
+	departuresMu   sync.Mutex
+	departuresSeen map[string][]seenDeparture
 	pauseTrackerMu sync.Mutex
 	pauseTracker   *providers.PauseTracker
 	closingsMu     sync.Mutex
@@ -123,9 +143,9 @@ type Server struct {
 	rubricCache    map[string]cachedRubric
 	ownCatalog     *models.OwnCatalogTracker
 	playMu         sync.Mutex
-	machStopMu     sync.Mutex
-	machStop       chan struct{}
-	discord       *bridges.DiscordBridge
+	machWatchMu    sync.Mutex
+	machWatch      *machine.MachineWatch
+	discord        *bridges.DiscordBridge
 	nextURL       string
 	wikiDir       string
 	workspacesDir string
@@ -191,6 +211,16 @@ func (s *Server) ownCatalogTracker() *models.OwnCatalogTracker {
 	return s.ownCatalog
 }
 
+func (s *Server) machineWatch() *machine.MachineWatch {
+	s.machWatchMu.Lock()
+	defer s.machWatchMu.Unlock()
+	if s.machWatch == nil {
+		s.machWatch = machine.NewMachineWatch()
+		s.machWatch.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+	}
+	return s.machWatch
+}
+
 // startSharedWorldWatcher starts `location.OpenSharedWorld` watching wikiDir & backdrops
 // for external disk edits, auto-reloading `s.fullMap` and broadcasting `places` SSE (`location/world.ts`).
 func (s *Server) startSharedWorldWatcher() {
@@ -214,21 +244,9 @@ func (s *Server) startSharedWorldWatcher() {
 			} else {
 				s.invalidateFullMap()
 			}
-			// Relocate any characters whose place was renamed on disk.
-			if len(ch.Renames) > 0 && s.store != nil {
-				if chars, err := s.store.ListCharacters(); err == nil {
-					for _, c := range chars {
-						if nextID, renamed := ch.Renames[c.Location]; renamed && nextID != "" {
-							c.Location = nextID
-							_ = s.store.UpsertCharacter(c)
-							var rec location.LocationRecord
-							if s.store.GetAgentJSON(c.ID, "location", &rec) {
-								rec.PlaceID = nextID
-								_ = s.store.SetAgentJSON(c.ID, "location", rec)
-							}
-						}
-					}
-				}
+			// Relocate characters & update trips/huddles on map rename or removal (`location/register.ts:1138-1194`).
+			if ch.Before != nil {
+				s.relocateCharactersForWorldChange(ch)
 			}
 			s.invalidateFullMemoryIndex()
 			if s.world != nil {
@@ -309,6 +327,16 @@ func (s *Server) AttachRecorder(rec *recorder.Recorder) {
 	})
 }
 
+// SetModelsReady wires the optional startup model-readiness gate (`models/ready.ts`, #291).
+func (s *Server) SetModelsReady(fn func() bool) {
+	s.modelsReady = fn
+	if fn != nil && !fn() {
+		models.OnceModelsReady(func() {
+			go s.drainAllDeferredStimuli()
+		})
+	}
+}
+
 func (s *Server) AttachVectorStore(vs *memory.VectorStore) {
 	s.vecStore = vs
 }
@@ -329,6 +357,7 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 		s.ensureStoriesRunner()
 	}
 	if svc != nil {
+		svc.SetJustLeft(s.justLeftFor)
 		s.initSpeechHooks()
 		go svc.FlushOutbox(context.Background(), s.castRosterMap())
 		svc.OnEvent(func(ev messaging.MessagingEvent) {
@@ -409,7 +438,7 @@ func (s *Server) AttachMessagingService(ms *messaging.MessageStore, svc *messagi
 							}
 						}
 						if txt != "" || outFile != nil {
-							go s.discord.Core().Outgoing(d.ChatID, d.ID, bridges.OutgoingLine{
+							s.discord.Core().Outgoing(d.ChatID, d.ID, bridges.OutgoingLine{
 								Name:      d.SenderName,
 								AvatarURL: s.avatarURLForDiscord(d.Sender),
 								Text:      txt,
@@ -644,6 +673,7 @@ func (s *Server) initDiscordBridge() {
 		if msgType == "picture" && text != "" {
 			stimText = "[picture: " + text + "]"
 		}
+		aiFloorIdx := 0
 		for idx, member := range aud {
 			if member == senderID || strings.HasPrefix(member, "user:") || strings.HasPrefix(member, "guest:") || member == "owner" {
 				continue
@@ -660,11 +690,13 @@ func (s *Server) initDiscordBridge() {
 				continue
 			}
 			if s.turnQ != nil && bURL != "" && mdl != "" && s.llm != nil {
+				curFloorIdx := aiFloorIdx
+				aiFloorIdx++
 				s.turnQ.enqueue(queuedStimulus{
 					chatID: bChat, sessionKey: peerSK, deliveryIDs: []string{res.Message.ID},
-					charID: member, planID: reqID, senderID: senderID, senderName: senderName, text: stimText,
+					charID: member, planID: fmt.Sprintf("%s-%d", reqID, idx), senderID: senderID, senderName: senderName, text: stimText,
 					simMS: simMS, isGroup: isGrp, byPlayer: byPlayer,
-					baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
+					baseURL: bURL, apiKey: key, model: mdl, floorIdx: curFloorIdx,
 				}, s.coalesceDelayFor(member, item))
 			}
 		}
@@ -700,6 +732,14 @@ func (s *Server) initDiscordBridge() {
 			if s.userSettings == nil || person == "" {
 				return false
 			}
+			meta := s.loadWorldMeta()
+			if person != "owner" && person != meta.UserID {
+				if wr := s.worldRootDir(); wr != "" && !core.MayPlay(wr, person) {
+					return false
+				}
+			}
+			s.userSettingsMu.Lock()
+			defer s.userSettingsMu.Unlock()
 			// Match bridges/register.ts:296-305: one Discord account belongs to one person; unlink previous owner first.
 			if prev, ok := s.userSettings.ByDiscord(acc.ID); ok && prev != "" && prev != person {
 				prevSet := s.userSettings.Get(prev)
@@ -716,8 +756,23 @@ func (s *Server) initDiscordBridge() {
 			return true
 		},
 		PostAsCharacter: func(chatID string, linked bridges.LinkedPerson, text, requestID string, pic *bridges.IncomingPicture) (string, error) {
-			// Match bridges/register.ts:251-282: collaborator activity mark, console chat refusal, membership & auto-join.
+			// Match bridges/register.ts:244-282: assertPlaying before & after async picture fetch,
+			// collaborator activity mark, console chat refusal, membership & auto-join.
 			meta := s.loadWorldMeta()
+			assertPlaying := func() error {
+				if linked.Person != "owner" && linked.Person != meta.UserID {
+					if wr := s.worldRootDir(); wr != "" && !core.MayPlay(wr, linked.Person) {
+						return fmt.Errorf("%s", bridges.WatchingMsg)
+					}
+				}
+				if cur := s.playingActorFor(linked.Person); cur == nil || cur.ID != linked.ActorID {
+					return fmt.Errorf("%s", bridges.WatchingMsg)
+				}
+				return nil
+			}
+			if err := assertPlaying(); err != nil {
+				return "", err
+			}
 			members := s.msgSvc.MembersOf(chatID)
 			if linked.Person != "owner" && linked.Person != meta.UserID {
 				if s.absence != nil {
@@ -764,6 +819,9 @@ func (s *Server) initDiscordBridge() {
 				if perr != nil {
 					return "", perr
 				}
+				if err := assertPlaying(); err != nil {
+					return "", err
+				}
 				return deliverInbound(chatID, linked.ActorID, linked.ActorName, desc, requestID, "picture", picName, true)
 			}
 			return deliverInbound(chatID, linked.ActorID, linked.ActorName, text, requestID, "", "", true)
@@ -809,6 +867,7 @@ func (s *Server) initDiscordBridge() {
 				stimText = "[picture: " + sendText + "]"
 			}
 			bURL, key, mdl := s.loadLLMConfig("")
+			aiFloorIdx := 0
 			for idx, member := range aud {
 				if member == guestID || strings.HasPrefix(member, "user:") || strings.HasPrefix(member, "guest:") || member == "owner" {
 					continue
@@ -825,11 +884,13 @@ func (s *Server) initDiscordBridge() {
 					continue
 				}
 				if s.turnQ != nil && bURL != "" && mdl != "" && s.llm != nil {
+					curFloorIdx := aiFloorIdx
+					aiFloorIdx++
 					s.turnQ.enqueue(queuedStimulus{
 						chatID: chatID, sessionKey: peerSK, deliveryIDs: []string{msgID},
-						charID: member, planID: requestID, senderID: guestID, senderName: guestName, text: stimText,
+						charID: member, planID: fmt.Sprintf("%s-%d", requestID, idx), senderID: guestID, senderName: guestName, text: stimText,
 						simMS: simMS, isGroup: true, byPlayer: false,
-						baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
+						baseURL: bURL, apiKey: key, model: mdl, floorIdx: curFloorIdx,
 					}, s.coalesceDelayFor(member, item))
 				}
 			}
@@ -944,7 +1005,8 @@ func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		if strings.HasPrefix(r.URL.Path, "/api/") && s.cfg.OwnerToken != "" {
+		if strings.HasPrefix(r.URL.Path, "/api/") && s.cfg.OwnerToken != "" &&
+			!(r.Method == http.MethodPost && (r.URL.Path == "/api/owner" || r.URL.Path == "/api/sign-in")) {
 			if !checkBearerToken(r, s.cfg.OwnerToken) {
 				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 				return
@@ -1299,7 +1361,16 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = s.store.RecordUsage(body.Provider, body.Model, 0, len(reply)/4)
+	outTok := len(reply) / 4
+	_ = s.store.RecordUsage(body.Provider, body.Model, 0, outTok)
+	_ = s.store.RecordUsageBucket(store.UsageBucket{
+		Provider:     body.Provider,
+		Model:        body.Model,
+		Kind:         "chat",
+		Calls:        1,
+		OutputTokens: outTok,
+		Unpriced:     1,
+	})
 	writeJSON(w, http.StatusOK, map[string]string{"reply": reply})
 }
 
@@ -1340,6 +1411,8 @@ func (s *Server) handleBridgesLink(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "channelId and locationId required"})
 		return
 	}
+	s.bridgeLinkMu.Lock()
+	defer s.bridgeLinkMu.Unlock()
 	if err := s.discord.LinkChannel(body.ChannelID, body.LocationID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

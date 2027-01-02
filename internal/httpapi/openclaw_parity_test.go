@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/f1yingbanana/kazusa-go/internal/decisions"
 	"github.com/f1yingbanana/kazusa-go/internal/runtime"
 )
 
@@ -47,8 +48,8 @@ func TestCallJevSystemOneEndpoint(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model": "jev-1.14.0",
 			"answers": map[string]any{
-				"need":     map[string]any{"type": "choice", "choice": "ASK"},
-				"pull":     map[string]any{"type": "choice", "choice": "FRIEND"},
+				"need":     map[string]any{"type": "choice", "choice": "ASK", "probabilities": map[string]any{"NOTHING": 0.1, "ASK": 0.9}},
+				"pull":     map[string]any{"type": "choice", "choice": "FRIEND", "probabilities": map[string]any{"NONE": 0.1, "FRIEND": 0.9}},
 				"tune_out": map[string]any{"type": "noul", "noul": 0.1},
 			},
 			"usage": map[string]any{"input_tokens": 420, "output_tokens": 95, "cost": 0.0012},
@@ -56,18 +57,24 @@ func TestCallJevSystemOneEndpoint(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	ans, ju, err := callJevEvaluate(context.Background(), srv.URL+"/v1/systemone", "test-key", "jev-1.14.0", `{"msg":"coffee?"}`, map[string]any{
-		"need":     map[string]any{"type": "choice", "instructions": "Need?", "criteria": map[string]string{"NOTHING": "none", "ASK": "question"}},
-		"pull":     map[string]any{"type": "choice", "instructions": "Pull?", "criteria": map[string]string{"NONE": "none", "FRIEND": "friend"}},
-		"tune_out": map[string]any{"type": "noul", "instructions": "Tune out?"},
-	})
-	if err != nil {
-		t.Fatalf("callJevEvaluate failed: %v", err)
+	out := decisions.Call(context.Background(), srv.Client(), decisions.JevRoute{
+		Provider: "custom", Model: "jev-1.14.0", URL: srv.URL + "/v1/systemone", Own: srv.URL,
+	}, "test-key", decisions.Batch{
+		State: map[string]any{"msg": "coffee?"},
+		Questions: map[string]decisions.Question{
+			"need":     {Type: "choice", Instructions: "Need?", Criteria: map[string]string{"NOTHING": "none", "ASK": "question"}},
+			"pull":     {Type: "choice", Instructions: "Pull?", Criteria: map[string]string{"NONE": "none", "FRIEND": "friend"}},
+			"tune_out": {Type: "boolean", Instructions: "Tune out?"},
+		},
+	}, nil)
+	if !out.OK {
+		t.Fatalf("decisions.Call failed: %+v", out)
 	}
-	if jevAnswerChoice(ans, "need") != "ASK" || jevAnswerChoice(ans, "pull") != "FRIEND" || jevAnswerBool(ans, "tune_out") {
-		t.Fatalf("unexpected parsed SystemOne answers: %+v", ans)
+	if out.Answers["need"].Choice != "ASK" || out.Answers["pull"].Choice != "FRIEND" || out.Answers["tune_out"].ProbabilityTrue >= 0.5 {
+		t.Fatalf("unexpected parsed SystemOne answers: %+v", out.Answers)
 	}
-	if ju.InputTokens != 420 || ju.OutputTokens != 95 || !ju.HasCost || ju.Cost < 0.001 {
-		t.Fatalf("unexpected parsed SystemOne usage: %+v", ju)
+	cost, hasCost := decisions.Billed(out.Usage)
+	if out.Usage == nil || out.Usage.InputTokens != 420 || out.Usage.OutputTokens != 95 || !hasCost || cost < 0.001 {
+		t.Fatalf("unexpected parsed SystemOne usage: %+v", out.Usage)
 	}
 }

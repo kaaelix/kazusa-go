@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -104,8 +105,11 @@ func (r *Recorder) writeBlobOnce(rel, text string) bool {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return false
 	}
-	tmp := target + ".tmp"
-	writeGzipFile(tmp, []byte(text))
+	tmp := fmt.Sprintf("%s.%d.tmp", target, os.Getpid())
+	if err := writeGzipFile(tmp, []byte(text)); err != nil {
+		_ = os.Remove(tmp)
+		return false
+	}
 	if err := os.Rename(tmp, target); err != nil {
 		_ = os.Remove(tmp)
 		return false
@@ -161,11 +165,20 @@ func (r *Recorder) rescanLocked(simTime int64) {
 			continue
 		}
 		_ = filepath.WalkDir(root.Dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if path != root.Dir && strings.HasPrefix(d.Name(), ".") {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
 				return nil
 			}
 			rel, err := filepath.Rel(root.Dir, path)
-			if err != nil || strings.HasPrefix(d.Name(), ".") {
+			if err != nil {
 				return nil
 			}
 			if root.Keep != nil && !root.Keep(rel) {

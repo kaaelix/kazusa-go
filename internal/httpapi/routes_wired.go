@@ -102,6 +102,11 @@ func (s *Server) viewerPersonID(r *http.Request) (personID string, isOwner bool)
 		switch v.Role {
 		case "collaborator":
 			if v.Person != nil {
+				meta := s.loadWorldMeta()
+				// Match `player.ts:93-95`: reject collaborators impersonating the operator ID.
+				if meta.UserID != "" && v.Person.ID == meta.UserID {
+					return "", false
+				}
 				return v.Person.ID, false
 			}
 			return "", false
@@ -163,8 +168,15 @@ func (s *Server) characterSkillSummary(charID string) string {
 	sb.WriteString("\n\nAvailable character/world skills:")
 	for _, n := range names {
 		desc := ""
-		if len(found[n]) > 0 {
-			desc = strings.TrimSpace(found[n][0].Description)
+		copies := found[n]
+		if len(copies) > 0 {
+			desc = strings.TrimSpace(copies[0].Description)
+			for _, cp := range copies {
+				if cp.Owner == charID {
+					desc = strings.TrimSpace(cp.Description)
+					break
+				}
+			}
 		}
 		if desc != "" {
 			fmt.Fprintf(&sb, "\n- %s: %s", n, desc)
@@ -173,6 +185,93 @@ func (s *Server) characterSkillSummary(charID string) string {
 		}
 	}
 	return sb.String()
+}
+
+var skillsSyncMu sync.Mutex
+
+func (s *Server) syncCharacterSkills() map[string]any {
+	skillsSyncMu.Lock()
+	defer skillsSyncMu.Unlock()
+	core.ClearSkillCaches()
+	var extra []string
+	if s.wikiDir != "" {
+		ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")
+		if fi, err := os.Stat(ws); err == nil && fi.IsDir() {
+			extra = append(extra, ws)
+		}
+	}
+	var agentIDs []string
+	if s.store != nil {
+		if chars, err := s.store.ListCharacters(); err == nil {
+			agentIDs = make([]string, 0, len(chars))
+			for _, c := range chars {
+				agentIDs = append(agentIDs, c.ID)
+			}
+		}
+	}
+	found := skills.CharacterSkills(extra, agentIDs, skills.EngineSkills(), s.safeWorkspaceDir)
+	sharedSet := map[string]bool{}
+	ownSets := map[string]map[string]bool{}
+	allNames := make([]string, 0, len(found))
+	prevRevs := map[string]string{}
+	if s.store != nil {
+		_ = s.store.GetWorldJSON("skills_revisions", &prevRevs)
+	}
+	nextRevs := make(map[string]string, len(found))
+	changedSet := map[string]bool{}
+	wr := s.worldRootDir()
+	for name, copies := range found {
+		allNames = append(allNames, name)
+		for _, cp := range copies {
+			if cp.Owner == "world" {
+				sharedSet[name] = true
+			} else {
+				if ownSets[cp.Owner] == nil {
+					ownSets[cp.Owner] = map[string]bool{}
+				}
+				ownSets[cp.Owner][name] = true
+			}
+		}
+		rev := skills.SkillRevision(name, copies, wr)
+		nextRevs[name] = rev
+		if prevRevs[name] != rev {
+			changedSet[name] = true
+		}
+	}
+	goneNames := []string{}
+	for oldName := range prevRevs {
+		if _, still := nextRevs[oldName]; !still {
+			goneNames = append(goneNames, oldName)
+			changedSet[oldName] = true
+		}
+	}
+	if s.store != nil {
+		_ = s.store.SetWorldJSON("skills_revisions", nextRevs)
+	}
+	sharedNames := make([]string, 0, len(sharedSet))
+	for n := range sharedSet {
+		sharedNames = append(sharedNames, n)
+	}
+	ownNames := make(map[string][]string, len(ownSets))
+	for owner, set := range ownSets {
+		list := make([]string, 0, len(set))
+		for n := range set {
+			list = append(list, n)
+		}
+		sort.Strings(list)
+		ownNames[owner] = list
+	}
+	changedNames := make([]string, 0, len(changedSet))
+	for n := range changedSet {
+		changedNames = append(changedNames, n)
+	}
+	sort.Strings(allNames)
+	sort.Strings(sharedNames)
+	sort.Strings(changedNames)
+	sort.Strings(goneNames)
+	return map[string]any{
+		"shared": sharedNames, "own": ownNames, "changed": changedNames, "gone": goneNames, "skills": allNames,
+	}
 }
 
 // registerWiredRoutes mounts the full ported internal/* HTTP packages directly:
@@ -190,7 +289,6 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			s.stage.Configure(stCfg)
 		}
 	}
-	meta := s.loadWorldMeta()
 	zeroSpeed := 0.0
 	_, _, initSimSec := s.world.State()
 	initTimeMS := int64(initSimSec * 1000)
@@ -207,7 +305,9 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 		Store:        sqliteClockStore{st: s.store},
 		InitialTime:  initTimeMS,
 		DefaultSpeed: defSpeed,
-		StartPaused:  os.Getenv("KAZUSA_START_PAUSED") == "1",
+		// Match #291 (`clock/register.ts:52-55`): every world starts paused; KAZUSA_LOADED_SAVE only clears stale hold.
+		StartPaused: true,
+		LoadedSave:  os.Getenv("KAZUSA_LOADED_SAVE") == "1",
 	})
 	if err == nil {
 		_ = clk.Init()
@@ -248,7 +348,15 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 
 	s.desiresSvc = &desires.Service{
 		Config: s.pluginDesiresConfig(),
-		Cast:   s.characterIDs,
+		Cast: func() []string {
+			roster := s.castRosterMap()
+			ids := make([]string, 0, len(roster))
+			for id := range roster {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			return ids
+		},
 		Entries: func() map[string]desires.DesireRecord {
 			out := make(map[string]desires.DesireRecord)
 			for _, id := range s.store.ListAgentIDs("desires") {
@@ -282,7 +390,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				return characters.ViewerInfo{ID: "", Role: "visitor"}
 			}
 		}
-		return characters.ViewerInfo{ID: meta.UserID, Role: "owner"}
+		return characters.ViewerInfo{ID: s.loadWorldMeta().UserID, Role: "owner"}
 	}
 	var deletedBackup map[string]store.Character
 	deletedBackup = make(map[string]store.Character)
@@ -294,12 +402,13 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if s.stage == nil {
 				return
 			}
+			s.playMu.Lock()
+			defer s.playMu.Unlock()
 			pc := s.playingActorFor(personID)
 			if pc == nil || pc.ID == "" {
 				return
 			}
-			_, _, simSec := s.world.State()
-			simMS := int64(simSec * 1000)
+			simMS := s.currentSimMS()
 			sr := s.stage.Get(pc.ID)
 			playedSince := sr.PlayedSince
 			if playedSince <= 0 {
@@ -307,18 +416,19 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			}
 			wasBroughtOn := sr.BroughtOn
 			wasActivity := sr.Activity
-			_ = s.stage.ReleasePlayer(pc.ID, simMS)
+			if err := s.stage.ReleasePlayer(pc.ID, simMS); err != nil {
+				fmt.Fprintf(os.Stderr, "[stage] absence release failed for %s: %v\n", pc.ID, err)
+				return
+			}
 			if wasActivity != nil {
 				s.finishPlayedActivity(pc.ID, *wasActivity, simMS)
 			}
-			if wasBroughtOn && personID != meta.UserID && personID != "owner" {
+			if meta := s.loadWorldMeta(); wasBroughtOn && personID != meta.UserID && personID != "owner" {
 				// Match stage/register.ts:173-181: resume desires before sending brought-on character offstage.
-				var desRec desires.DesireRecord
-				if s.store.GetAgentJSON(pc.ID, "desires", &desRec) {
-					resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, playedSince, simMS)
-					_ = s.store.SetAgentJSON(pc.ID, "desires", resumed)
+				s.resumeDesiresIfElapsed(pc.ID, playedSince, simMS)
+				if err := s.stage.SetOnstage(pc.ID, false, simMS); err != nil {
+					fmt.Fprintf(os.Stderr, "[stage] absence offstage failed for %s: %v\n", pc.ID, err)
 				}
-				_ = s.stage.SetOnstage(pc.ID, false, simMS)
 				if s.msgSvc != nil {
 					s.msgSvc.Interrupt(pc.ID, nil)
 					var locRec location.LocationRecord
@@ -438,12 +548,13 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if t.IsFinished(int64(simSec * 1000)) {
 				return nil
 			}
+			endAt := t.EndAtMS
 			return &characters.CharacterTaskInfo{
 				ID:          t.ID,
 				Type:        string(t.Type),
 				Description: t.Description,
 				StartedAt:   t.StartedAtMS,
-				EndAt:       t.EndAtMS,
+				EndAt:       &endAt,
 			}
 		},
 		LookupStage: func(id string) (characters.StageRecord, bool) {
@@ -471,8 +582,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if s.stage == nil {
 				return nil
 			}
-			_, _, simSec := s.world.State()
-			simMS := int64(simSec * 1000)
+			simMS := s.currentSimMS()
 			prev := s.stage.Get(id)
 			if prev.Onstage == onstage {
 				return nil
@@ -517,18 +627,7 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			// Idle characters with no pending inbox are woken gradually by `taskman/supervisor.ts`
 			// (`maxAgentsPerTick * clockSpeed`), never all at once inside POST /kazusa/character/stage.
 			if !prev.Onstage && prev.SinceMS > 0 {
-				var desRec desires.DesireRecord
-				if s.store.GetAgentJSON(id, "desires", &desRec) {
-					dCfg := s.pluginDesiresConfig()
-					if s.desiresSvc != nil {
-						dCfg = s.desiresSvc.Config
-					}
-					resumed := desires.ResumeAfter(dCfg, desRec, prev.SinceMS, simMS)
-					_ = s.store.SetAgentJSON(id, "desires", resumed)
-					if s.desiresSvc != nil {
-						s.desiresSvc.Notify(id, resumed)
-					}
-				}
+				s.resumeDesiresIfElapsed(id, prev.SinceMS, simMS)
 			}
 			var locRec location.LocationRecord
 			if !s.store.GetAgentJSON(id, "location", &locRec) || locRec.PlaceID == "" {
@@ -581,21 +680,18 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			// Serialize concurrent play/stage transitions (`stage/register.ts` playControl queue).
 			s.playMu.Lock()
 			defer s.playMu.Unlock()
-			// Matches characters/http.ts:350-380 & stage/register.ts:162-201:
-			// HTTP `play` permission is enforced by `withKazusaAccess`; reject if already played by someone else.
-			if characterID != "" {
-				if curRec := s.stage.Get(characterID); curRec.PlayedBy != "" && curRec.PlayedBy != personID {
-					return fmt.Errorf("%s is already being played.", characterID)
-				}
-			}
-			_, _, simSec := s.world.State()
-			simMS := int64(simSec * 1000)
+			simMS := s.currentSimMS()
 			cur := ""
 			if pc := s.playingActorFor(personID); pc != nil {
 				cur = pc.ID
 			}
-			if guard != nil && !guard(cur) {
+			if cur == characterID || (guard != nil && !guard(cur)) {
 				return nil
+			}
+			if characterID != "" {
+				if curRec := s.stage.Get(characterID); curRec.PlayedBy != "" && curRec.PlayedBy != personID {
+					return fmt.Errorf("%s is already being played.", characterID)
+				}
 			}
 			if cur != "" && cur != characterID {
 				sr := s.stage.Get(cur)
@@ -606,18 +702,18 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 				wasBroughtOn := sr.BroughtOn
 				wasPlayedBy := sr.PlayedBy
 				wasActivity := sr.Activity
-				_ = s.stage.ReleasePlayer(cur, simMS)
+				if err := s.stage.ReleasePlayer(cur, simMS); err != nil {
+					return err
+				}
 				if wasActivity != nil {
 					s.finishPlayedActivity(cur, *wasActivity, simMS)
 				}
 				// Match stage/register.ts:171-181: resume desires before sending brought-on collaborator character offstage.
-				if wasBroughtOn && wasPlayedBy != "" && wasPlayedBy != meta.UserID && wasPlayedBy != "owner" {
-					var desRec desires.DesireRecord
-					if s.store.GetAgentJSON(cur, "desires", &desRec) {
-						resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, playedSince, simMS)
-						_ = s.store.SetAgentJSON(cur, "desires", resumed)
+				if meta := s.loadWorldMeta(); wasBroughtOn && wasPlayedBy != "" && wasPlayedBy != meta.UserID && wasPlayedBy != "owner" {
+					s.resumeDesiresIfElapsed(cur, playedSince, simMS)
+					if err := s.stage.SetOnstage(cur, false, simMS); err != nil {
+						fmt.Fprintf(os.Stderr, "[stage] release offstage failed for %s: %v\n", cur, err)
 					}
-					_ = s.stage.SetOnstage(cur, false, simMS)
 					if s.msgSvc != nil {
 						s.msgSvc.Interrupt(cur, nil)
 					}
@@ -646,20 +742,17 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if characterID != "" {
 				prevRec := s.stage.Get(characterID)
 				broughtOn := !prevRec.Onstage
+				// Persist stage takeover FIRST atomically so no AI turn starts or state half-mutates on error.
+				pName := s.actorName(personID)
+				if meta := s.loadWorldMeta(); personID == meta.UserID || personID == "owner" {
+					pName = meta.UserName
+				}
+				if err := s.stage.PlayAsPlayer(characterID, personID, pName, simMS, broughtOn); err != nil {
+					return err
+				}
 				if broughtOn {
 					if prevRec.SinceMS > 0 {
-						var desRec desires.DesireRecord
-						if s.store.GetAgentJSON(characterID, "desires", &desRec) {
-							dCfg := s.pluginDesiresConfig()
-							if s.desiresSvc != nil {
-								dCfg = s.desiresSvc.Config
-							}
-							resumed := desires.ResumeAfter(dCfg, desRec, prevRec.SinceMS, simMS)
-							_ = s.store.SetAgentJSON(characterID, "desires", resumed)
-							if s.desiresSvc != nil {
-								s.desiresSvc.Notify(characterID, resumed)
-							}
-						}
+						s.resumeDesiresIfElapsed(characterID, prevRec.SinceMS, simMS)
 					}
 					var locRec location.LocationRecord
 					if !s.store.GetAgentJSON(characterID, "location", &locRec) || locRec.PlaceID == "" {
@@ -671,14 +764,6 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 					if locRec.PlaceID != "" {
 						s.world.Broadcast("move", []string{characterID}, map[string]any{"location": locRec.PlaceID})
 					}
-				}
-				// Mark played first so no AI turn starts during takeover (`stage/register.ts:181-186`).
-				pName := s.actorName(personID)
-				if personID == meta.UserID || personID == "owner" {
-					pName = meta.UserName
-				}
-				if err := s.stage.PlayAsPlayer(characterID, personID, pName, simMS, broughtOn); err != nil {
-					return err
 				}
 				s.settlePlayerTakeover(characterID, simMS)
 			}
@@ -791,14 +876,18 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			chatsMu.Unlock()
 			// Clean all agent KV state namespaces (`state.ts:154-203`) by deleting rows instead of writing "null".
 			for _, ns := range []string{
-				"desires", "stats", "stage", "location", "task", "familiarity",
-				"deferred_stimuli", "records", "perception", "turn_notes",
+				"desires", "stats", "stage", "location", "task", "tasks", "familiarity",
+				"deferred_stimuli", "records", "perception", "turn_notes", "turn-notes",
 				"model_selection", "context_settings", "contextSettings", "memory",
 				"inbox", "last_deadline_fired", "pace", "brain-closings", "sleep_runs",
+				"ledger_tasks",
 			} {
 				_ = s.store.DeleteAgentState(id, ns)
 			}
 			_ = s.store.DeleteAgentState("agent:"+id, "contextSettings")
+			if s.stage != nil {
+				s.stage.Forget(id)
+			}
 			s.recordsFromMu.Lock()
 			delete(s.recordsFrom, id)
 			s.recordsFromMu.Unlock()
@@ -937,7 +1026,10 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			}
 			wsDirs := s.allWorkspaceDirs()
 			for _, remID := range outcome.Remove {
-				if _, remChanged, rerr := location.RemovePlacePages(s.wikiDir, wsDirs, remID, "", s.wikiDir, nil); rerr == nil {
+				if _, remChanged, rerr := location.RemovePlacePages(s.wikiDir, wsDirs, remID, "", s.wikiDir, nil); rerr != nil {
+					fmt.Fprintf(os.Stderr, "[location] RemovePlacePages failed for %s: %v\n", remID, rerr)
+					outcome.Skipped = append(outcome.Skipped, remID)
+				} else {
 					outcome.Changed = append(outcome.Changed, remChanged...)
 				}
 			}
@@ -1053,24 +1145,24 @@ func (s *Server) registerWiredRoutes(mux *http.ServeMux) {
 			if !knownPlace {
 				return location.LocationRecord{}, fmt.Errorf("No place called %s.", placeID)
 			}
-			_, _, simSec := s.world.State()
-			simMS := int64(simSec * 1000)
-			// Match location/register.ts:1115-1122: no-op if already standing at placeID; leave previous huddle when moving.
+			if err := s.store.MoveCharacter(actorID, placeID); err != nil {
+				return location.LocationRecord{}, err
+			}
+			simMS := s.currentSimMS()
+			// Match location/register.ts:1115-1122: no-op if already standing at placeID; onLocationMoved handles LeavePlace.
 			var prevRec location.LocationRecord
 			if s.store.GetAgentJSON(actorID, "location", &prevRec) && prevRec.PlaceID == placeID && prevRec.Trip == nil {
 				return prevRec, nil
 			}
-			if prevRec.PlaceID != "" && prevRec.PlaceID != placeID && s.msgSvc != nil {
-				s.msgSvc.LeavePlace(actorID, prevRec.PlaceID, "", simMS)
-			}
 			// Match #283 (`location/register.ts:1126`): moving somewhere else ends what a played character was doing here.
 			_ = s.setPlayedActivity(actorID, "", "", true)
-			if err := s.store.MoveCharacter(actorID, placeID); err != nil {
-				return location.LocationRecord{}, err
-			}
 			rec := location.LocationRecord{PlaceID: placeID, Since: simMS}
 			_ = s.store.SetAgentJSON(actorID, "location", rec)
-			s.onLocationMoved(actorID, rec, prevRec.PlaceID, simMS)
+			beforePlace := prevRec.PlaceID
+			if prevRec.Trip != nil {
+				beforePlace = ""
+			}
+			s.onLocationMoved(actorID, rec, beforePlace, simMS)
 			s.world.Broadcast("move", []string{actorID}, map[string]any{"location": placeID})
 			return rec, nil
 		},

@@ -8,7 +8,7 @@ import (
 )
 
 func TestIndexDBRetrieveAndRichPage(t *testing.T) {
-	raw := "---\nname: Sweets Club\neveryone: knows\n---\n\n# Sweets Club\nMeets at [[cafe]].\n\n## Notes\n\n- 2026-12-20 (chat, sure): Loves tarts\n\n## History\n\n- 2026-12-19 (news): Opened branch\n\n## Open threads\n\n- Plan weekend trip\n\n## What they think of me\n\nFriendly rival.\n"
+	raw := "---\nname: Sweets Club\nknown:\n  everyone: knows\n---\n\n# Sweets Club\nMeets at [[cafe]].\n\n## Notes\n\n- 2026-12-20 (chat, sure): Loves tarts\n\n## History\n\n- 2026-12-19 (news): Opened branch\n\n## Open threads\n\n- Plan weekend trip\n\n## What they think of me\n\nFriendly rival.\n"
 	rp := ParseRichPage(raw, "concepts/sweets.md")
 	if len(rp.Notes) != 1 || len(rp.History) != 1 || !rp.History[0].News || len(rp.OpenThreads) != 1 || rp.TheyThinkOfMe != "Friendly rival." {
 		t.Fatalf("unexpected rich page: %+v", rp)

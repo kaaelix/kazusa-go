@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -13,23 +15,27 @@ import (
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/decisions"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
 )
 
 // LocalKey mirrors `LOCAL_KEY` in kazusa-ref `providers/http.ts`.
 const LocalKey = "local"
 
-// CustomProviderIDs mirrors `CUSTOM_PROVIDER_IDS` slot pool.
+// CustomProviderIDs mirrors `CUSTOM_PROVIDER_IDS` slot pool (8 slots: custom-1..custom-8).
 var CustomProviderIDs = []string{
-	"custom-1", "custom-2", "custom-3", "custom-4", "custom-5",
-	"custom-6", "custom-7", "custom-8", "custom-9", "custom-10",
+	"custom-1", "custom-2", "custom-3", "custom-4",
+	"custom-5", "custom-6", "custom-7", "custom-8",
 }
 
 type CustomModel struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Use           string `json:"use"` // "chat" | "embedding" | "decision"
-	ContextWindow int    `json:"contextWindow,omitempty"`
-	Pictures      bool   `json:"pictures,omitempty"`
+	ID              string                  `json:"id"`
+	Name            string                  `json:"name"`
+	Use             string                  `json:"use"` // "chat" | "memory" | "decision"
+	ContextWindow   int                     `json:"contextWindow,omitempty"`
+	Pictures        bool                    `json:"pictures,omitempty"`
+	Reasoning       bool                    `json:"reasoning,omitempty"`
+	ThinkingLevels  []models.ThinkingOption `json:"thinkingLevels,omitempty"`
+	ThinkingDefault string                  `json:"thinkingDefault,omitempty"`
 }
 
 type CustomProvider struct {
@@ -43,7 +49,8 @@ var (
 	reLocalName  = regexp.MustCompile(`(?i)^([^.:]+|.+\.(local|lan|home|internal))$`)
 	reSuffixPath = regexp.MustCompile(`/(chat/completions|completions|models|embeddings|systemone)$`)
 	reVersionEnd = regexp.MustCompile(`(?i)/v\d+[a-z0-9]*$`)
-	reDecisionID = regexp.MustCompile(`(?i)(jev|decision|judge|systemone|typesafe)`)
+	reDecisionID = regexp.MustCompile(`(?i)(^|[/_-])(jev|kev|nimble|tev\d|clef|laya|d[13]|decider|decision)([-_.:]|$)`)
+	reMemoryID   = regexp.MustCompile(`(?i)embed|(^|[/_-])(bge|e5|gte)[-_]`)
 )
 
 var privatePrefixes = []netip.Prefix{
@@ -87,7 +94,7 @@ func BaseURLs(raw string) ([]string, error) {
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("invalid address: %q", raw)
 	}
-	scheme := u.Scheme
+	scheme := strings.ToLower(u.Scheme)
 	if !hasScheme {
 		if isNearby(u.Hostname()) {
 			scheme = "http"
@@ -95,9 +102,15 @@ func BaseURLs(raw string) ([]string, error) {
 			scheme = "https"
 		}
 	}
+	host := strings.ToLower(u.Host)
+	if scheme == "http" && strings.HasSuffix(host, ":80") {
+		host = strings.TrimSuffix(host, ":80")
+	} else if scheme == "https" && strings.HasSuffix(host, ":443") {
+		host = strings.TrimSuffix(host, ":443")
+	}
 	path := strings.TrimRight(u.Path, "/")
 	path = reSuffixPath.ReplaceAllString(path, "")
-	base := scheme + "://" + u.Host + path
+	base := scheme + "://" + host + path
 	if reVersionEnd.MatchString(path) {
 		return []string{base}, nil
 	}
@@ -164,21 +177,29 @@ func FreeCustomID(taken []CustomProvider, picked map[string]bool) string {
 	return free[0]
 }
 
-// CustomModels returns all player-added models for a given use (`"chat"|"embedding"|"decision"`).
+// CustomModels returns all player-added models for a given use (`"chat"|"memory"|"decision"`).
 func CustomModels(use string, providers []CustomProvider) []map[string]any {
 	var out []map[string]any
 	for _, p := range providers {
 		for _, m := range p.Models {
 			if m.Use == use {
-				out = append(out, map[string]any{
-					"id":            m.ID,
-					"name":          m.Name,
-					"use":           m.Use,
-					"contextWindow": m.ContextWindow,
-					"pictures":      m.Pictures,
-					"provider":      p.ID,
-					"address":       p.Address,
-				})
+				entry := map[string]any{
+					"id":       m.ID,
+					"name":     m.Name,
+					"use":      m.Use,
+					"provider": p.ID,
+					"address":  p.Address,
+				}
+				if m.ContextWindow > 0 {
+					entry["contextWindow"] = m.ContextWindow
+				}
+				if m.Pictures {
+					entry["pictures"] = true
+				}
+				if m.Reasoning {
+					entry["reasoning"] = true
+				}
+				out = append(out, entry)
 			}
 		}
 	}
@@ -186,16 +207,11 @@ func CustomModels(use string, providers []CustomProvider) []map[string]any {
 }
 
 func inferModelUse(id, typ string, raw map[string]any) string {
-	if typ == "decision" || reDecisionID.MatchString(id) || decisions.SaysItDecides(raw) {
+	if typ == "decision" || (reDecisionID.MatchString(id) && !reMemoryID.MatchString(typ)) || decisions.SaysItDecides(raw) {
 		return "decision"
 	}
-	if d, ok := raw["decision"].(bool); ok && d {
-		return "decision"
-	}
-	lt := strings.ToLower(typ)
-	lid := strings.ToLower(id)
-	if lt == "embedding" || strings.Contains(lid, "embed") || strings.Contains(lid, "bge-") {
-		return "embedding"
+	if reMemoryID.MatchString(id) || reMemoryID.MatchString(typ) {
+		return "memory"
 	}
 	return "chat"
 }
@@ -230,7 +246,11 @@ func ListedModels(body any) ([]CustomModel, bool) {
 		name, _ := m["name"].(string)
 		name = strings.TrimSpace(name)
 		if name == "" {
-			name = id
+			if idx := strings.LastIndexByte(id, '/'); idx >= 0 && idx+1 < len(id) {
+				name = id[idx+1:]
+			} else {
+				name = id
+			}
 		}
 		if runes := []rune(name); len(runes) > 100 {
 			name = string(runes[:100])
@@ -238,14 +258,14 @@ func ListedModels(body any) ([]CustomModel, bool) {
 		cm := CustomModel{ID: id, Name: name, Use: use}
 		if use == "chat" {
 			for _, k := range []string{"max_model_len", "context_length"} {
-				if f, ok := m[k].(float64); ok && f > 0 {
+				if f, ok := m[k].(float64); ok && f > 0 && math.Trunc(f) == f {
 					cm.ContextWindow = int(f)
 					break
 				}
 			}
 			if cm.ContextWindow == 0 {
 				if meta, ok := m["meta"].(map[string]any); ok {
-					if f, ok := meta["n_ctx_train"].(float64); ok && f > 0 {
+					if f, ok := meta["n_ctx_train"].(float64); ok && f > 0 && math.Trunc(f) == f {
 						cm.ContextWindow = int(f)
 					}
 				}
@@ -258,6 +278,42 @@ func ListedModels(body any) ([]CustomModel, bool) {
 							break
 						}
 					}
+				}
+			}
+			// Preserve provider-reported thinkingLevels / thinkingDefault when `/models` advertises them.
+			for _, tk := range []string{"thinkingLevels", "thinking_levels", "supported_thinking_levels"} {
+				if arr, ok := m[tk].([]any); ok && len(arr) > 0 {
+					opts := make([]models.ThinkingOption, 0, len(arr))
+					for _, item := range arr {
+						switch v := item.(type) {
+						case string:
+							if id := strings.TrimSpace(v); id != "" {
+								opts = append(opts, models.ThinkingOption{ID: id, Label: strings.ToUpper(id[:1]) + id[1:]})
+							}
+						case map[string]any:
+							id, _ := v["id"].(string)
+							id = strings.TrimSpace(id)
+							if id == "" {
+								continue
+							}
+							lbl, _ := v["label"].(string)
+							if strings.TrimSpace(lbl) == "" {
+								lbl = strings.ToUpper(id[:1]) + id[1:]
+							}
+							opts = append(opts, models.ThinkingOption{ID: id, Label: lbl})
+						}
+					}
+					if len(opts) > 0 {
+						cm.ThinkingLevels = opts
+						cm.Reasoning = true
+						break
+					}
+				}
+			}
+			for _, dk := range []string{"thinkingDefault", "thinking_default", "default_thinking_level"} {
+				if s, ok := m[dk].(string); ok && strings.TrimSpace(s) != "" {
+					cm.ThinkingDefault = strings.TrimSpace(s)
+					break
 				}
 			}
 		}
@@ -303,7 +359,7 @@ func LookUp(ctx context.Context, raw, key string, client *http.Client) LookupRes
 		}
 		status := resp.StatusCode
 		var body any
-		_ = json.NewDecoder(resp.Body).Decode(&body)
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body)
 		_ = resp.Body.Close()
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
 			if key != "" {

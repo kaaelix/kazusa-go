@@ -1,6 +1,7 @@
 package perception
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,10 +23,13 @@ const (
 	OutageMaxWaitMS   = int64(15 * 60_000)
 )
 
-// StimulusKeySHA256 matches `stimulusKey` in kazusa-ref `stimulus.ts`.
+// StimulusKeySHA256 matches `stimulusKey` in kazusa-ref `stimulus.ts` (without HTML escaping `<`, `>`, `&`).
 func StimulusKeySHA256(sessionKey, id string) string {
-	b, _ := json.Marshal([]string{sessionKey, id})
-	sum := sha256.Sum256(b)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode([]string{sessionKey, id})
+	sum := sha256.Sum256(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -59,6 +63,8 @@ type PendingItem struct {
 	Silence        *SilenceMeta  `json:"silence,omitempty"`
 	ByPlayer       bool          `json:"byPlayer,omitempty"`
 	OneToOne       bool          `json:"oneToOne,omitempty"`
+	Prompt         bool          `json:"prompt,omitempty"`
+	Paced          bool          `json:"paced,omitempty"`
 	Action         string        `json:"action,omitempty"` // "QUEUE_NEXT" | "STEER"
 	AtPause        bool          `json:"atPause,omitempty"`
 	ReviewAfterRun bool          `json:"reviewAfterRun,omitempty"`
@@ -102,7 +108,7 @@ func ExcerptOf(text string) string {
 	if len(r) <= ExcerptChars {
 		return s
 	}
-	return string(r[:ExcerptChars]) + "…"
+	return strings.TrimRight(string(r[:ExcerptChars-1]), " \t\n\r") + "…"
 }
 
 type BrainOutage struct {
@@ -180,6 +186,9 @@ type PerceptionState struct {
 	BrainChats    []string         `json:"brainChats,omitempty"`
 	BrainContext  string           `json:"brainContext,omitempty"`
 	Stopped       bool             `json:"stopped,omitempty"`
+	CheckedIn     string           `json:"checkedIn,omitempty"`
+	PlayerAt      int64            `json:"playerAt,omitempty"`
+	TurnAt        int64            `json:"turnAt,omitempty"`
 	Outage        BrainOutage      `json:"outage"`
 	LastFailure   *BrainFailure    `json:"lastFailure,omitempty"`
 	CurrentRunID  string           `json:"currentRunId,omitempty"`
@@ -208,11 +217,10 @@ func SavePerceptionState(st *store.Store, agentID string, ps PerceptionState) er
 	return st.SetAgentJSON(agentID, "perception", ps)
 }
 
+// InCustody returns keys currently in-flight (matching `inCustody` in kazusa-ref `perception/perception.ts:374-380`).
+// Does NOT include historical ReadKeys so cleared/read items never block pruning or clearing.
 func InCustody(ps PerceptionState) map[string]bool {
 	set := make(map[string]bool)
-	for _, k := range ps.ReadKeys {
-		set[k] = true
-	}
 	if ps.Active != nil {
 		for _, k := range ps.Active.Keys {
 			set[k] = true

@@ -353,7 +353,9 @@ func main() {
 		_, _, s := simWorld.State()
 		return int64(s * 1000)
 	})
-	friends := messaging.NewFriendsManager(st, memory.NewAlwaysKnew(workspacesDir))
+	startAre, startSet, clearAlwaysKnew := memory.NewStartingFriends(workspacesDir)
+	friends := messaging.NewFriendsManager(st, startAre)
+	friends.SetStarter(startSet)
 	msgStore, err := messaging.OpenMessageStore(messaging.MessageStoreOptions{
 		Path: filepath.Join(cfg.DataDir, "messaging_v4.sqlite"),
 		Now:  func() int64 { _, _, s := simWorld.State(); return int64(s * 1000) },
@@ -370,9 +372,12 @@ func main() {
 			return int64(s * 1000)
 		},
 		PlaceOf: func(agentID string) (messaging.PlaceRef, bool) {
+			if !stg.IsOnstage(agentID) {
+				return messaging.PlaceRef{}, false
+			}
 			var rec location.LocationRecord
 			placeID := ""
-			if st.GetAgentJSON(agentID, "location", &rec) && rec.PlaceID != "" {
+			if st.GetAgentJSON(agentID, "location", &rec) && (rec.PlaceID != "" || rec.Trip != nil) {
 				if rec.Trip != nil {
 					_, _, sec := simWorld.State()
 					pos := location.PositionAt(rec, int64(sec*1000))
@@ -385,19 +390,32 @@ func main() {
 				}
 			}
 			if placeID == "" {
-				if chars, err := st.ListCharacters(); err == nil {
-					for _, c := range chars {
-						if c.ID == agentID && c.Location != "" {
-							placeID = c.Location
-							break
-						}
-					}
+				if c, ok := st.GetCharacter(agentID); ok && c.Location != "" {
+					placeID = c.Location
 				}
 			}
 			if placeID == "" {
 				return messaging.PlaceRef{}, false
 			}
 			return messaging.PlaceRef{PlaceID: placeID, Title: wm.PlaceLabel(placeID)}, true
+		},
+		WayOf: func(agentID string) (messaging.PlaceRef, bool) {
+			if !stg.IsOnstage(agentID) {
+				return messaging.PlaceRef{}, false
+			}
+			var rec location.LocationRecord
+			if !st.GetAgentJSON(agentID, "location", &rec) || rec.Trip == nil {
+				return messaging.PlaceRef{}, false
+			}
+			_, _, sec := simWorld.State()
+			pos := location.PositionAt(rec, int64(sec*1000))
+			if pos.Kind != "traveling" || pos.Trip == nil {
+				return messaging.PlaceRef{}, false
+			}
+			return messaging.PlaceRef{
+				PlaceID: "way:" + pos.Trip.TaskID,
+				Title:   "On the way to " + wm.PlaceLabel(pos.Trip.To),
+			}, true
 		},
 		NameOf: func(id string) string {
 			if id == "" || id == "owner" || id == "user:sensei" || id == userID {
@@ -445,11 +463,86 @@ func main() {
 	// Unified simulation now runs exclusively through taskman + perception + runCharacterTurn
 	// (avoids legacy engine.RunLoop duplicate LLM turns & non-v4 writes).
 
+	// Match #291 (`models/ready.ts`): gate automated model calls until startup catalog read finishes.
+	modelsDone := models.ModelsLoading()
+	percEngine.SetModelsReady(models.ModelsReady)
+	messaging.SetChunkIndexModelsReady(models.ModelsReady)
 	rt := runtime.New()
 	api := httpapi.NewServer(cfg, st, simWorld, wm, engine, stg, traces, llm, tts, discord, wikiDir, workspacesDir)
+	api.SetModelsReady(models.ModelsReady)
 	api.AttachPhase1Engines(msgDB, friends, memIdx, percEngine)
+	api.AttachAlwaysKnewClearer(clearAlwaysKnew)
 	api.AttachMessagingService(msgStore, msgSvc)
 	api.AttachDecisionDB(decDB)
+	go func() {
+		defer modelsDone()
+		// Match #291 (`models/register.ts`): START_RETRY_MS = [0,1,2,4,8]s bounded by START_LIMIT_MS = 60s.
+		warmCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		type provTarget struct {
+			baseURL string
+			apiKey  string
+		}
+		targets := make([]provTarget, 0, 4)
+		seen := map[string]bool{}
+		addTarget := func(baseURL, apiKey string) {
+			u := strings.TrimSpace(baseURL)
+			if u == "" || seen[u] {
+				return
+			}
+			seen[u] = true
+			targets = append(targets, provTarget{baseURL: u, apiKey: apiKey})
+		}
+		if cfg.DefaultBaseURL != "" {
+			addTarget(cfg.DefaultBaseURL, cfg.DefaultKey)
+		}
+		if configured, err := st.ListConfiguredProviders(); err == nil {
+			for _, pid := range configured {
+				if key, baseURL, _, ok := st.GetProviderKey(pid); ok && baseURL != "" {
+					addTarget(baseURL, key)
+				}
+			}
+		}
+		sel := models.NewSelectionStore(st).Read("")
+		for _, ref := range []string{sel.Model, sel.Decision, sel.Embedding, sel.Picture} {
+			if pid, _, ok := strings.Cut(strings.TrimSpace(ref), "/"); ok && pid != "" {
+				if key, baseURL, _, ok := st.GetProviderKey(pid); ok && baseURL != "" {
+					addTarget(baseURL, key)
+				}
+			}
+		}
+		if len(targets) == 0 {
+			return
+		}
+		retryDelays := []time.Duration{0, 1 * time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}
+		for _, d := range retryDelays {
+			if d > 0 {
+				t := time.NewTimer(d)
+				select {
+				case <-warmCtx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+			allOK := true
+			for _, tgt := range targets {
+				if warmCtx.Err() != nil {
+					return
+				}
+				res := providers.LookUp(warmCtx, tgt.baseURL, tgt.apiKey, nil)
+				if res.Problem != "" || len(res.Models) == 0 {
+					allOK = false
+				}
+			}
+			if allOK {
+				return
+			}
+		}
+	}()
+	models.OnceModelsReady(func() {
+		go percEngine.Resume()
+	})
 	if wikiDir != "" {
 		vecPath := filepath.Join(filepath.Dir(wikiDir), "memory-vectors.sqlite")
 		if vs, err := memory.OpenVectorStore(vecPath); err == nil {
@@ -469,6 +562,7 @@ func main() {
 	}
 	api.AttachRecorder(recorder.New(recDir, recEnabled))
 	api.AttachRuntime(rt)
+	defer api.StopStoriesRunner()
 	// Match index.ts:703-715: auto-play `defaultUserCharacter` on an untouched world when nobody is playing yet.
 	if wikiDir != "" {
 		worldDir := filepath.Dir(filepath.Dir(wikiDir))

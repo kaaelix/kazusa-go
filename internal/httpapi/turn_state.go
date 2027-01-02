@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
@@ -17,7 +17,6 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/providers"
-	"github.com/f1yingbanana/kazusa-go/internal/scene"
 	"github.com/f1yingbanana/kazusa-go/internal/stats"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
 )
@@ -118,7 +117,6 @@ func (s *Server) skillTextLoader(agentID string) core.SkillText {
 			}
 			if ws := s.safeWorkspaceDir(agentID); ws != "" {
 				addDir(filepath.Join(ws, "skills"))
-				addDir(filepath.Join(ws, ".agents", "skills"))
 			}
 			if s.wikiDir != "" {
 				// 1. World-level skills override (`<world>/shared/skills`).
@@ -146,10 +144,12 @@ func (s *Server) skillTextLoader(agentID string) core.SkillText {
 }
 
 func (s *Server) appendTaskLedger(agentID, text string, simMS int64, kind string, payload map[string]any) {
-	if s.ledger == nil || agentID == "" || strings.TrimSpace(text) == "" {
+	if s.ledger == nil || agentID == "" || (strings.TrimSpace(text) == "" && kind == "") {
 		return
 	}
-	_ = s.ledger.Append(agentID, "tasks", text, simMS, kind, payload)
+	if err := s.ledger.Append(agentID, "tasks", text, simMS, kind, payload); err != nil {
+		fmt.Fprintf(os.Stderr, "[taskman] ledger append failed for %s (%s): %v\n", agentID, kind, err)
+	}
 }
 
 func (s *Server) ensureFullMap() *location.FullWorldMap {
@@ -249,6 +249,8 @@ func (s *Server) settleTripArrival(agentID string, nowMS int64) string {
 	if s.store == nil || agentID == "" {
 		return ""
 	}
+	s.tripArriveMu.Lock()
+	defer s.tripArriveMu.Unlock()
 	var locRec location.LocationRecord
 	if !s.store.GetAgentJSON(agentID, "location", &locRec) || locRec.Trip == nil {
 		return ""
@@ -301,17 +303,89 @@ func (s *Server) syncAllArrivalWakes() {
 	}
 }
 
+func (s *Server) activeDesiresConfig() desires.Config {
+	if s.desiresSvc != nil {
+		return s.desiresSvc.Config
+	}
+	return s.pluginDesiresConfig()
+}
+
+func (s *Server) writeDesireRecord(agentID string, rec desires.DesireRecord) error {
+	if err := s.store.SetAgentJSON(agentID, "desires", rec); err != nil {
+		return err
+	}
+	if s.desiresSvc != nil {
+		s.desiresSvc.Notify(agentID, rec)
+	} else if s.world != nil {
+		s.world.Broadcast("desires", []string{agentID}, map[string]any{"characterId": agentID, "record": rec})
+	}
+	return nil
+}
+
+func (s *Server) resumeDesiresIfElapsed(agentID string, sinceMS, nowMS int64) {
+	var desRec desires.DesireRecord
+	if !s.store.GetAgentJSON(agentID, "desires", &desRec) {
+		return
+	}
+	anchor := desRec.AnchorAt
+	if sinceMS > anchor {
+		anchor = sinceMS
+	}
+	if nowMS <= anchor {
+		return
+	}
+	resumed := desires.ResumeAfter(s.activeDesiresConfig(), desRec, sinceMS, nowMS)
+	_ = s.writeDesireRecord(agentID, resumed)
+}
+
+func (s *Server) nextTaskWakeGen(agentID string) uint64 {
+	s.taskWakeGenMu.Lock()
+	if s.taskWakeGen == nil {
+		s.taskWakeGen = make(map[string]uint64)
+	}
+	s.taskWakeGen[agentID]++
+	g := s.taskWakeGen[agentID]
+	s.taskWakeGenMu.Unlock()
+	return g
+}
+
+func (s *Server) isCurrentTaskWakeGen(agentID string, gen uint64) bool {
+	s.taskWakeGenMu.Lock()
+	cur := s.taskWakeGen[agentID]
+	s.taskWakeGenMu.Unlock()
+	return cur == gen
+}
+
+func (s *Server) sharedStatsCatalog() *stats.CatalogFile {
+	statsPath := core.SharedDir(s.cfg.DataDir, "stats.json")
+	if s.wikiDir != "" {
+		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
+	}
+	s.statsCatMu.Lock()
+	defer s.statsCatMu.Unlock()
+	if s.statsCat == nil || s.statsCatPath != statsPath {
+		s.statsCatPath = statsPath
+		s.statsCat = stats.NewCatalogFile(statsPath, func(msg string) {
+			fmt.Fprintf(os.Stderr, "[stats] %s\n", msg)
+		})
+	}
+	return s.statsCat
+}
+
 func (s *Server) syncAllTaskWakes() {
 	s.initTaskWakes()
 	s.syncAllArrivalWakes()
 	nowMS := s.currentSimMS()
 	for _, id := range s.store.ListAgentIDs("task") {
+		gen := s.nextTaskWakeGen(id)
 		var t taskman.ActiveTask
 		if !s.store.GetAgentJSON(id, "task", &t) || t.ID == "" {
 			continue
 		}
 		if s.stage != nil && !s.stage.IsAIControlled(id) {
-			s.taskWakes.Set(id, nil)
+			if s.isCurrentTaskWakeGen(id, gen) {
+				s.taskWakes.Set(id, nil)
+			}
 			continue
 		}
 		if t.IsFinished(nowMS) {
@@ -322,7 +396,9 @@ func (s *Server) syncAllTaskWakes() {
 			}
 		}
 		endAt := t.EndAtMS
-		s.taskWakes.Set(id, &endAt)
+		if s.isCurrentTaskWakeGen(id, gen) {
+			s.taskWakes.Set(id, &endAt)
+		}
 	}
 }
 
@@ -339,28 +415,7 @@ func (s *Server) onTaskWakeFired(agentID string) {
 		if s.store.GetAgentJSON(agentID, "last_deadline_fired", &lastFired) && lastFired == deadlineKey {
 			return
 		}
-		_ = s.store.SetAgentJSON(agentID, "last_deadline_fired", deadlineKey)
-		// Re-anchor desires so the finishing task's effects settle.
-		// Matches kazusa-ref taskman/register.ts + index.ts:522-540:
-		// DO NOT delete the task lease here — keep it in store so the waking character
-		// can call `delay_task` (extending it) or `start_task` (recording priorTask + notes + company).
-		var drec desires.DesireRecord
-		if s.store.GetAgentJSON(agentID, "desires", &drec) && drec.AnchorAt > 0 {
-			settled := desires.AnchorAt(s.pluginDesiresConfig(), &drec, nowMS)
-			settled.Effects = nil
-			_ = s.store.SetAgentJSON(agentID, "desires", settled)
-		}
-		if note == "" {
-			if txt, ok, _ := s.skillTextLoader(agentID).Maybe("kazusa-deliveries#check-in", map[string]any{"activity": t.Description}); ok && txt != "" {
-				note = txt
-			} else {
-				note = fmt.Sprintf("Your activity (%s) has finished.", t.Description)
-			}
-		}
-		// Matches perception/perception.ts:1881-1891: release any DMs deferred until this task ended.
-		go s.drainDeferredStimuliFor(agentID, t.ID)
-		s.world.Broadcast("status", []string{agentID}, map[string]any{"id": agentID, "task": t})
-		// Trigger real check-in brain turn once when a task deadline fires (without leaving a duplicate Deadline in Pending).
+		// Delay marking deadline fired until after slowedUntil, busy, and LLM checks so a busy turn or transient outage retries.
 		if notBefore, slowed := s.slowedUntil(agentID, nowMS); slowed && notBefore > nowMS {
 			if s.taskWakes != nil {
 				nb := notBefore
@@ -369,6 +424,38 @@ func (s *Server) onTaskWakeFired(agentID string) {
 			return
 		}
 		busy := (s.turnQ != nil && s.turnQ.isTurnActive(agentID)) || (s.slots != nil && s.slots.HasSlotOrWaiting(agentID))
+		if s.stage != nil && !s.stage.IsAIControlled(agentID) {
+			_ = s.store.SetAgentJSON(agentID, "last_deadline_fired", deadlineKey)
+		} else if !busy {
+			bURL, _, mdl := s.loadLLMConfig("")
+			if bURL != "" && mdl != "" && s.llm != nil {
+				_ = s.store.SetAgentJSON(agentID, "last_deadline_fired", deadlineKey)
+			}
+		}
+		// Re-anchor desires so the finishing task's effects settle.
+		// Matches kazusa-ref taskman/register.ts + index.ts:522-540:
+		// DO NOT delete the task lease here — keep it in store so the waking character
+		// can call `delay_task` (extending it) or `start_task` (recording priorTask + notes + company).
+		var drec desires.DesireRecord
+		if s.store.GetAgentJSON(agentID, "desires", &drec) {
+			settled := desires.AnchorAt(s.activeDesiresConfig(), &drec, nowMS)
+			settled.Effects = nil
+			_ = s.writeDesireRecord(agentID, settled)
+		}
+		if note == "" {
+			if txt, ok, _ := s.skillTextLoader(agentID).Maybe("kazusa-deliveries#check-in", map[string]any{
+				"type": t.Type,
+				"time": contextengine.FormatSimTime(t.EndAtMS),
+				"note": "",
+			}); ok && txt != "" {
+				note = txt
+			} else {
+				note = fmt.Sprintf("Your activity (%s) has finished.", t.Description)
+			}
+		}
+		// Matches perception/perception.ts:1881-1891: release any DMs deferred until this task ended.
+		go s.drainDeferredStimuliFor(agentID, t.ID)
+		s.world.Broadcast("status", []string{agentID}, map[string]any{"id": agentID, "task": t})
 		if (s.stage == nil || s.stage.IsAIControlled(agentID)) && !busy {
 			bURL, key, mdl := s.loadLLMConfig("")
 			if bURL != "" && mdl != "" && s.llm != nil {
@@ -438,8 +525,8 @@ func (s *Server) runIdleSupervisorTick() []string {
 				ID:          t.ID,
 				Type:        t.Type,
 				Description: t.Description,
-				StartedAt:   time.UnixMilli(t.StartedAtMS).UTC().Format(time.RFC3339),
-				EndAt:       time.UnixMilli(t.EndAtMS).UTC().Format(time.RFC3339),
+				StartedAt:   time.UnixMilli(t.StartedAtMS).UTC().Format(time.RFC3339Nano),
+				EndAt:       time.UnixMilli(t.EndAtMS).UTC().Format(time.RFC3339Nano),
 			}
 		},
 		IsThinking: func(agentID string) bool {
@@ -468,6 +555,317 @@ func (s *Server) runIdleSupervisorTick() []string {
 		},
 		MaxAgentsPerTick: tmCfg.Supervisor.MaxAgentsPerTick,
 	})
+}
+
+const justLeftMinutes = 10
+
+type seenDeparture struct {
+	id      string
+	placeID string
+	toward  string
+	at      int64
+}
+
+type rememberedPlaceMatch struct {
+	id     string
+	byName bool
+}
+
+// justLeftFor mirrors `location.justLeft(agentId, at)` in kazusa-ref `location/register.ts:1528-1546`.
+func (s *Server) justLeftFor(agentID string) []messaging.JustLeftEntry {
+	if s.store == nil || agentID == "" {
+		return nil
+	}
+	simMS := s.currentSimMS()
+	var locRec location.LocationRecord
+	if !s.store.GetAgentJSON(agentID, "location", &locRec) || (locRec.PlaceID == "" && locRec.Trip == nil) {
+		if c, ok := s.store.GetCharacter(agentID); ok && c.Location != "" {
+			locRec = location.LocationRecord{PlaceID: c.Location, Since: 0}
+		} else {
+			return nil
+		}
+	}
+	pos := location.PositionAt(locRec, simMS)
+	if pos.Kind != "at" {
+		return nil
+	}
+	here := make(map[string]bool)
+	chars, _ := s.store.ListCharacters()
+	for _, c := range chars {
+		if s.stage != nil && !s.stage.IsOnstage(c.ID) {
+			continue
+		}
+		var oRec location.LocationRecord
+		otherPlace := c.Location
+		if s.store.GetAgentJSON(c.ID, "location", &oRec) && (oRec.PlaceID != "" || oRec.Trip != nil) {
+			op := location.PositionAt(oRec, simMS)
+			if op.Kind != "at" {
+				continue
+			}
+			otherPlace = op.PlaceID
+		}
+		if otherPlace == pos.PlaceID {
+			here[c.ID] = true
+		}
+	}
+	s.departuresMu.Lock()
+	list := s.departuresSeen[agentID]
+	s.departuresMu.Unlock()
+	if len(list) == 0 {
+		return nil
+	}
+	windowMS := int64(justLeftMinutes) * 60_000
+	var out []messaging.JustLeftEntry
+	for _, item := range list {
+		if item.placeID == pos.PlaceID && item.at <= simMS && simMS-item.at <= windowMS && !here[item.id] {
+			out = append(out, messaging.JustLeftEntry{
+				ID:     item.id,
+				At:     item.at,
+				Toward: item.toward,
+			})
+		}
+	}
+	return out
+}
+
+func (s *Server) recordSeenDeparture(observerID, who, placeID, toward string, at int64) {
+	if observerID == "" || who == "" || placeID == "" {
+		return
+	}
+	windowMS := int64(justLeftMinutes) * 60_000
+	s.departuresMu.Lock()
+	defer s.departuresMu.Unlock()
+	if s.departuresSeen == nil {
+		s.departuresSeen = make(map[string][]seenDeparture)
+	}
+	prev := s.departuresSeen[observerID]
+	next := make([]seenDeparture, 0, len(prev)+1)
+	for _, item := range prev {
+		if item.id != who && at-item.at <= windowMS {
+			next = append(next, item)
+		}
+	}
+	next = append(next, seenDeparture{
+		id:      who,
+		placeID: placeID,
+		toward:  toward,
+		at:      at,
+	})
+	s.departuresSeen[observerID] = next
+}
+
+// rememberedPlaces mirrors `memory.places(agentId, text, now)` in kazusa-ref `memory/register.ts:1071-1081`.
+func (s *Server) rememberedPlaces(agentID, evidence string, simMS int64) []rememberedPlaceMatch {
+	if strings.TrimSpace(evidence) == "" || agentID == "" {
+		return nil
+	}
+	mi := s.ensureFullMemoryIndex()
+	if mi == nil {
+		return nil
+	}
+	entities := memory.RetrieveFull(mi, memory.FullRetrievalRequest{
+		AgentID:  agentID,
+		Stimulus: evidence,
+		Now:      simMS,
+	})
+	var out []rememberedPlaceMatch
+	for _, ent := range entities {
+		isPlace := (ent.World != nil && ent.World.Place) || (ent.Personal != nil && ent.Personal.Place)
+		if !isPlace {
+			continue
+		}
+		hasMention := false
+		hasKeyword := false
+		for _, sig := range ent.Signals {
+			if sig == memory.SigMention {
+				hasMention = true
+			} else if sig == memory.SigKeyword {
+				hasKeyword = true
+			}
+		}
+		if !hasMention && !hasKeyword {
+			continue
+		}
+		out = append(out, rememberedPlaceMatch{id: ent.ID, byName: hasMention})
+	}
+	return out
+}
+
+// placeMeant mirrors `placeMeant()` in kazusa-ref `location/register.ts:969-996`.
+// Resolves `where` directly if it names a map place, else via `rememberedPlaces`
+// (for travel, keyword or mention matches; for stationary tasks, mention matches only).
+func (s *Server) placeMeant(fm *location.FullWorldMap, agentID, where string, at int64, moving bool) (string, error) {
+	trimmed := strings.TrimSpace(where)
+	if trimmed == "" || fm == nil {
+		return where, nil
+	}
+	if _, ok := fm.ResolvePlaceFull(where); ok {
+		return where, nil
+	}
+	raw := s.rememberedPlaces(agentID, where, at)
+	var matches []rememberedPlaceMatch
+	seen := make(map[string]bool)
+	for _, m := range raw {
+		if !(moving || m.byName) {
+			continue
+		}
+		if _, ok := fm.Places[m.id]; !ok || seen[m.id] {
+			continue
+		}
+		seen[m.id] = true
+		matches = append(matches, m)
+	}
+	if len(matches) == 1 {
+		return matches[0].id, nil
+	}
+	if len(matches) > 1 {
+		limit := len(matches)
+		if limit > 4 {
+			limit = 4
+		}
+		labels := make([]string, limit)
+		for i := 0; i < limit; i++ {
+			id := matches[i].id
+			name := fm.Places[id].Name
+			if name == "" || name == id {
+				labels[i] = "`" + id + "`"
+			} else {
+				labels[i] = fmt.Sprintf("%s `%s`", name, id)
+			}
+		}
+		if msg, ok, _ := s.skillTextLoader(agentID).Maybe("kazusa-results#where-which", map[string]any{
+			"where":  trimmed,
+			"places": strings.Join(labels, ", "),
+		}); ok && msg != "" {
+			return "", fmt.Errorf("%s", msg)
+		}
+		return "", fmt.Errorf("%q could mean several places: %s.", trimmed, strings.Join(labels, ", "))
+	}
+	return where, nil
+}
+
+// placeChangesSince mirrors `changesSince` in kazusa-ref `memory/register.ts:660-671`.
+func (s *Server) placeChangesSince(agentID, placeID string, simMS int64) []string {
+	if agentID == "" || placeID == "" {
+		return nil
+	}
+	mi := s.ensureFullMemoryIndex()
+	if mi == nil {
+		return nil
+	}
+	wp, ok := mi.World().Pages[placeID]
+	if !ok || len(wp.History) == 0 {
+		return nil
+	}
+	seen := ""
+	if pp, ok := mi.Personal(agentID)[placeID]; ok {
+		seen = pp.Seen
+	}
+	today := time.UnixMilli(simMS).UTC().Format("2006-01-02")
+	var out []string
+	for _, line := range wp.History {
+		if line.Date <= today && (seen == "" || line.Date > seen) {
+			if t := strings.TrimSpace(line.Text); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// rememberVisitedPlace writes a personal place stub on leave (`location/register.ts:448-458,1044-1053`).
+func (s *Server) rememberVisitedPlace(who, placeID string, at int64) {
+	if who == "" || placeID == "" {
+		return
+	}
+	fm := s.ensureFullMap()
+	if fm == nil {
+		return
+	}
+	pl, ok := fm.Places[placeID]
+	if !ok {
+		return
+	}
+	if ws := s.safeWorkspaceDir(who); ws != "" {
+		_, _ = location.WritePlaceStub(ws, location.PlaceNode{ID: pl.ID, Name: pl.Name}, at)
+	}
+}
+
+// relocateCharactersForWorldChange mirrors `repair()` in kazusa-ref `location/register.ts:1138-1194`.
+func (s *Server) relocateCharactersForWorldChange(ch location.WorldChange) []map[string]any {
+	relocated := []map[string]any{}
+	if ch.After == nil || ch.After.Map == nil {
+		return relocated
+	}
+	simMS := s.currentSimMS()
+	if s.msgSvc != nil && len(ch.Renames) > 0 {
+		for from, to := range ch.Renames {
+			s.msgSvc.RenamePlace(from, to)
+		}
+	}
+	if s.store == nil {
+		return relocated
+	}
+	var beforeMap *location.FullWorldMap
+	if ch.Before != nil {
+		beforeMap = ch.Before.Map
+	}
+	afterMap := ch.After.Map
+	chars, err := s.store.ListCharacters()
+	if err != nil {
+		return relocated
+	}
+	for _, c := range chars {
+		home := ch.After.Homes[c.ID]
+		var locRec location.LocationRecord
+		hasStored := s.store.GetAgentJSON(c.ID, "location", &locRec) && (locRec.PlaceID != "" || locRec.Trip != nil)
+		if !hasStored {
+			if ch.Before == nil {
+				continue
+			}
+			wasHome := ch.Before.Homes[c.ID]
+			if wasHome == "" || home != "" {
+				continue
+			}
+			to := location.Landing(wasHome, beforeMap, afterMap, ch.Renames, "")
+			if to == "" {
+				continue
+			}
+			_ = s.store.MoveCharacter(c.ID, to)
+			movedRec := location.LocationRecord{PlaceID: to, Since: simMS}
+			_ = s.store.SetAgentJSON(c.ID, "location", movedRec)
+			s.scheduleTripArrival(c.ID, nil)
+			s.onLocationMoved(c.ID, movedRec, "", simMS)
+			if s.world != nil {
+				s.world.Broadcast("move", []string{c.ID}, map[string]any{"location": to})
+			}
+			relocated = append(relocated, map[string]any{"id": c.ID, "from": wasHome, "to": to})
+			continue
+		}
+		next := location.ComputeRelocation(locRec, simMS, beforeMap, afterMap, ch.Renames, home)
+		if next == nil {
+			continue
+		}
+		if next.Kind == "updated" && next.Record != nil {
+			_ = s.store.SetAgentJSON(c.ID, "location", *next.Record)
+		} else if next.Kind == "moved" && next.PlaceID != "" {
+			pos := location.PositionAt(locRec, simMS)
+			from := pos.PlaceID
+			if pos.Kind == "traveling" {
+				from = pos.Near
+			}
+			_ = s.store.MoveCharacter(c.ID, next.PlaceID)
+			movedRec := location.LocationRecord{PlaceID: next.PlaceID, Since: simMS}
+			_ = s.store.SetAgentJSON(c.ID, "location", movedRec)
+			s.scheduleTripArrival(c.ID, nil)
+			s.onLocationMoved(c.ID, movedRec, from, simMS)
+			if s.world != nil {
+				s.world.Broadcast("move", []string{c.ID}, map[string]any{"location": next.PlaceID})
+			}
+			relocated = append(relocated, map[string]any{"id": c.ID, "from": from, "to": next.PlaceID})
+		}
+	}
+	return relocated
 }
 
 // onLocationMoved mirrors `moved()` + `leave()` + `sight()` in kazusa-ref `location/register.ts:610-773`.
@@ -572,22 +970,6 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 	}
 
 	count := 0
-	// Record visited personal place stub (`location/register.ts:446-459,1039` + `memory/register.ts:976`).
-	if fm != nil && who != "" {
-		if ws := s.safeWorkspaceDir(who); ws != "" {
-			if before != "" && before != after {
-				if pl, ok := fm.Places[before]; ok {
-					_, _ = location.WritePlaceStub(ws, location.PlaceNode{ID: pl.ID, Name: pl.Name}, at)
-				}
-			}
-			if after != "" {
-				if pl, ok := fm.Places[after]; ok {
-					_, _ = location.WritePlaceStub(ws, location.PlaceNode{ID: pl.ID, Name: pl.Name}, at)
-				}
-				s.recordFamiliarityUse(who, []string{after}, at)
-			}
-		}
-	}
 	// 1. Departure: notify anyone who noticed `who` at `before` (and isn't in the same huddle), then leave huddles.
 	if before != "" && before != after {
 		huddled := make(map[string]bool)
@@ -624,6 +1006,10 @@ func (s *Server) onLocationMoved(who string, current location.LocationRecord, be
 					nextNoticed = append(nextNoticed, nid)
 				}
 			}
+			if !noticed && !huddled[other] {
+				continue
+			}
+			s.recordSeenDeparture(other, who, before, toward, at)
 			if !noticed {
 				continue
 			}
@@ -787,32 +1173,42 @@ func (s *Server) settlePlayerTakeover(id string, atMS int64) {
 		}
 		activeTask.DurationMin = dur
 		payload := map[string]any{"taskId": activeTask.ID, "type": activeTask.Type, "description": activeTask.Description}
-		s.appendTaskLedger(id, fmt.Sprintf("Stopped %s (%s).", activeTask.Type, activeTask.Description), atMS, "task.stopped", payload)
-		_ = s.store.SetAgentJSON(id, "task", activeTask)
+		stopText := fmt.Sprintf("Stopped %s (%s).", activeTask.Type, activeTask.Description)
+		if txt, ok, _ := s.skillTextLoader(id).Maybe("kazusa-results#task-stopped", map[string]any{
+			"type": activeTask.Type, "description": activeTask.Description,
+		}); ok && strings.TrimSpace(txt) != "" {
+			stopText = strings.TrimSpace(txt)
+		}
+		s.appendTaskLedger(id, stopText, atMS, "task.stopped", payload)
+		if err := s.store.SetAgentJSON(id, "task", activeTask); err != nil {
+			fmt.Fprintf(os.Stderr, "[taskman] settle takeover task save failed for %s: %v\n", id, err)
+		}
 		payload["seq"] = journalSeq(atMS, "task.stopped", []string{id}, payload)
 		s.world.Broadcast("task.stopped", []string{id}, payload)
+		s.world.Broadcast("journal", []string{id}, map[string]any{
+			"event": map[string]any{
+				"id":      core.JournalKey(core.JournalIdentity{SimTime: float64(atMS), Kind: "task.stopped", Actors: []string{id}, Payload: payload}),
+				"seq":     payload["seq"],
+				"simTime": atMS,
+				"kind":    "task.stopped",
+				"actors":  []string{id},
+				"payload": payload,
+			},
+		})
 		s.world.Broadcast("status", []string{id}, map[string]any{"id": id, "task": activeTask})
 	}
 	var desRec desires.DesireRecord
-	var desPtr *desires.DesireRecord
-	if s.store.GetAgentJSON(id, "desires", &desRec) {
-		desPtr = &desRec
+	if !s.store.GetAgentJSON(id, "desires", &desRec) {
+		return
 	}
-	settled := desires.AnchorAt(s.pluginDesiresConfig(), desPtr, atMS)
+	settled := desires.AnchorAt(s.activeDesiresConfig(), &desRec, atMS)
 	settled.Effects = nil
-	_ = s.store.SetAgentJSON(id, "desires", settled)
-	if s.world != nil {
-		s.world.Broadcast("desires", []string{id}, map[string]any{"characterId": id, "record": settled})
-	}
+	_ = s.writeDesireRecord(id, settled)
 }
 
 // handBackCharacter mirrors `desires.resume` + `handBack: (id) => perception.idleWake(id)` (`index.ts:672`).
 func (s *Server) handBackCharacter(id string, sinceMS, nowMS int64) {
-	var desRec desires.DesireRecord
-	if s.store.GetAgentJSON(id, "desires", &desRec) {
-		resumed := desires.ResumeAfter(s.pluginDesiresConfig(), desRec, sinceMS, nowMS)
-		_ = s.store.SetAgentJSON(id, "desires", resumed)
-	}
+	s.resumeDesiresIfElapsed(id, sinceMS, nowMS)
 	if s.perception != nil {
 		s.perception.IdleWake(id, "You are back in control of yourself.")
 		_ = s.perception.Drain(id)
@@ -857,26 +1253,63 @@ func (s *Server) whereaboutsForWithLimit(agentID, fallbackLoc string, simMS int6
 			named = append(named, pid)
 		}
 	}
-	lowEvidence := strings.ToLower(evidence)
+	var cards []location.PlaceCard
 	if ws := s.safeWorkspaceDir(agentID); ws != "" {
-		for _, pc := range location.ReadPlaceCards(ws) {
+		cards = location.ReadPlaceCards(ws)
+		for _, pc := range cards {
 			if pc.PlaceID == "" {
 				continue
 			}
 			known[pc.PlaceID] = true
-			if lowEvidence != "" {
-				for _, al := range pc.Aliases {
-					if len([]rune(al)) >= 3 && strings.Contains(lowEvidence, strings.ToLower(al)) {
-						addNamed(pc.PlaceID)
-						break
+		}
+	}
+	// Match location/register.ts:1076-1105: rememberedPlaces, then places/aliases named in evidence, then MEMORY.md.
+	for _, rm := range s.rememberedPlaces(agentID, evidence, simMS) {
+		addNamed(rm.id)
+	}
+	addNamedIn := func(text string) {
+		low := strings.ToLower(text)
+		if low == "" {
+			return
+		}
+		if fm != nil {
+			for id, pl := range fm.Places {
+				matched := false
+				if len([]rune(pl.Name)) >= 3 && strings.Contains(low, strings.ToLower(pl.Name)) {
+					matched = true
+				} else {
+					for _, al := range pl.Aliases {
+						if len([]rune(al)) >= 3 && strings.Contains(low, strings.ToLower(al)) {
+							matched = true
+							break
+						}
 					}
+				}
+				if matched {
+					addNamed(id)
+				}
+			}
+		} else if s.worldMap != nil {
+			for _, pid := range location.PlacesNamedIn(s.worldMap, text) {
+				addNamed(pid)
+			}
+		}
+		for _, pc := range cards {
+			if pc.PlaceID == "" {
+				continue
+			}
+			for _, al := range pc.Aliases {
+				if len([]rune(al)) >= 3 && strings.Contains(low, strings.ToLower(al)) {
+					addNamed(pc.PlaceID)
+					break
 				}
 			}
 		}
 	}
-	if lowEvidence != "" && s.worldMap != nil {
-		for _, pid := range location.PlacesNamedIn(s.worldMap, evidence) {
-			addNamed(pid)
+	addNamedIn(evidence)
+	if ws := s.safeWorkspaceDir(agentID); ws != "" {
+		if rawMem, err := os.ReadFile(filepath.Join(ws, "MEMORY.md")); err == nil && len(rawMem) > 0 {
+			addNamedIn(string(rawMem))
 		}
 	}
 	homePlace := ""
@@ -906,11 +1339,23 @@ func (s *Server) whereaboutsForWithLimit(agentID, fallbackLoc string, simMS int6
 	var company []location.Companion
 	chars, _ := s.store.ListCharacters()
 	for _, c := range chars {
-		if c.ID == agentID || c.Location != locRec.PlaceID || (s.stage != nil && !s.stage.IsOnstage(c.ID)) {
+		if c.ID == agentID || (s.stage != nil && !s.stage.IsOnstage(c.ID)) {
 			continue
 		}
-		// When `Noticed` is recorded, filter to noticed companions plus anyone in our active huddle.
-		if len(noticedSet) > 0 && !noticedSet[c.ID] && (ownHuddle == "" || huddleOf[c.ID] != ownHuddle) {
+		var oRec location.LocationRecord
+		otherPlace := c.Location
+		if s.store.GetAgentJSON(c.ID, "location", &oRec) && (oRec.PlaceID != "" || oRec.Trip != nil) {
+			pos := location.PositionAt(oRec, simMS)
+			if pos.Kind != "at" {
+				continue
+			}
+			otherPlace = pos.PlaceID
+		}
+		if otherPlace != locRec.PlaceID {
+			continue
+		}
+		// Match location/register.ts:1479-1486: empty Noticed means nobody is noticed (except huddle mates).
+		if !noticedSet[c.ID] && (ownHuddle == "" || huddleOf[c.ID] != ownHuddle) {
 			continue
 		}
 		actType := ""
@@ -940,12 +1385,18 @@ func (s *Server) whereaboutsForWithLimit(agentID, fallbackLoc string, simMS int6
 			Huddle:   huddleOf[c.ID],
 		})
 	}
-	return location.RenderWhereabouts(fm, &locRec, simMS, location.PlaceKnowledge{
+	rendered := location.RenderWhereabouts(fm, &locRec, simMS, location.PlaceKnowledge{
 		Known:       known,
 		Named:       named,
 		Familiarity: famMap,
 		Home:        homePlace,
 	}, placesLimit, company, ownHuddle, exclude)
+	if pos := location.PositionAt(locRec, simMS); pos.Kind == "at" {
+		if changes := s.placeChangesSince(agentID, pos.PlaceID, simMS); len(changes) > 0 {
+			return rendered + "\nSince you were last here: " + strings.Join(changes, " ")
+		}
+	}
+	return rendered
 }
 
 // searchMemoryVectors runs real cosine similarity search over `shared/memory-vectors.sqlite`
@@ -1048,40 +1499,13 @@ func (s *Server) judgeLocationFeasibility(ctx context.Context, charID, from, to,
 
 // characterOutfits lists a character's non-usual outfit portraits (sorted) for `stats.StatsOf`.
 func (s *Server) characterOutfits(id string) []stats.ChoiceValue {
-	ws := s.safeWorkspaceDir(id)
-	if ws == "" {
-		return nil
-	}
-	m := scene.ReadPortraits(ws)
-	seen := map[string]bool{}
-	for _, pf := range m.Portraits {
-		if pf.Outfit != "" {
-			seen[pf.Outfit] = true
-		}
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	names := make([]string, 0, len(seen))
-	for k := range seen {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	out := make([]stats.ChoiceValue, 0, len(names))
-	for _, k := range names {
-		out = append(out, stats.ChoiceValue{Name: k})
-	}
-	return out
+	return s.characterOutfitsUnified(id)
 }
 
 // statsCatalogFor returns a character's effective stat catalog (world `shared/stats.json` + their outfits),
 // matching `statsOf(file.read(), { outfits })` in `kazusa-ref/src/stats/register.ts:200-201`.
 func (s *Server) statsCatalogFor(charID string) []stats.StatDef {
-	statsPath := core.SharedDir(s.cfg.DataDir, "stats.json")
-	if s.wikiDir != "" {
-		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
-	}
-	cat := stats.NewCatalogFile(statsPath, nil).Read()
+	cat := s.sharedStatsCatalog().Read()
 	if charID == "" {
 		return cat
 	}
@@ -1089,9 +1513,17 @@ func (s *Server) statsCatalogFor(charID string) []stats.StatDef {
 }
 
 // statsSituationFor renders formatted own, world, pair, and nearby-present stats via `stats.StatsTextFull` (`stats/register.ts`).
-func (s *Server) statsSituationFor(charID string, here []string) string {
+// When prompt is supplied, matches stats/register.ts:424-437 by extracting up to 4 backticked IDs for remote `toward` pair stats.
+func (s *Server) statsSituationFor(charID string, here []string, prompt ...string) string {
 	cat := s.statsCatalogFor(charID)
-	if len(cat) == 0 {
+	hasOwnVisible := false
+	for _, d := range cat {
+		if d.Shown != "nobody" {
+			hasOwnVisible = true
+			break
+		}
+	}
+	if !hasOwnVisible && len(here) == 0 {
 		return ""
 	}
 	var rec stats.FullRecord
@@ -1118,6 +1550,37 @@ func (s *Server) statsSituationFor(charID string, here []string) string {
 				Catalog: s.statsCatalogFor(id),
 				Record:  &pRec,
 			})
+		}
+	}
+	if len(prompt) > 0 && prompt[0] != "" {
+		const namedShown = 4
+		added := 0
+		pText := prompt[0]
+		for added < namedShown {
+			openIdx := strings.IndexByte(pText, '`')
+			if openIdx < 0 {
+				break
+			}
+			rest := pText[openIdx+1:]
+			closeIdx := strings.IndexByte(rest, '`')
+			if closeIdx < 0 {
+				break
+			}
+			cand := rest[:closeIdx]
+			pText = rest[closeIdx+1:]
+			if cand == "" || strings.ContainsAny(cand, " \t\n\r") || seen[cand] {
+				continue
+			}
+			if s.store != nil {
+				if _, ok := s.store.GetCharacter(cand); !ok {
+					if !strings.HasPrefix(cand, "user:") && !strings.HasPrefix(cand, "guest:") {
+						continue
+					}
+				}
+			}
+			seen[cand] = true
+			toward = append(toward, stats.LabelledPerson{ID: cand, Label: core.PersonLabel(s.actorName(cand), cand)})
+			added++
 		}
 	}
 	return strings.TrimSpace(stats.StatsTextFull(stats.StatsView{

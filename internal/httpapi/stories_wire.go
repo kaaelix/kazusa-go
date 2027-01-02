@@ -92,22 +92,20 @@ func (s *Server) keepStart(agentID string) {
 		return
 	}
 	s.startKeptMu.Lock()
+	defer s.startKeptMu.Unlock()
 	if s.startKept == nil {
 		s.startKept = make(map[string]bool)
 	}
 	if s.startKept[agentID] {
-		s.startKeptMu.Unlock()
 		return
 	}
-	s.startKept[agentID] = true
-	s.startKeptMu.Unlock()
-
 	ws := s.safeWorkspaceDir(agentID)
 	if ws == "" {
 		return
 	}
 	for _, folder := range []string{wikilayout.START, filepath.Join("wiki", "days"), filepath.Join("wiki", "stories")} {
 		if _, err := os.Stat(filepath.Join(ws, folder)); err == nil {
+			s.startKept[agentID] = true
 			return
 		}
 	}
@@ -121,14 +119,23 @@ func (s *Server) keepStart(agentID string) {
 		}
 	}
 	if world.WentOverADayWithSleepRuns(ws, runs) {
+		s.startKept[agentID] = true
 		return
 	}
-	_ = world.WriteStart(ws, nil)
+	if err := world.WriteStart(ws, nil); err != nil {
+		fmt.Fprintf(os.Stderr, "[stories] WriteStart failed for %s: %v\n", agentID, err)
+		return
+	}
+	s.startKept[agentID] = true
 }
 
 func (s *Server) writeOwn(agentID, file string, op func(raw string, exists bool) string) error {
 	s.keepStart(agentID)
-	return memory.ApplyOperation(file, op)
+	err := memory.ApplyOperation(file, op)
+	if err == nil {
+		s.invalidateAlwaysKnew()
+	}
+	return err
 }
 
 type lazyOwnLife struct {
@@ -342,28 +349,53 @@ func (s *Server) similarPages(agentID, about string) string {
 	if mi == nil {
 		return ""
 	}
-	q := strings.ToLower(strings.TrimSpace(about))
+	q := strings.TrimSpace(about)
 	if q == "" {
 		return ""
 	}
+	req := memory.FullRetrievalRequest{
+		AgentID:  agentID,
+		Stimulus: q,
+		Now:      s.currentSimMS(),
+	}
+	if qv := s.embedQueryVector(q); len(qv) > 0 {
+		req.QueryVector = qv
+	}
+	ranked := memory.RetrieveFull(mi, req)
 	var out []string
-	seen := map[string]bool{}
-	check := func(id, name string) {
-		if len(out) >= 5 || seen[id] {
-			return
+	for _, ent := range ranked {
+		if len(out) >= 3 {
+			break
 		}
-		if strings.Contains(strings.ToLower(id), q) || strings.Contains(strings.ToLower(name), q) || (name != "" && strings.Contains(q, strings.ToLower(name))) {
-			seen[id] = true
-			out = append(out, fmt.Sprintf("%s (`%s`)", name, id))
+		pg := ent.Personal
+		if pg == nil {
+			pg = ent.World
+		}
+		if pg == nil || pg.Kind == "day" {
+			continue
+		}
+		okSig := false
+		for _, sig := range ent.Signals {
+			if sig == memory.SigMention || sig == memory.SigKeyword || sig == memory.SigSemantic {
+				okSig = true
+				break
+			}
+		}
+		if !okSig {
+			continue
+		}
+		name := pg.Name
+		if name == "" {
+			name = ent.ID
+		}
+		summary := strings.TrimSpace(markdown.PlainLinks(pg.Summary, s.pageName))
+		if summary != "" {
+			out = append(out, fmt.Sprintf("- %s (`%s`): %s", name, ent.ID, summary))
+		} else {
+			out = append(out, fmt.Sprintf("- %s (`%s`)", name, ent.ID))
 		}
 	}
-	for id, p := range mi.Personal(agentID) {
-		check(id, p.Name)
-	}
-	for id, p := range mi.World().Pages {
-		check(id, p.Name)
-	}
-	return strings.Join(out, ", ")
+	return strings.Join(out, "\n")
 }
 
 func (s *Server) knownOrNew(agentID string, sub memorySubject, about string, isNew bool) (string, bool) {
@@ -405,29 +437,29 @@ type serverStatesReview struct {
 }
 
 func (r serverStatesReview) Text(agentID string, people []string) (string, error) {
-	cat := r.s.loadStatsCatalog()
+	cat := r.s.statsCatalogFor(agentID)
 	if len(cat) == 0 || r.s.store == nil {
 		return "", nil
 	}
+	filtered := r.s.towardThem(agentID, people)
 	var rec stats.FullRecord
 	_ = r.s.store.GetAgentJSON(agentID, "stats", &rec)
-	labelled := make([]stats.LabelledPerson, 0, len(people))
-	for _, p := range people {
+	labelled := make([]stats.LabelledPerson, 0, len(filtered))
+	for _, p := range filtered {
 		labelled = append(labelled, stats.LabelledPerson{
 			ID:    p,
-			Label: fmt.Sprintf("%s (`%s`)", r.s.actorName(p), p),
+			Label: core.PersonLabel(r.s.actorName(p), p),
 		})
 	}
 	return stats.ReviewText(cat, &rec, labelled), nil
 }
 
 func (r serverStatesReview) Apply(agentID string, people []string, answer any) error {
-	cat := r.s.loadStatsCatalog()
+	cat := r.s.statsCatalogFor(agentID)
 	if len(cat) == 0 || r.s.store == nil {
 		return nil
 	}
-	var rec stats.FullRecord
-	_ = r.s.store.GetAgentJSON(agentID, "stats", &rec)
+	filtered := r.s.towardThem(agentID, people)
 	ansMap, _ := answer.(map[string]any)
 	ownVals, _ := ansMap["own"].(map[string]any)
 	towardVals := make(map[string]map[string]any)
@@ -438,8 +470,12 @@ func (r serverStatesReview) Apply(agentID string, people []string, answer any) e
 			}
 		}
 	}
-	changes := stats.ReviewedChanges(cat, &rec, ownVals, towardVals, people)
+	r.s.statsMu.Lock()
+	var rec stats.FullRecord
+	_ = r.s.store.GetAgentJSON(agentID, "stats", &rec)
+	changes := stats.ReviewedChanges(cat, &rec, ownVals, towardVals, filtered)
 	if len(changes) == 0 {
+		r.s.statsMu.Unlock()
 		return nil
 	}
 	nowMS := r.s.currentSimMS()
@@ -448,7 +484,9 @@ func (r serverStatesReview) Apply(agentID string, people []string, answer any) e
 			Value: ch.Value, At: nowMS, By: "reviewed",
 		})
 	}
-	if err := r.s.store.SetAgentJSON(agentID, "stats", rec); err != nil {
+	err := r.s.store.SetAgentJSON(agentID, "stats", rec)
+	r.s.statsMu.Unlock()
+	if err != nil {
 		return err
 	}
 	if r.s.world != nil {
@@ -492,7 +530,14 @@ func (s *Server) evaluateStoriesDecision(ctx context.Context, agentID string, ba
 		}
 	}
 	_, _, mdl := s.loadDecisionLLMConfig()
-	s.recordDecisionUsage(agentID, s.decisionProviderName(), mdl, ju, !out.OK)
+	prov := route.Provider
+	if prov == "" {
+		prov = s.decisionProviderName()
+	}
+	if route.Model != "" {
+		mdl = route.Model
+	}
+	s.recordDecisionUsage(agentID, prov, mdl, ju, !out.OK)
 	return out
 }
 
@@ -529,8 +574,12 @@ func (s *Server) ensureStoriesRunner() *stories.Runner {
 			break
 		}
 	}
+	worldSkillsDir := ""
+	if s.wikiDir != "" {
+		worldSkillsDir = filepath.Join(filepath.Dir(s.wikiDir), "skills")
+	}
 	skillLoader := contextengine.NewSkillLoader(
-		s.worldRootDir(),
+		worldSkillsDir,
 		defaultsSkillsDir,
 		s.safeWorkspaceDir,
 	)
@@ -549,8 +598,9 @@ func (s *Server) ensureStoriesRunner() *stories.Runner {
 				for _, id := range cfg.Characters.IDs {
 					allow[id] = true
 				}
+				meta := s.loadWorldMeta()
 				for _, c := range chars {
-					if core.IsGuest(c.ID) || strings.HasPrefix(c.ID, "user:") {
+					if core.IsGuest(c.ID) || strings.HasPrefix(c.ID, "user:") || (meta.SystemAgent != "" && c.ID == meta.SystemAgent) {
 						continue
 					}
 					if cfg.Characters.Everyone || allow[c.ID] {
@@ -559,7 +609,7 @@ func (s *Server) ensureStoriesRunner() *stories.Runner {
 				}
 				return out
 			},
-			NameOf: s.actorName,
+			NameOf: s.pageName,
 			NamesOf: func(id string) []string {
 				if mi := s.ensureFullMemoryIndex(); mi != nil {
 					if p, ok := mi.World().Pages[id]; ok {
@@ -569,33 +619,42 @@ func (s *Server) ensureStoriesRunner() *stories.Runner {
 				}
 				return memory.CallNamesOf(id, nil)
 			},
-			PlaceName: s.actorName,
+			PlaceName: s.pageName,
 			Now:       func() int64 { return s.currentSimMS() },
 		},
-		Config: cfg,
+		Config:      cfg,
+		ModelsReady: s.modelsReady,
 		Text: func(ref string, values map[string]string, agentID string) string {
 			anyVals := make(map[string]any, len(values))
 			for k, v := range values {
 				anyVals[k] = v
 			}
-			if txt, ok, err := s.skillTextLoader(agentID).Maybe(ref, anyVals); err == nil && ok && txt != "" {
-				return txt
+			txt, ok, err := s.skillTextLoader(agentID).Maybe(ref, anyVals)
+			if err != nil || !ok {
+				fmt.Fprintf(os.Stderr, "[stories] missing skill section %s: %v\n", ref, err)
+				return ref
 			}
-			return ref
+			return txt
 		},
 		Ask: func(ctx context.Context, prompt string, maxTokens int) (string, error) {
 			if s.llm == nil {
 				return "", fmt.Errorf("LLM client not configured")
 			}
 			baseURL, apiKey, model := s.loadLLMConfig("")
+			if wm := s.selectionStore().Read("").Model; wm != "" {
+				if prov, mdl, ok := strings.Cut(wm, "/"); ok && prov != "" && mdl != "" {
+					if b2, k2, _ := s.loadLLMConfig(prov); b2 != "" {
+						baseURL, apiKey, model = b2, k2, mdl
+					}
+				}
+			}
 			if cfg.Model != "" {
 				if prov, mdl, ok := strings.Cut(cfg.Model, "/"); ok && prov != "" && mdl != "" {
-					if b2, k2, m2 := s.loadLLMConfig(prov); b2 != "" {
-						baseURL, apiKey, model = b2, k2, mdl
-						_ = m2
-					} else {
-						model = cfg.Model
+					b2, k2, _ := s.loadLLMConfig(prov)
+					if b2 == "" {
+						return "", fmt.Errorf("stories model provider %q not configured", prov)
 					}
+					baseURL, apiKey, model = b2, k2, mdl
 				} else {
 					model = cfg.Model
 				}
@@ -605,7 +664,7 @@ func (s *Server) ensureStoriesRunner() *stories.Runner {
 			}
 			cctx, cancel := context.WithTimeout(ctx, stories.CallTimeout)
 			defer cancel()
-			return s.llm.ChatCompletion(cctx, baseURL, apiKey, model, []providers.ChatMessage{
+			return s.llm.ChatCompletionNoReasoning(cctx, baseURL, apiKey, model, []providers.ChatMessage{
 				{Role: "user", Content: prompt},
 			}, maxTokens)
 		},

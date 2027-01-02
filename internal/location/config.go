@@ -3,6 +3,7 @@ package location
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ValidLikelihoodWords enumerates the discrete likelihood labels.
@@ -67,7 +68,7 @@ func (c LocationConfig) Validate() error {
 		if !ok {
 			return fmt.Errorf("location.likelihood missing %q", word)
 		}
-		if p < 0 || p > 1 {
+		if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
 			return fmt.Errorf("location.likelihood[%q] must be in [0, 1], got %v", word, p)
 		}
 	}
@@ -81,7 +82,7 @@ func (c LocationConfig) Validate() error {
 			return fmt.Errorf("location.fallbackLikelihood[%q] invalid word %q", k, word)
 		}
 	}
-	if c.PassWindowMinutes < 0 {
+	if math.IsNaN(c.PassWindowMinutes) || math.IsInf(c.PassWindowMinutes, 0) || c.PassWindowMinutes < 0 {
 		return fmt.Errorf("location.passWindowMinutes must be >= 0, got %v", c.PassWindowMinutes)
 	}
 	if c.JudgmentTimeoutMS <= 0 {

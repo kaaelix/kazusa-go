@@ -53,7 +53,10 @@ func (t *OwnCatalogTracker) EnsureInOwnCatalog(ctx context.Context, agentID, mod
 		return nil
 	}
 	cur, err := load(ctx, agentID, false, nil)
-	if err == nil && catalogHasModel(cur, prov, mdl) {
+	if err != nil {
+		return err
+	}
+	if catalogHasModel(cur, prov, mdl) {
 		return nil
 	}
 	key := agentID + " " + modelRef

@@ -7,16 +7,22 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/draw"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 )
 
-var stickerPictureNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+func isStickerPictureName(name string) bool {
+	return core.IsPictureName(name)
+}
+
+func isValidCutSquare(sq [3]int) bool {
+	return sq[2] > 0 && sq[2] <= 4096
+}
 
 // StickersProblem validates a raw `stickers.json` manifest object (`stickersProblem` in `stickers/stickers.ts`).
 func StickersProblem(val any) string {
@@ -30,7 +36,7 @@ func StickersProblem(val any) string {
 			return "outfits must be an object mapping outfit name to description."
 		}
 		for k, v := range om {
-			if !stickerPictureNameRe.MatchString(k) {
+			if !isStickerPictureName(k) {
 				return fmt.Sprintf("invalid outfit name %q.", k)
 			}
 			if sv, ok := v.(string); !ok || strings.TrimSpace(sv) == "" {
@@ -44,11 +50,17 @@ func StickersProblem(val any) string {
 			return "stickers must be an object."
 		}
 		for k, v := range sm {
-			if !stickerPictureNameRe.MatchString(k) {
+			if !isStickerPictureName(k) {
 				return fmt.Sprintf("invalid sticker name %q.", k)
 			}
-			if _, ok := v.(map[string]any); !ok {
+			em, ok := v.(map[string]any)
+			if !ok {
 				return fmt.Sprintf("sticker %q must be an object.", k)
+			}
+			if lv, hasLook := em["look"]; hasLook && lv != nil {
+				if ls, ok := lv.(string); !ok || strings.TrimSpace(ls) == "" {
+					return fmt.Sprintf("sticker %q look must be a non-empty string.", k)
+				}
 			}
 		}
 	}
@@ -100,15 +112,24 @@ var contentTypes = map[string]string{
 }
 
 func readManifest(path string) Manifest {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Manifest{}
+	}
 	var m Manifest
-	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &m)
+	if err := json.Unmarshal(b, &m); err != nil {
+		return Manifest{}
+	}
+	for k, e := range m.Stickers {
+		if e.Cut != nil && (!isStickerPictureName(e.Cut.Portrait) || !isValidCutSquare(e.Cut.Square)) {
+			e.Cut = nil
+			m.Stickers[k] = e
+		}
 	}
 	return m
 }
 
-func DeclaredOutfits(workspace string) map[string]string {
-	m := readManifest(filepath.Join(workspace, "stickers", "stickers.json"))
+func declaredOutfitsFromManifest(m Manifest) map[string]string {
 	out := make(map[string]string)
 	for k, v := range m.Outfits {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
@@ -118,11 +139,17 @@ func DeclaredOutfits(workspace string) map[string]string {
 	return out
 }
 
+func DeclaredOutfits(workspace string) map[string]string {
+	return declaredOutfitsFromManifest(readManifest(filepath.Join(workspace, "stickers", "stickers.json")))
+}
+
 func splitPictureName(name string, outfits map[string]string) (prefix, rest string) {
-	// Deterministic longest-prefix match instead of randomized map iteration.
+	// Deterministic longest-prefix match requiring non-empty key and rest (`picture-names.ts:7-23`).
 	keys := make([]string, 0, len(outfits))
 	for word := range outfits {
-		keys = append(keys, word)
+		if word != "" {
+			keys = append(keys, word)
+		}
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if len(keys[i]) != len(keys[j]) {
@@ -131,7 +158,7 @@ func splitPictureName(name string, outfits map[string]string) (prefix, rest stri
 		return keys[i] < keys[j]
 	})
 	for _, word := range keys {
-		if strings.HasPrefix(name, word+"-") {
+		if strings.HasPrefix(name, word+"-") && len(name) > len(word)+1 {
 			return word, name[len(word)+1:]
 		}
 	}
@@ -143,30 +170,37 @@ func splitPictureName(name string, outfits map[string]string) (prefix, rest stri
 func ReadStickers(workspace string) StickerSet {
 	dir := filepath.Join(workspace, "stickers")
 	entries, _ := os.ReadDir(dir)
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
 	manifest := readManifest(filepath.Join(dir, "stickers.json"))
-	declared := DeclaredOutfits(workspace)
+	declared := declaredOutfitsFromManifest(manifest)
 	set := StickerSet{
 		Stickers: make(map[string]Sticker),
 		Outfits:  make(map[string]string),
 	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(e.Name()))
+	seen := make(map[string]bool)
+	for _, entryName := range names {
+		rawExt := filepath.Ext(entryName)
+		ext := strings.ToLower(rawExt)
 		ct, ok := contentTypes[ext]
 		if !ok {
 			continue
 		}
-		name := strings.TrimSuffix(e.Name(), ext)
-		if !stickerPictureNameRe.MatchString(name) {
+		name := entryName[:len(entryName)-len(rawExt)]
+		if !isStickerPictureName(name) || seen[name] {
 			continue
 		}
-		full := filepath.Join(dir, e.Name())
-		fi, err := e.Info()
+		full := filepath.Join(dir, entryName)
+		fi, err := os.Stat(full)
 		if err != nil {
 			continue
 		}
+		seen[name] = true
 		mod := fi.ModTime().UnixMilli()
 		outfitWord, rest := splitPictureName(name, declared)
 		mood := strings.ReplaceAll(rest, "-", " ")
@@ -201,14 +235,14 @@ func ReadStickers(workspace string) StickerSet {
 		set.Stickers[c.Name] = stickerFromCut(c, manifest, declared, set)
 		set.Order = append(set.Order, c.Name)
 	}
-	sort.Strings(set.Order)
+	sort.Slice(set.Order, func(i, j int) bool { return set.Order[i]+"." < set.Order[j]+"." })
 	return set
 }
 
 // WornStickers returns stickers matching `worn`, or default-outfit stickers when none match.
 func WornStickers(set StickerSet, worn string) []Sticker {
 	filter := func(outfit string) []Sticker {
-		var out []Sticker
+		out := make([]Sticker, 0)
 		for _, name := range set.Order {
 			if s := set.Stickers[name]; s.OutfitWord == outfit {
 				out = append(out, s)
@@ -246,8 +280,12 @@ func RegisterHTTP(mux *http.ServeMux, workspaceOf func(id string) (string, bool)
 	mux.HandleFunc("GET /kazusa/sticker", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
 		name := r.URL.Query().Get("name")
+		if id == "" || name == "" {
+			httphelper.SendJSON(w, 404, map[string]any{"error": fmt.Sprintf("Sticker not found: %s/%s", id, name)})
+			return
+		}
 		ws, ok := workspaceOf(id)
-		if !ok || name == "" {
+		if !ok {
 			httphelper.SendJSON(w, 404, map[string]any{"error": fmt.Sprintf("Sticker not found: %s/%s", id, name)})
 			return
 		}

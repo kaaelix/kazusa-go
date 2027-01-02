@@ -258,6 +258,8 @@ func snapshotSQLiteSafe(src, dst string) error {
 type kazusaGoMachineSnapshot struct {
 	ProviderKeys [][]any
 	WorldState   map[string]string
+	UserSettings string
+	HasUserSet   bool
 }
 
 var kazusaGoMachineWorldKeys = []string{
@@ -273,7 +275,6 @@ var kazusaGoMachineWorldKeys = []string{
 	"provider_pause_on_problem",
 	"discord_bot_token",
 	"discord_links",
-	"user_settings",
 }
 
 func readKazusaGoMachineState(dataDir string) *kazusaGoMachineSnapshot {
@@ -304,6 +305,12 @@ func readKazusaGoMachineState(dataDir string) *kazusaGoMachineSnapshot {
 		if db.QueryRow(`SELECT value FROM world_state WHERE key = ?`, wk).Scan(&val) == nil {
 			snap.WorldState[wk] = val
 		}
+	}
+	// Preserve `user_settings` stored in `agent_state` under `__global__` (`core/core.go:207,216`).
+	var usVal string
+	if db.QueryRow(`SELECT value FROM agent_state WHERE agent_id = '__global__' AND kind = 'user_settings'`).Scan(&usVal) == nil {
+		snap.UserSettings = usVal
+		snap.HasUserSet = true
 	}
 	return snap
 }
@@ -336,6 +343,9 @@ func writeKazusaGoMachineStateToFile(file string, snap *kazusaGoMachineSnapshot)
 		if val, ok := snap.WorldState[wk]; ok {
 			_, _ = tx.Exec(`INSERT OR REPLACE INTO world_state (key, value) VALUES (?, ?)`, wk, val)
 		}
+	}
+	if snap.HasUserSet {
+		_, _ = tx.Exec(`INSERT OR REPLACE INTO agent_state (agent_id, kind, value) VALUES ('__global__', 'user_settings', ?)`, snap.UserSettings)
 	}
 	if err := tx.Commit(); err != nil {
 		warnings = append(warnings, "Could not commit preserved machine state: "+err.Error())

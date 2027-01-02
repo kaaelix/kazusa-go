@@ -108,18 +108,30 @@ func (b *Bus) On(hook HookName, fn HookHandler) {
 	b.mu.Unlock()
 }
 
+func isCancellableHook(h HookName) bool {
+	switch h {
+	case HookBeforeDispatch, HookBeforeAgentRun, HookBeforeAgentReply, HookBeforeToolCall:
+		return true
+	default:
+		return false
+	}
+}
+
 func (b *Bus) Emit(ctx context.Context, hook HookName, ev *HookEvent) {
 	if ev == nil {
 		ev = &HookEvent{}
 	}
 	ev.Hook = hook
-	b.mu.RLock()
+	b.mu.Lock()
 	list := append([]HookHandler(nil), b.handlers[hook]...)
 	cnt := b.counts[hook]
-	b.mu.RUnlock()
-	if cnt != nil {
-		cnt.Add(1)
+	if cnt == nil {
+		cnt = &atomic.Int64{}
+		b.counts[hook] = cnt
 	}
+	b.mu.Unlock()
+	cnt.Add(1)
+	cancellable := isCancellableHook(hook)
 	for _, fn := range list {
 		func() {
 			defer func() {
@@ -131,7 +143,7 @@ func (b *Bus) Emit(ctx context.Context, hook HookName, ev *HookEvent) {
 				log.Printf("[runtime] hook %s error: %v", hook, err)
 			}
 		}()
-		if ev.Cancel {
+		if cancellable && ev.Cancel {
 			return
 		}
 	}

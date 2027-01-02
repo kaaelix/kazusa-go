@@ -26,7 +26,7 @@ type EpisodeQuery struct {
 // within `EpisodesTokens` budget, mirroring kazusa-ref `messaging/episodes.ts`.
 func RankEpisodes(db *MessageDB, q EpisodeQuery) ([]RankedEpisode, error) {
 	if db == nil || q.Query == "" {
-		return nil, nil
+		return []RankedEpisode{}, nil
 	}
 	if q.MaxTokens <= 0 {
 		q.MaxTokens = EpisodesTokens
@@ -34,13 +34,16 @@ func RankEpisodes(db *MessageDB, q EpisodeQuery) ([]RankedEpisode, error) {
 	if q.MaxEpisodes <= 0 {
 		q.MaxEpisodes = 6
 	}
-	if q.Weights.Words == 0 {
+	if q.Weights == (RecallWeights{}) {
 		q.Weights = DefaultRecallWeights()
 	}
 
 	hits, err := db.SearchChunks(q.Query, q.ReaderID, DiversePool)
-	if err != nil || len(hits) == 0 {
-		return nil, err
+	if err != nil {
+		return []RankedEpisode{}, err
+	}
+	if len(hits) == 0 {
+		return []RankedEpisode{}, nil
 	}
 
 	maxBM25 := 0.0
@@ -49,13 +52,13 @@ func RankEpisodes(db *MessageDB, q EpisodeQuery) ([]RankedEpisode, error) {
 			maxBM25 = h.Score
 		}
 	}
-	if maxBM25 <= 0 {
-		maxBM25 = 1
-	}
 
 	candidates := make([]RankedEpisode, 0, len(hits))
 	for _, h := range hits {
-		wordShare := h.Score / maxBM25
+		wordShare := 0.0
+		if maxBM25 > 0 {
+			wordShare = h.Score / maxBM25
+		}
 		ageHours := math.Max(0, float64(q.NowMS-h.Chunk.LastAt)/3_600_000.0)
 		score := q.Weights.Words*wordShare + q.Weights.Age*math.Log1p(ageHours)
 		if q.ActiveChat != "" && h.Chunk.ChatID == q.ActiveChat {
@@ -75,10 +78,16 @@ func RankEpisodes(db *MessageDB, q EpisodeQuery) ([]RankedEpisode, error) {
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].Score > candidates[j].Score
+		if candidates[i].Score != candidates[j].Score {
+			return candidates[i].Score > candidates[j].Score
+		}
+		if candidates[i].Chunk.LastAt != candidates[j].Chunk.LastAt {
+			return candidates[i].Chunk.LastAt > candidates[j].Chunk.LastAt
+		}
+		return candidates[i].Chunk.N < candidates[j].Chunk.N
 	})
 
-	var picked []RankedEpisode
+	picked := make([]RankedEpisode, 0)
 	var pickedWords []map[string]struct{}
 	usedTokens := 0
 	for len(picked) < q.MaxEpisodes && len(candidates) > 0 {
@@ -100,8 +109,8 @@ func RankEpisodes(db *MessageDB, q EpisodeQuery) ([]RankedEpisode, error) {
 		}
 		chosen := candidates[bestIdx]
 		candidates = append(candidates[:bestIdx], candidates[bestIdx+1:]...)
-		tok := (len(chosen.Chunk.Text) + 3) / 4
-		if usedTokens > 0 && usedTokens+tok > q.MaxTokens {
+		tok := LineCost("", chosen.Chunk.Text)
+		if usedTokens+tok > q.MaxTokens {
 			continue
 		}
 		usedTokens += tok

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 )
 
@@ -11,9 +12,13 @@ func TestSlowedUntilParity(t *testing.T) {
 	cfg := DefaultSimulationSettings() // 6h, 90m, 10m
 	t0 := int64(1_700_000_000_000)
 
-	// Fresh or recently heard from player (< 6h) => full pace.
-	if _, slowed := SlowedUntil(PaceRecord{}, cfg, false, 0, t0); slowed {
-		t.Fatal("expected unset playerAt to run at full pace")
+	// Unset (clock.NEVER) or recently heard from player (< 6h) => full pace.
+	if _, slowed := SlowedUntil(PaceRecord{PlayerAt: clock.NEVER, TurnAt: clock.NEVER}, cfg, false, 0, t0); slowed {
+		t.Fatal("expected unset playerAt (clock.NEVER) to run at full pace")
+	}
+	// Unix epoch 0 is a valid timestamp (matching kazusa-ref perception/pace.test.ts:6-17).
+	if nb, slowed := SlowedUntil(PaceRecord{PlayerAt: 0, TurnAt: clock.NEVER}, cfg, false, 0, 7*3_600_000); !slowed || nb != clock.NEVER {
+		t.Fatalf("expected epoch-0 playerAt after 7h to be slowed with NEVER, got slowed=%v nb=%d", slowed, nb)
 	}
 	if _, slowed := SlowedUntil(PaceRecord{PlayerAt: t0, TurnAt: t0}, cfg, false, 0, t0+5*3_600_000); slowed {
 		t.Fatal("expected < 6h since player to run at full pace")

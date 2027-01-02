@@ -1,8 +1,10 @@
 package location
 
 import (
+	"errors"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
@@ -18,7 +20,8 @@ func ClientRecord(rec LocationRecord) LocationRecord {
 	if rec.Trip != nil {
 		tripCopy := *rec.Trip
 		if rec.Trip.Legs != nil {
-			tripCopy.Legs = append([]Leg(nil), rec.Trip.Legs...)
+			tripCopy.Legs = make([]Leg, len(rec.Trip.Legs))
+			copy(tripCopy.Legs, rec.Trip.Legs)
 		}
 		if rec.Trip.Purpose != nil {
 			p := *rec.Trip.Purpose
@@ -27,7 +30,8 @@ func ClientRecord(rec LocationRecord) LocationRecord {
 		out.Trip = &tripCopy
 	}
 	if rec.Noticed != nil {
-		out.Noticed = append([]string(nil), rec.Noticed...)
+		out.Noticed = make([]string, len(rec.Noticed))
+		copy(out.Noticed, rec.Noticed)
 	}
 	return out
 }
@@ -149,11 +153,12 @@ func RegisterLocationHTTP(mux *http.ServeMux, deps LocationHTTPDeps) {
 		}
 		res, err := deps.EditPlace(edit)
 		if err != nil {
-			if pe, ok := err.(*PlaceEditError); ok {
+			var pe *PlaceEditError
+			if errors.As(err, &pe) {
 				httphelper.SendJSON(w, pe.Status, map[string]string{"error": pe.Message})
 				return
 			}
-			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		httphelper.SendJSON(w, http.StatusOK, res)
@@ -175,7 +180,12 @@ func RegisterLocationHTTP(mux *http.ServeMux, deps LocationHTTPDeps) {
 		var body struct {
 			PlaceID string `json:"placeId"`
 		}
-		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil || body.PlaceID == "" {
+		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		placeID := strings.TrimSpace(body.PlaceID)
+		if placeID == "" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing placeId"})
 			return
 		}
@@ -186,7 +196,7 @@ func RegisterLocationHTTP(mux *http.ServeMux, deps LocationHTTPDeps) {
 		}
 		if !ok || actorID == "" {
 			httphelper.SendJSON(w, http.StatusConflict, map[string]string{
-				"error": "You are watching, not playing a character.",
+				"error": "You're watching. Play as someone to do that.",
 			})
 			return
 		}
@@ -194,7 +204,7 @@ func RegisterLocationHTTP(mux *http.ServeMux, deps LocationHTTPDeps) {
 			httphelper.SendJSON(w, http.StatusNotImplemented, map[string]string{"error": "Move not configured"})
 			return
 		}
-		rec, err := deps.PlaceActor(actorID, body.PlaceID)
+		rec, err := deps.PlaceActor(actorID, placeID)
 		if err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return

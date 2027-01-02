@@ -13,6 +13,8 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/config"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
+	"github.com/f1yingbanana/kazusa-go/internal/models"
+	"github.com/f1yingbanana/kazusa-go/internal/providers"
 	"github.com/f1yingbanana/kazusa-go/internal/sim"
 	"github.com/f1yingbanana/kazusa-go/internal/stage"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
@@ -206,8 +208,33 @@ func TestWaves123AuthPrivacyAndPlayAsParity(t *testing.T) {
 	if rec := doReq(t, h, "POST", "/kazusa/model", map[string]any{"ref": nil}, ownerH); rec.Code != http.StatusOK {
 		t.Fatalf("clear model failed: %d %s", rec.Code, rec.Body.String())
 	}
-	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": "ultra-invalid"}, ownerH); rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 for unsupported thinking level, got %d %s", rec.Code, rec.Body.String())
+	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": "ultra-invalid"}, ownerH); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid thinking level, got %d %s", rec.Code, rec.Body.String())
+	}
+	// gpt-4o-mini has no provider-reported thinkingLevels (heuristic fallback removed), so "low" -> 409.
+	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": "low"}, ownerH); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for model without reported thinkingLevels, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Register a custom model that advertises thinkingLevels ["off","low","high"] -> 200 on "low" & null clear.
+	_ = srv.store.SetWorldJSON("custom_providers", []providers.CustomProvider{{
+		ID:      "custom-1",
+		Label:   "Thinking Test",
+		Address: "http://127.0.0.1:9999/v1",
+		Models: []providers.CustomModel{{
+			ID:     "think-1",
+			Name:   "Think 1",
+			Use:    "chat",
+			Reasoning: true,
+			ThinkingLevels: []models.ThinkingOption{
+				{ID: "off", Label: "Off"},
+				{ID: "low", Label: "Low"},
+				{ID: "high", Label: "High"},
+			},
+			ThinkingDefault: "low",
+		}},
+	}})
+	if rec := doReq(t, h, "POST", "/kazusa/model", map[string]any{"ref": "custom-1/think-1"}, ownerH); rec.Code != http.StatusOK {
+		t.Fatalf("select custom thinking model failed: %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := doReq(t, h, "POST", "/kazusa/thinking", map[string]any{"level": "low"}, ownerH); rec.Code != http.StatusOK {
 		t.Fatalf("set thinking failed: %d %s", rec.Code, rec.Body.String())

@@ -46,20 +46,20 @@ func WithLead(raw, lead string) string {
 // in `MEMORY.md` (`plansOn` in kazusa-ref `memory/writes.ts:75-89`).
 func PlansOn(raw, date string) []string {
 	if raw == "" || date == "" {
-		return nil
+		return []string{}
 	}
 	title := "## Plans recorded for " + date
 	at := strings.Index(raw, title)
 	if at < 0 {
-		return nil
+		return []string{}
 	}
 	rest := raw[at+len(title):]
 	if next := reH2Start.FindStringIndex(rest); next != nil {
 		rest = rest[:next[0]]
 	}
-	var plans []string
+	plans := make([]string, 0)
 	for _, line := range strings.Split(strings.ReplaceAll(rest, "\r\n", "\n"), "\n") {
-		t := strings.TrimSpace(line)
+		t := strings.Join(strings.Fields(line), " ")
 		if t == "" {
 			continue
 		}
@@ -351,7 +351,7 @@ func WithNoteCap(raw string, capN int) string {
 }
 
 var rePlanHeading = regexp.MustCompile(`(?m)^## Plans recorded for (\d{4}-\d{2}-\d{2})[^\n]*$`)
-var rePlanSection = regexp.MustCompile(`(?m)^## Plans recorded for (\d{4}-\d{2}-\d{2})[^\n]*\n[\s\S]*?(?:^## |$)`)
+var rePlanSection = regexp.MustCompile(`(?m)^## Plans recorded for (\d{4}-\d{2}-\d{2})[^\n]*\n[\s\S]*?(?:^## |\z)`)
 
 func WithPlanHeadings(raw string, heading func(date string) string) string {
 	return rePlanHeading.ReplaceAllStringFunc(raw, func(line string) string {

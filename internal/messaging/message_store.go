@@ -59,6 +59,7 @@ type LogWindow struct {
 	Limit   int
 	Actors  []string
 	Without []string
+	Said    string // "spoken" | "texted" | "" (#293)
 }
 
 type FoundMessage struct {
@@ -238,7 +239,7 @@ func OpenMessageStore(opts MessageStoreOptions) (*MessageStore, error) {
 	}
 	dsn := opts.Path
 	if opts.Path != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", opts.Path)
+		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=mmap_size(2147483648)&_txlock=immediate", opts.Path)
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -290,7 +291,7 @@ func (s *MessageStore) ReplaceOnDisk(fn func() error) error {
 	if s.path != "" {
 		dsn := s.path
 		if s.path != ":memory:" {
-			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", s.path)
+			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=mmap_size(2147483648)&_txlock=immediate", s.path)
 		}
 		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
@@ -456,18 +457,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS temp.message_terms USING fts5vocab(main, mess
 		return err
 	}
 
-	// Rebuild chunks once if missing marker or lost.
+	// Rebuild chunks once strictly when @built row is missing or chunks were lost.
 	var built int
 	builtErr := s.db.QueryRow(`SELECT 1 FROM chunk_progress WHERE model = '@built'`).Scan(&built)
 	var hasChunk, hasMsg int
 	_ = s.db.QueryRow(`SELECT 1 FROM chunks LIMIT 1`).Scan(&hasChunk)
 	_ = s.db.QueryRow(`SELECT 1 FROM messages LIMIT 1`).Scan(&hasMsg)
-	if builtErr != nil || (hasChunk == 0 && hasMsg == 1) {
+	if builtErr != nil && builtErr != sql.ErrNoRows {
+		return builtErr
+	}
+	if builtErr == sql.ErrNoRows || (hasChunk == 0 && hasMsg == 1) {
 		tx, err := s.db.Begin()
 		if err != nil {
 			return err
 		}
-		_, _ = tx.Exec(`DELETE FROM chunks; DELETE FROM chunk_audience; DELETE FROM chunk_progress; INSERT INTO chunk_text (chunk_text) VALUES ('delete-all');`)
+		if _, err := tx.Exec(`DELETE FROM chunks; DELETE FROM chunk_audience; DELETE FROM chunk_progress; INSERT INTO chunk_text (chunk_text) VALUES ('delete-all');`); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
 		rows, err := tx.Query(`SELECT m.chat, m.id, m.sequence, m.sender, m.sender_name, c.chat_id, m.timestamp, m.settled, m.body FROM messages m JOIN chats c ON c.n = m.chat ORDER BY m.chat, m.sequence, m.id`)
 		if err != nil {
 			_ = tx.Rollback()
@@ -482,9 +489,17 @@ CREATE VIRTUAL TABLE IF NOT EXISTS temp.message_terms USING fts5vocab(main, mess
 			var chat, seq, ts int64
 			var id, sender, senderName, chatID, body string
 			var settled int
-			if err := rows.Scan(&chat, &id, &seq, &sender, &senderName, &chatID, &ts, &settled, &body); err == nil {
-				all = append(all, item{chat: chat, del: decodeDelivery(id, seq, sender, senderName, chatID, ts, settled, body)})
+			if err := rows.Scan(&chat, &id, &seq, &sender, &senderName, &chatID, &ts, &settled, &body); err != nil {
+				_ = rows.Close()
+				_ = tx.Rollback()
+				return err
 			}
+			all = append(all, item{chat: chat, del: decodeDelivery(id, seq, sender, senderName, chatID, ts, settled, body)})
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			_ = tx.Rollback()
+			return err
 		}
 		_ = rows.Close()
 		for _, it := range all {
@@ -744,23 +759,25 @@ func (s *MessageStore) Register(id string, delivery MessageDelivery, placeID str
 	if settled {
 		settledInt = 1
 	}
-	chat, ok := s.chatNumber(tx, delivery.ChatID)
-	if !ok {
-		if err := tx.QueryRow(`INSERT INTO chats (chat_id) VALUES (?) RETURNING n`, delivery.ChatID).Scan(&chat); err != nil {
-			return err
-		}
-	}
-	var existingN int64
-	err = tx.QueryRow(`SELECT n FROM messages WHERE id = ?`, id).Scan(&existingN)
+	var existingN, chat, msgSeq int64
+	err = tx.QueryRow(`SELECT n, chat, sequence FROM messages WHERE id = ?`, id).Scan(&existingN, &chat, &msgSeq)
 	if err == nil {
 		if _, err := tx.Exec(`UPDATE messages SET settled = ?, body = ? WHERE n = ?`, settledInt, body, existingN); err != nil {
 			return err
 		}
 	} else if err == sql.ErrNoRows {
+		var ok bool
+		chat, ok = s.chatNumber(tx, delivery.ChatID)
+		if !ok {
+			if err := tx.QueryRow(`INSERT INTO chats (chat_id) VALUES (?) RETURNING n`, delivery.ChatID).Scan(&chat); err != nil {
+				return err
+			}
+		}
+		msgSeq = delivery.Sequence
 		if err := tx.QueryRow(
 			`INSERT INTO messages (id, sequence, chat, sender, sender_name, timestamp, created_at, settled, body)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING n`,
-			id, delivery.Sequence, chat, delivery.Sender, delivery.SenderName,
+			id, msgSeq, chat, delivery.Sender, delivery.SenderName,
 			delivery.Timestamp, s.now(), settledInt, body,
 		).Scan(&existingN); err != nil {
 			return err
@@ -784,7 +801,7 @@ func (s *MessageStore) Register(id string, delivery MessageDelivery, placeID str
 			}
 			if _, err := tx.Exec(
 				`INSERT OR IGNORE INTO received (participant, chat, sequence, n, own, timestamp) VALUES (?, ?, ?, ?, ?, ?)`,
-				p, chat, delivery.Sequence, existingN, own, delivery.Timestamp,
+				p, chat, msgSeq, existingN, own, delivery.Timestamp,
 			); err != nil {
 				return err
 			}
@@ -800,14 +817,18 @@ func (s *MessageStore) Register(id string, delivery MessageDelivery, placeID str
 		return err
 	}
 	for _, agentID := range UnreadBy(delivery) {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO unread (agent_id, chat, sequence, n) VALUES (?, ?, ?, ?)`, agentID, chat, delivery.Sequence, existingN); err != nil {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO unread (agent_id, chat, sequence, n) VALUES (?, ?, ?, ?)`, agentID, chat, msgSeq, existingN); err != nil {
 			return err
 		}
 	}
 	if settled {
-		_, _ = tx.Exec(`DELETE FROM unsettled WHERE n = ?`, existingN)
+		if _, err := tx.Exec(`DELETE FROM unsettled WHERE n = ?`, existingN); err != nil {
+			return err
+		}
 	} else {
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO unsettled (n) VALUES (?)`, existingN)
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO unsettled (n) VALUES (?)`, existingN); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1046,11 +1067,14 @@ func (s *MessageStore) UnansweredBursts(participant, chatID string, gapMS int64)
 }
 
 func (s *MessageStore) Page(chatID, participant string, before *int64, limit int) DeliveryHistoryPage {
+	if limit <= 0 {
+		return DeliveryHistoryPage{Messages: []StoredDelivery{}, HasMore: false}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	chat, ok := s.chatNumber(s.db, chatID)
 	if !ok {
-		return DeliveryHistoryPage{}
+		return DeliveryHistoryPage{Messages: []StoredDelivery{}, HasMore: false}
 	}
 	below := int64(math.MaxInt64)
 	if before != nil {
@@ -1161,7 +1185,7 @@ func (s *MessageStore) Log(w LogWindow) []MessageDelivery {
 			args = append(args, *w.After)
 		}
 	}
-	if len(w.Actors) > 0 {
+	if w.Actors != nil {
 		aj, _ := json.Marshal(w.Actors)
 		args = append(args, string(aj), string(aj))
 		recExtra := ""
@@ -1186,6 +1210,14 @@ func (s *MessageStore) Log(w LogWindow) []MessageDelivery {
 			`m.sender NOT IN (SELECT value FROM json_each(?)) AND m.n NOT IN (SELECT r.n FROM received r WHERE r.participant IN (SELECT value FROM json_each(?))%s)`,
 			recExtra,
 		))
+	}
+	if w.Said == "spoken" || w.Said == "texted" {
+		// `+` preserves the timestamp index (matching kazusa-ref `message-database.ts:1522-1526`, #293).
+		op := "IN"
+		if w.Said == "texted" {
+			op = "NOT IN"
+		}
+		conds = append(conds, fmt.Sprintf(`+m.chat %s (SELECT n FROM chats WHERE chat_id GLOB 'huddle:*')`, op))
 	}
 	where := "1=1"
 	if len(conds) > 0 {
@@ -1494,6 +1526,9 @@ func (s *MessageStore) Find(participant string, match string, spelled *memory.Sp
 		weighted = append(weighted, memory.WeightedRows[scoredMessageRow]{Weight: t.Weight, Rows: list})
 	}
 	merged := memory.MergeTiers(weighted, func(r scoredMessageRow) int64 { return r.n }, func(r scoredMessageRow) float64 { return -r.rank })
+	if within.Limit < 0 {
+		within.Limit = 0
+	}
 	if len(merged) > within.Limit {
 		merged = merged[:within.Limit]
 	}
@@ -1829,6 +1864,9 @@ func (s *MessageStore) FindChunks(participant string, match string, spelled *mem
 		weighted = append(weighted, memory.WeightedRows[scoredChunkRow]{Weight: t.Weight, Rows: list})
 	}
 	merged := memory.MergeTiers(weighted, func(r scoredChunkRow) int64 { return r.chunk.N }, func(r scoredChunkRow) float64 { return -r.rank })
+	if within.Limit < 0 {
+		within.Limit = 0
+	}
 	if len(merged) > within.Limit {
 		merged = merged[:within.Limit]
 	}
@@ -1900,10 +1938,17 @@ func (s *MessageStore) NearestChunks(participant, model string, vectors [][]floa
 			hits[i] = FoundChunk{Chunk: h.chunk, Score: Cosine(qv, h.vec)}
 		}
 		sort.Slice(hits, func(i, j int) bool {
-			return hits[i].Score > hits[j].Score
+			if hits[i].Score != hits[j].Score {
+				return hits[i].Score > hits[j].Score
+			}
+			return hits[i].Chunk.N < hits[j].Chunk.N
 		})
-		if within.Limit > 0 && len(hits) > within.Limit {
-			hits = hits[:within.Limit]
+		lim := within.Limit
+		if lim < 0 {
+			lim = 0
+		}
+		if len(hits) > lim {
+			hits = hits[:lim]
 		}
 		out[vi] = hits
 	}

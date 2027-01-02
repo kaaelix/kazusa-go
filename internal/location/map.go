@@ -3,6 +3,7 @@ package location
 import (
 	"container/heap"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
@@ -132,22 +133,44 @@ func (m *WorldMap) neighbors(id string) []edge {
 	if !ok {
 		return nil
 	}
-	var out []edge
+	best := make(map[string]float64)
+	add := func(to string, minutes float64) {
+		if to == "" || to == id {
+			return
+		}
+		if _, exists := m.Places[to]; !exists {
+			return
+		}
+		if cur, seen := best[to]; !seen || minutes < cur {
+			best[to] = minutes
+		}
+	}
 	for _, c := range p.Connections {
 		if len(c.Ways) > 0 {
-			out = append(out, edge{to: c.To, minutes: c.Ways[0].Minutes})
+			add(c.To, c.Ways[0].Minutes)
+		}
+	}
+	for oid, other := range m.Places {
+		if oid == id {
+			continue
+		}
+		for _, c := range other.Connections {
+			if c.To == id && len(c.Ways) > 0 {
+				add(oid, c.Ways[0].Minutes)
+			}
+		}
+		if other.Parent == id {
+			add(oid, other.EntryMinutes)
 		}
 	}
 	if p.Parent != "" {
-		if _, hasParent := m.Places[p.Parent]; hasParent {
-			out = append(out, edge{to: p.Parent, minutes: p.EntryMinutes})
-		}
+		add(p.Parent, p.EntryMinutes)
 	}
-	for cid, child := range m.Places {
-		if child.Parent == id {
-			out = append(out, edge{to: cid, minutes: child.EntryMinutes})
-		}
+	out := make([]edge, 0, len(best))
+	for to, mins := range best {
+		out = append(out, edge{to: to, minutes: mins})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].to < out[j].to })
 	return out
 }
 
@@ -157,8 +180,13 @@ type pqItem struct {
 }
 type minHeap []pqItem
 
-func (h minHeap) Len() int           { return len(h) }
-func (h minHeap) Less(i, j int) bool { return h[i].dist < h[j].dist }
+func (h minHeap) Len() int { return len(h) }
+func (h minHeap) Less(i, j int) bool {
+	if h[i].dist != h[j].dist {
+		return h[i].dist < h[j].dist
+	}
+	return h[i].id < h[j].id
+}
 func (h minHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
 func (h *minHeap) Push(x any)        { *h = append(*h, x.(pqItem)) }
 func (h *minHeap) Pop() any {

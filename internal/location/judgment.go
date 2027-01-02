@@ -1,6 +1,7 @@
 package location
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -36,7 +37,14 @@ type Judgment struct {
 
 // SeededRoll is an exact 1:1 port of `seededRoll` in kazusa-ref `location/judgment.ts`.
 func SeededRoll(parts []any) float64 {
-	b, _ := json.Marshal(parts)
+	if parts == nil {
+		parts = []any{}
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(parts)
+	b := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 	sum := sha256.Sum256(b)
 	return float64(binary.BigEndian.Uint32(sum[:4])) / math.Pow(2, 32)
 }

@@ -78,7 +78,7 @@ func TestDMRoutingReadReceiptAndDeferredWake(t *testing.T) {
 		t.Fatalf("expected agent:natsu:chat:direct:yoshimi, got %q", natsuSK)
 	}
 	hdr := formatIncomingDeliveryLine("yoshimi", "Yoshimi", natsuSK, "Natsu. Where are you.", nowMS)
-	if !containsAll(hdr, "(chat:direct:yoshimi)", "Yoshimi (yoshimi)", "Natsu. Where are you.") {
+	if !containsAll(hdr, "(chat:direct:yoshimi)", "Yoshimi `yoshimi`", "Natsu. Where are you.") {
 		t.Fatalf("unexpected delivery header: %q", hdr)
 	}
 

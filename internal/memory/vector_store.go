@@ -146,16 +146,16 @@ func (vs *VectorStore) SearchTopK(query []float32, model string, limit int) ([]V
 			continue
 		}
 		sc := CosineSimilarityFloat32(query, vec)
-		if sc <= 0 {
+		if math.IsNaN(sc) || math.IsInf(sc, 0) || sc <= 0 {
 			continue
 		}
 		hits = append(hits, VectorHit{Hash: h, Model: model, Score: sc})
 		if len(hits) > limit*4 {
-			sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+			sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
 			hits = hits[:limit]
 		}
 	}
-	sort.Slice(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
+	sort.SliceStable(hits, func(i, j int) bool { return hits[i].Score > hits[j].Score })
 	if len(hits) > limit {
 		hits = hits[:limit]
 	}

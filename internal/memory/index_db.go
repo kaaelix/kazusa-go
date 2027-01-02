@@ -2,7 +2,7 @@ package memory
 
 import (
 	"database/sql"
-	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,12 +38,16 @@ CREATE TABLE IF NOT EXISTS pages (
 	body TEXT NOT NULL,
 	UNIQUE(scope, page_id)
 );
-CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(name, summary, body, content='pages', content_rowid='rowid');
+CREATE VIRTUAL TABLE IF NOT EXISTS pages_fts USING fts5(name, summary, body, content='pages', content_rowid='rowid', tokenize='porter unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS pages_ai AFTER INSERT ON pages BEGIN
 	INSERT INTO pages_fts(rowid, name, summary, body) VALUES (new.rowid, new.name, new.summary, new.body);
 END;
 CREATE TRIGGER IF NOT EXISTS pages_ad AFTER DELETE ON pages BEGIN
 	INSERT INTO pages_fts(pages_fts, rowid, name, summary, body) VALUES('delete', old.rowid, old.name, old.summary, old.body);
+END;
+CREATE TRIGGER IF NOT EXISTS pages_au AFTER UPDATE ON pages BEGIN
+	INSERT INTO pages_fts(pages_fts, rowid, name, summary, body) VALUES('delete', old.rowid, old.name, old.summary, old.body);
+	INSERT INTO pages_fts(rowid, name, summary, body) VALUES (new.rowid, new.name, new.summary, new.body);
 END;
 `
 
@@ -55,7 +59,8 @@ func OpenIndexDB(dbPath string) (*IndexDB, error) {
 	}
 	dsn := dbPath
 	if dbPath != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", dbPath)
+		u := url.URL{Scheme: "file", Path: dbPath, RawQuery: "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"}
+		dsn = u.String()
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -95,7 +100,8 @@ func (idx *IndexDB) ReplaceOnDisk(fn func() error) error {
 	if idx.path != "" {
 		dsn := idx.path
 		if idx.path != ":memory:" {
-			dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)", idx.path)
+			u := url.URL{Scheme: "file", Path: idx.path, RawQuery: "_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"}
+			dsn = u.String()
 		}
 		db, err := sql.Open("sqlite", dsn)
 		if err != nil {
@@ -130,6 +136,9 @@ func (idx *IndexDB) UpsertPage(scope string, p markdown.Page) error {
 	var body strings.Builder
 	body.WriteString(p.Lead)
 	for _, s := range p.Sections {
+		if len(s.KnownBy) > 0 {
+			continue
+		}
 		body.WriteString("\n\n")
 		body.WriteString(s.Title)
 		body.WriteString("\n")
@@ -160,23 +169,41 @@ func (idx *IndexDB) UpsertPage(scope string, p markdown.Page) error {
 		body.WriteString("\n\nWhat they think of me\n")
 		body.WriteString(p.TheyThinkOfMe)
 	}
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
 	if idx.db == nil {
 		return sql.ErrConnDone
 	}
-	_, _ = idx.db.Exec(`DELETE FROM pages WHERE scope = ? AND page_id = ?`, scope, p.ID)
-	_, err := idx.db.Exec(
+	tx, err := idx.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM pages WHERE scope = ? AND page_id = ?`, scope, p.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
 		`INSERT INTO pages (scope, page_id, name, summary, body) VALUES (?, ?, ?, ?, ?)`,
 		scope, p.ID, p.Name, p.Summary, body.String(),
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (idx *IndexDB) ReindexWikiDir(scope, wikiDir string) (int, error) {
 	count := 0
 	err := filepath.WalkDir(wikiDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+		if err != nil {
+			return nil
+		}
+		if path != wikiDir && strings.HasPrefix(d.Name(), ".") {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() || !isWikiPageFile(d.Name()) {
 			return nil
 		}
 		raw, rErr := os.ReadFile(path)
@@ -197,7 +224,11 @@ func (idx *IndexDB) SearchFTS(scope, query string, limit int) ([]IndexedHit, err
 	if limit <= 0 {
 		limit = 8
 	}
-	clean := `"` + strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`) + `"`
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return []IndexedHit{}, nil
+	}
+	clean := `"` + strings.ReplaceAll(trimmed, `"`, `""`) + `"`
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	if idx.db == nil {

@@ -4,8 +4,23 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"time"
 )
+
+var (
+	chunkIndexActiveMu    sync.Mutex
+	chunkIndexActive      = make(map[*MessageDB]bool)
+	chunkIndexMu          sync.Mutex
+	chunkIndexModelsReady func() bool
+)
+
+// SetChunkIndexModelsReady sets the optional startup readiness gate (`chunk-index.ts:21`, #291).
+func SetChunkIndexModelsReady(fn func() bool) {
+	chunkIndexMu.Lock()
+	chunkIndexModelsReady = fn
+	chunkIndexMu.Unlock()
+}
 
 const (
 	ChunkIndexBatch       = 64
@@ -49,7 +64,16 @@ func IndexChunks(ctx context.Context, db *MessageDB, embedder ChunkEmbedder, now
 	if db == nil {
 		return 0, nil
 	}
-	_ = db.CloseQuiet(nowSimMS)
+	if err := db.CloseQuiet(nowSimMS); err != nil {
+		return 0, err
+	}
+	var modelsReadyCheck func() bool
+	chunkIndexMu.Lock()
+	modelsReadyCheck = chunkIndexModelsReady
+	chunkIndexMu.Unlock()
+	if modelsReadyCheck != nil && !modelsReadyCheck() {
+		return 0, nil
+	}
 	if embedder == nil {
 		return 0, nil
 	}
@@ -60,8 +84,8 @@ func IndexChunks(ctx context.Context, db *MessageDB, embedder ChunkEmbedder, now
 	embedded := 0
 
 	for {
-		if err := ctx.Err(); err != nil {
-			return embedded, err
+		if ctx.Err() != nil {
+			return embedded, nil
 		}
 		items, through, err := db.PendingChunks(modelKey, batch)
 		if err != nil {
@@ -86,10 +110,13 @@ func IndexChunks(ctx context.Context, db *MessageDB, embedder ChunkEmbedder, now
 			vecs, err = embedder.Embed(callCtx, texts)
 			cancel()
 			if err != nil {
+				if ctx.Err() != nil {
+					return embedded, nil
+				}
 				return embedded, err
 			}
-			if err := ctx.Err(); err != nil {
-				return embedded, err
+			if ctx.Err() != nil {
+				return embedded, nil
 			}
 			if err := checkChunkVectors(vecs, len(texts)); err != nil {
 				return embedded, err
@@ -107,9 +134,26 @@ func IndexChunks(ctx context.Context, db *MessageDB, embedder ChunkEmbedder, now
 	}
 }
 
-// StartChunkIndex mirrors `startChunkIndex` with 2s polling and exponential backoff (15s -> 10m).
+// StartChunkIndex mirrors `startChunkIndex` with 2s polling, per-store singleton dedup,
+// and safe exponential backoff (15s -> 10m without bit-shift overflow).
 func StartChunkIndex(ctx context.Context, db *MessageDB, embedderFn func() ChunkEmbedder, nowSimMS func() int64, warn func(string)) {
+	if db == nil || ctx.Err() != nil {
+		return
+	}
+	chunkIndexActiveMu.Lock()
+	if chunkIndexActive[db] {
+		chunkIndexActiveMu.Unlock()
+		return
+	}
+	chunkIndexActive[db] = true
+	chunkIndexActiveMu.Unlock()
+
 	go func() {
+		defer func() {
+			chunkIndexActiveMu.Lock()
+			delete(chunkIndexActive, db)
+			chunkIndexActiveMu.Unlock()
+		}()
 		failures := 0
 		wait := time.Duration(0)
 		for {
@@ -124,19 +168,26 @@ func StartChunkIndex(ctx context.Context, db *MessageDB, embedderFn func() Chunk
 			if embedderFn != nil {
 				emb = embedderFn()
 			}
-			_, err := IndexChunks(ctx, db, emb, nowSimMS(), ChunkIndexBatch)
+			var nowMS int64
+			if nowSimMS != nil {
+				nowMS = nowSimMS()
+			}
+			_, err := IndexChunks(ctx, db, emb, nowMS, ChunkIndexBatch)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				failures++
-				mult := 1 << uint(failures-1)
-				if mult > 64 {
-					mult = 64
+				shift := failures - 1
+				if shift > 6 {
+					shift = 6
 				}
-				wait = ChunkIndexBackoff * time.Duration(mult)
+				wait = ChunkIndexBackoff * time.Duration(1<<uint(shift))
 				if wait > ChunkIndexMaxBackoff {
 					wait = ChunkIndexMaxBackoff
 				}
 				if warn != nil {
-					warn(fmt.Sprintf("chunk index failed (retry in %s): %v", wait, err))
+					warn(fmt.Sprintf("Messaging: chat chunks not embedded, trying again in %d s: %v", int(wait/time.Second), err))
 				}
 				continue
 			}

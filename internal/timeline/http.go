@@ -15,6 +15,7 @@ type QueryWindow struct {
 	Limit   int
 	Actors  []string
 	Without []string
+	Said    string // "spoken" | "texted" | "" (#293)
 }
 
 type TimelineResponse struct {
@@ -63,17 +64,21 @@ func RegisterHTTP(mux *http.ServeMux, isOwner func(*http.Request) bool, src Sour
 				}
 			}
 		}
+		hasKindsFilter := false
 		if raw := qs.Get("kinds"); raw != "" {
+			hasKindsFilter = true
 			for _, p := range strings.Split(raw, ",") {
-				if t := strings.TrimSpace(p); t != "" && ValidJournalKinds[t] {
+				if t := strings.TrimSpace(p); t != "" && ValidTimelineKinds[t] {
 					kinds = append(kinds, t)
 				}
 			}
 		}
 		wants := func(kind string) bool {
-			return len(kinds) == 0 || slices.Contains(kinds, kind)
+			return !hasKindsFilter || slices.Contains(kinds, kind)
 		}
-		owner := isOwner == nil || isOwner(r)
+		spoken := wants("message.spoken")
+		texted := wants("message.texted")
+		owner := isOwner != nil && isOwner(r)
 		win := QueryWindow{Before: before, After: after, Limit: limit + 1, Actors: actors}
 		if !owner && src.OwnerID != "" {
 			win.Without = []string{src.OwnerID}
@@ -83,8 +88,16 @@ func RegisterHTTP(mux *http.ServeMux, isOwner func(*http.Request) bool, src Sour
 		if src.Ledger != nil {
 			raw = append(raw, src.Ledger(win)...)
 		}
-		if wants("message.sent") && src.Messages != nil {
-			raw = append(raw, src.Messages(win)...)
+		if (spoken || texted) && src.Messages != nil {
+			msgWin := win
+			if !(spoken && texted) {
+				if spoken {
+					msgWin.Said = "spoken"
+				} else {
+					msgWin.Said = "texted"
+				}
+			}
+			raw = append(raw, src.Messages(msgWin)...)
 		}
 		if wants("attention.decided") && src.Decisions != nil {
 			raw = append(raw, src.Decisions(win)...)
@@ -92,7 +105,7 @@ func RegisterHTTP(mux *http.ServeMux, isOwner func(*http.Request) bool, src Sour
 
 		var filtered []JournalEvent
 		for _, e := range raw {
-			if !wants(e.Kind) {
+			if !wants(TimelineKindOf(e)) {
 				continue
 			}
 			if before != nil && int64(e.SimTime) >= *before {

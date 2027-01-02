@@ -3,6 +3,7 @@ package decisions
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -113,6 +114,20 @@ func EndpointOf(provider, root string) (Endpoint, bool) {
 	return Endpoint{URL: spec.API + path, Format: spec.Format}, true
 }
 
+func normalizedURLHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" ||
+		(strings.EqualFold(u.Scheme, "https") && port == "443") ||
+		(strings.EqualFold(u.Scheme, "http") && port == "80") {
+		return host
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]:" + port
+	}
+	return host + ":" + port
+}
+
 func IsElsewhere(provider, configuredBaseURL string) bool {
 	spec, ok := Sources[provider]
 	addr := strings.TrimSpace(configuredBaseURL)
@@ -121,10 +136,10 @@ func IsElsewhere(provider, configuredBaseURL string) bool {
 	}
 	u1, err1 := url.Parse(addr)
 	u2, err2 := url.Parse(spec.API)
-	if err1 != nil || err2 != nil || u1.Host == "" {
+	if err1 != nil || err2 != nil || u1.Hostname() == "" || u2.Hostname() == "" {
 		return true
 	}
-	return u1.Host != u2.Host
+	return normalizedURLHost(u1) != normalizedURLHost(u2)
 }
 
 func strSlice(v any) []string {
@@ -134,9 +149,11 @@ func strSlice(v any) []string {
 	}
 	out := make([]string, 0, len(arr))
 	for _, x := range arr {
-		if s, ok := x.(string); ok {
-			out = append(out, s)
+		s, ok := x.(string)
+		if !ok {
+			return nil
 		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -225,16 +242,24 @@ func DecisionModelsIn(body any, all bool, nowMS int64) ([]DecisionModel, bool) {
 		if !ok || !(all || markedDecision(row)) {
 			continue
 		}
-		if dep, ok := row["deprecated"].(float64); ok && dep > 0 && int64(dep*1000) <= nowMS {
+		if dep, ok := row["deprecated"].(float64); ok && dep != 0 && int64(dep*1000) <= nowMS {
 			continue
 		}
-		idRaw, _ := row["id"].(string)
-		keyRaw, _ := row["key"].(string)
-		mnameRaw, _ := row["model_name"].(string)
+		idRaw, hasID := row["id"].(string)
+		keyRaw, hasKey := row["key"].(string)
+		mnameRaw, hasMName := row["model_name"].(string)
 		nameRaw, _ := row["name"].(string)
-		given := firstNonEmpty(idRaw, keyRaw, mnameRaw)
+		var given string
+		switch {
+		case hasID:
+			given = idRaw
+		case hasKey:
+			given = keyRaw
+		case hasMName:
+			given = mnameRaw
+		}
 		id := given
-		if id == "" {
+		if !hasID && !hasKey && !hasMName {
 			id = strings.TrimPrefix(nameRaw, "models/")
 		}
 		if id == "" || reUnfit.MatchString(id) {
@@ -260,7 +285,16 @@ func DecisionModelsIn(body any, all bool, nowMS int64) ([]DecisionModel, bool) {
 	for _, m := range found {
 		out = append(out, m)
 	}
-	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	sort.Slice(out, func(i, j int) bool {
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, true
 }
 
@@ -300,7 +334,13 @@ func FetchDecisionModels(ctx context.Context, provider, root, key string, client
 	if client == nil {
 		client = &http.Client{Timeout: 3 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	listCtx := ctx
+	if dl, has := ctx.Deadline(); !has || time.Until(dl) > 3*time.Second {
+		var cancel context.CancelFunc
+		listCtx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(listCtx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil
 	}
@@ -320,7 +360,7 @@ func FetchDecisionModels(ctx context.Context, provider, root, key string, client
 		return nil
 	}
 	var body any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
 		return nil
 	}
 	models, ok := DecisionModelsIn(body, spec.All, time.Now().UnixMilli())

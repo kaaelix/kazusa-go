@@ -143,13 +143,21 @@ func (ss *SimulationSettingsStore) Effective() SimulationSettings {
 
 func (ss *SimulationSettingsStore) Read() SimulationSettingsResponse {
 	ss.mu.RLock()
-	ov := ss.overrides
-	inh := ss.inherited
-	ss.mu.RUnlock()
+	defer ss.mu.RUnlock()
+	eff := ss.inherited
+	if ss.overrides.SlowAfterHours != nil {
+		eff.SlowAfterHours = ss.overrides.SlowAfterHours
+	}
+	if ss.overrides.SlowTurnMinutes != nil {
+		eff.SlowTurnMinutes = *ss.overrides.SlowTurnMinutes
+	}
+	if ss.overrides.MinActivityMinutes != nil {
+		eff.MinActivityMinutes = *ss.overrides.MinActivityMinutes
+	}
 	return SimulationSettingsResponse{
-		Inherited: inh,
-		Overrides: ov,
-		Effective: ss.Effective(),
+		Inherited: ss.inherited,
+		Overrides: ss.overrides,
+		Effective: eff,
 	}
 }
 
@@ -159,7 +167,6 @@ func (ss *SimulationSettingsStore) Save(raw SimulationOverrides) (SimulationSett
 		return SimulationSettingsResponse{}, err
 	}
 	ss.mu.Lock()
-	ss.overrides = valid
 	st := ss.st
 	ss.mu.Unlock()
 	if st != nil {
@@ -167,6 +174,9 @@ func (ss *SimulationSettingsStore) Save(raw SimulationOverrides) (SimulationSett
 			return SimulationSettingsResponse{}, err
 		}
 	}
+	ss.mu.Lock()
+	ss.overrides = valid
+	ss.mu.Unlock()
 	return ss.Read(), nil
 }
 
@@ -180,28 +190,30 @@ type PaceRecord struct {
 // SlowedUntil returns the sim timestamp (ms) of a slowed character's next allowed turn,
 // or (0, false) when running at full pace. Mirrors `slowedUntil` in `perception/pace.ts:205-221`.
 func SlowedUntil(pace PaceRecord, cfg SimulationSettings, sleeping bool, taskEndMS, nowMS int64) (int64, bool) {
-	hours, ok := cfg.SlowAfterHours.(float64)
-	if !ok {
-		if ih, iok := cfg.SlowAfterHours.(int); iok {
-			hours = float64(ih)
-			ok = true
+	var hours float64
+	ok := false
+	switch v := cfg.SlowAfterHours.(type) {
+	case float64:
+		hours, ok = v, true
+	case int:
+		hours, ok = float64(v), true
+	case json.Number:
+		if f, err := v.Float64(); err == nil {
+			hours, ok = f, true
 		}
 	}
-	if !ok || hours <= 0 || pace.PlayerAt == clock.NEVER || pace.PlayerAt == 0 {
+	if !ok || math.IsNaN(hours) || math.IsInf(hours, 0) || hours <= 0 || pace.PlayerAt == clock.NEVER {
 		return 0, false
 	}
 	if nowMS-pace.PlayerAt < int64(hours*3_600_000) {
 		return 0, false
 	}
-	next := clock.NEVER
-	if pace.TurnAt != clock.NEVER && pace.TurnAt != 0 {
+	next := int64(clock.NEVER)
+	if pace.TurnAt != clock.NEVER {
 		next = pace.TurnAt + int64(cfg.SlowTurnMinutes)*60_000
 	}
 	if sleeping && taskEndMS > next {
 		next = taskEndMS
-	}
-	if next == clock.NEVER {
-		next = 0
 	}
 	return next, true
 }

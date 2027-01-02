@@ -1,9 +1,11 @@
 package memory
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +31,14 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func marshalNoEscape(v any) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return string(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+}
+
 func oneLine(s string) string {
 	return strings.TrimSpace(reMultiSpace.ReplaceAllString(s, " "))
 }
@@ -37,7 +47,12 @@ func oneLine(s string) string {
 func ApplyOperation(file string, op func(current string, exists bool) string) error {
 	for attempt := 0; attempt < maxWriteAttempts; attempt++ {
 		raw, err := os.ReadFile(file)
-		exists := err == nil
+		exists := false
+		if err == nil {
+			exists = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		before := string(raw)
 		beforeHash := ""
 		if exists {
@@ -50,6 +65,8 @@ func ApplyOperation(file string, op func(current string, exists bool) string) er
 		curHash := ""
 		if curErr == nil {
 			curHash = sha256Hex(string(curRaw))
+		} else if !errors.Is(curErr, os.ErrNotExist) {
+			return curErr
 		}
 		if curHash != beforeHash {
 			continue
@@ -79,7 +96,7 @@ func ApplyOperation(file string, op func(current string, exists bool) string) er
 		recorder.NoteWrite(file, next)
 		return nil
 	}
-	return fmt.Errorf("%s kept changing; try again", filepath.Base(file))
+	return fmt.Errorf("%s kept changing; try again.", filepath.Base(file))
 }
 
 type NewNote struct {
@@ -120,14 +137,14 @@ func WithPlan(raw, date, plan string) string {
 
 // NewPage creates a new wiki markdown page skeleton; optional personID sets `peer_id` for a visitor.
 func NewPage(name, learned string, personID ...string) string {
-	nb, _ := json.Marshal(name)
-	lb, _ := json.Marshal(learned)
+	nb := marshalNoEscape(name)
+	lb := marshalNoEscape(learned)
 	peer := ""
 	if len(personID) > 0 && personID[0] != "" {
-		pb, _ := json.Marshal(personID[0])
-		peer = "peer_id: " + string(pb) + "\n"
+		pb := marshalNoEscape(personID[0])
+		peer = "peer_id: " + pb + "\n"
 	}
-	return fmt.Sprintf("---\nname: %s\nlearned: %s\n%s---\n\n# %s\n", string(nb), string(lb), peer, name)
+	return fmt.Sprintf("---\nname: %s\nlearned: %s\n%s---\n\n# %s\n", nb, lb, peer, name)
 }
 
 // WithField updates or appends a single YAML frontmatter key preserving the rest of the file.
@@ -162,7 +179,7 @@ func WithField(raw, field, value string) string {
 			if strings.TrimSpace(e) == "" {
 				continue
 			}
-			if strings.HasPrefix(e, " ") || strings.HasPrefix(e, "\t") || strings.HasPrefix(e, "-") {
+			if strings.HasPrefix(e, " ") || strings.HasPrefix(e, "\t") || e == "-" || strings.HasPrefix(e, "- ") || strings.HasPrefix(e, "-\t") {
 				end = probe + 1
 				continue
 			}

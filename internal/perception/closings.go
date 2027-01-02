@@ -127,7 +127,15 @@ func (b *BrainClosingsStore) Record(agentID, runID string, call *BrainCall) {
 	if b == nil || agentID == "" || runID == "" {
 		return
 	}
-	kept := b.Lookup(agentID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	kept, ok := b.cache[agentID]
+	if !ok && b.st != nil {
+		var loaded []Closing
+		if b.st.GetAgentJSON(agentID, "brain-closings", &loaded) {
+			kept = loaded
+		}
+	}
 	others := make([]Closing, 0, len(kept)+1)
 	for _, c := range kept {
 		if c.RunID != runID {
@@ -151,9 +159,7 @@ func (b *BrainClosingsStore) Record(agentID, runID string, call *BrainCall) {
 			others = clean
 		}
 	}
-	b.mu.Lock()
 	b.cache[agentID] = append([]Closing(nil), others...)
-	b.mu.Unlock()
 	if b.st != nil {
 		_ = b.st.SetAgentJSON(agentID, "brain-closings", others)
 	}

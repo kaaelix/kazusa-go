@@ -369,6 +369,11 @@ type channelQueue struct {
 	pending int
 }
 
+type pendingPost struct {
+	done chan struct{}
+	ok   bool
+}
+
 // CoreBridge mirrors the platform-agnostic state machine in `bridges/bridge.ts`.
 type CoreBridge struct {
 	mu        sync.Mutex
@@ -376,6 +381,7 @@ type CoreBridge struct {
 	transport BridgeTransport
 	links     map[string]BridgeLink // chatID -> link
 	codes     map[string]linkCode
+	postings  map[string]*pendingPost
 	posted    map[string]bool
 	postedOrd []string
 	notes     map[string]string
@@ -386,14 +392,15 @@ type CoreBridge struct {
 
 func NewCoreBridge(deps BridgeDeps) *CoreBridge {
 	return &CoreBridge{
-		deps:    deps,
-		links:   make(map[string]BridgeLink),
-		codes:   make(map[string]linkCode),
-		posted:  make(map[string]bool),
-		notes:   make(map[string]string),
-		checks:  make(map[string]cachedCheck),
-		queues:  make(map[string]*channelQueue),
-		typists: make(map[string]*chatTypists),
+		deps:     deps,
+		links:    make(map[string]BridgeLink),
+		codes:    make(map[string]linkCode),
+		postings: make(map[string]*pendingPost),
+		posted:   make(map[string]bool),
+		notes:    make(map[string]string),
+		checks:   make(map[string]cachedCheck),
+		queues:   make(map[string]*channelQueue),
+		typists:  make(map[string]*chatTypists),
 	}
 }
 
@@ -569,6 +576,36 @@ func (b *CoreBridge) enqueue(channelID string, fn func()) {
 	q.ch <- fn
 }
 
+// AwaitPosted waits for the specified queued delivery IDs and returns true only if none failed.
+func (b *CoreBridge) AwaitPosted(ids ...string) bool {
+	if len(ids) == 0 {
+		b.Settled()
+		return true
+	}
+	allOK := true
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		b.mu.Lock()
+		p, ok := b.postings[id]
+		b.mu.Unlock()
+		if !ok {
+			continue
+		}
+		<-p.done
+		if !p.ok {
+			allOK = false
+		}
+		b.mu.Lock()
+		if b.postings[id] == p {
+			delete(b.postings, id)
+		}
+		b.mu.Unlock()
+	}
+	return allOK
+}
+
 // Settled waits for all queued outgoing posts across all channels to finish (`bridges/bridge.ts:833`).
 func (b *CoreBridge) Settled() {
 	b.mu.Lock()
@@ -667,48 +704,61 @@ func (b *CoreBridge) Incoming(line IncomingLine) {
 			}
 			return
 		}
+		var postedIDs []string
 		if b.deps.PostAsCharacter != nil {
 			postedParts := 0
 			if len(pics) > 0 {
 				for i := range pics {
 					reqID := fmt.Sprintf("discord:%s:p%d", line.MessageID, i)
-					if _, err := b.deps.PostAsCharacter(chatID, *linked, "", reqID, &pics[i]); err != nil {
+					mid, err := b.deps.PostAsCharacter(chatID, *linked, "", reqID, &pics[i])
+					if err != nil {
 						if tr != nil {
 							msg := PictureUnseenMsg
 							if postedParts > 0 {
 								msg = PartlySaidMsg
-							} else if strings.TrimSpace(err.Error()) != "" {
-								msg = err.Error()
 							}
 							tr.MarkUndelivered(line, msg)
 						}
 						return
+					}
+					if mid != "" {
+						postedIDs = append(postedIDs, mid)
 					}
 					postedParts++
 				}
 				if text != "" {
-					if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
+					mid, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil)
+					if err != nil {
 						if tr != nil {
-							msg := err.Error()
-							if postedParts > 0 {
-								msg = PartlySaidMsg
+							msg := PartlySaidMsg
+							if postedParts == 0 {
+								msg = PictureUnseenMsg
 							}
 							tr.MarkUndelivered(line, msg)
 						}
 						return
 					}
+					if mid != "" {
+						postedIDs = append(postedIDs, mid)
+					}
 				}
 			} else {
-				if _, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil); err != nil {
+				mid, err := b.deps.PostAsCharacter(chatID, *linked, text, "discord:"+line.MessageID, nil)
+				if err != nil {
 					if tr != nil {
-						tr.MarkUndelivered(line, err.Error())
+						tr.MarkUndelivered(line, "Could not deliver that message right now.")
 					}
 					return
 				}
+				if mid != "" {
+					postedIDs = append(postedIDs, mid)
+				}
 			}
 		}
-		// Wait for queued outbound posts to settle before removing the original user message (`bridges/bridge.ts`).
-		b.Settled()
+		// Only remove the original Discord message when every queued repost actually succeeded (`bridges/bridge.ts:336`).
+		if !b.AwaitPosted(postedIDs...) {
+			return
+		}
 		if tr != nil {
 			err := tr.Remove(line.ChannelID, line.MessageID)
 			if errors.Is(err, ErrMissingPermission) {
@@ -781,9 +831,6 @@ func (b *CoreBridge) Outgoing(chatID, deliveryID string, line OutgoingLine) {
 	if chatID == "" || (strings.TrimSpace(line.Text) == "" && line.File == nil) {
 		return
 	}
-	if deliveryID != "" && !b.MarkOutgoingDedup(deliveryID) {
-		return
-	}
 	b.mu.Lock()
 	lk, ok := b.links[chatID]
 	tr := b.transport
@@ -792,10 +839,38 @@ func (b *CoreBridge) Outgoing(chatID, deliveryID string, line OutgoingLine) {
 	if !ok || lk.ChannelID == "" || tr == nil {
 		return
 	}
+	if deliveryID != "" && !b.MarkOutgoingDedup(deliveryID) {
+		return
+	}
 	chID := lk.ChannelID
+	var pp *pendingPost
+	if deliveryID != "" {
+		pp = &pendingPost{done: make(chan struct{})}
+		b.mu.Lock()
+		b.postings[deliveryID] = pp
+		b.mu.Unlock()
+	}
 	b.enqueue(chID, func() {
-		if err := tr.Post(chID, line); err != nil && warn != nil {
-			warn(fmt.Sprintf("bridge post to %s failed: %v", chID, err))
+		okPost := false
+		defer func() {
+			if pp != nil {
+				pp.ok = okPost
+				close(pp.done)
+			}
+		}()
+		b.mu.Lock()
+		curLk, curOK := b.links[chatID]
+		curTr := b.transport
+		b.mu.Unlock()
+		if !curOK || curLk.ChannelID != chID || curTr != tr {
+			return
 		}
+		if err := curTr.Post(chID, line); err != nil {
+			if warn != nil {
+				warn(fmt.Sprintf("bridge post to %s failed: %v", chID, err))
+			}
+			return
+		}
+		okPost = true
 	})
 }

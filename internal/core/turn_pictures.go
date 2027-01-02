@@ -146,7 +146,7 @@ func PictureBehind(file string) (realPath string, size int64, ok bool) {
 		return "", 0, false
 	}
 	info, err := os.Stat(real)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return "", 0, false
 	}
 	return real, info.Size(), true

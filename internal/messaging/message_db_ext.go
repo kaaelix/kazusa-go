@@ -38,6 +38,14 @@ CREATE TABLE IF NOT EXISTS chunk_index_state (
 	through INTEGER NOT NULL DEFAULT 0
 );
 `)
+	// Backfill closed_seq column for existing pre-migration DBs.
+	if _, err := m.db.Exec(`ALTER TABLE chunks ADD COLUMN closed_seq INTEGER NOT NULL DEFAULT 0`); err == nil || strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+		_, _ = m.db.Exec(`
+UPDATE chunks
+SET closed_seq = n
+WHERE closed != '' AND closed_seq = 0
+`)
+	}
 }
 
 func (m *MessageDB) ChunkBefore(chatID string, beforeN int64) (*Chunk, error) {
@@ -50,7 +58,7 @@ func (m *MessageDB) ChunkBefore(chatID string, beforeN int64) (*Chunk, error) {
 	var idsRaw, audRaw string
 	err := m.db.QueryRow(
 		`SELECT n, chat_id, first_seq, last_seq, first_at, last_at, lines, medium, place, closed, ids, audience, text
-		 FROM chunks WHERE chat_id = ? AND n < ? ORDER BY n DESC LIMIT 1`,
+		 FROM chunks WHERE chat_id = ? AND closed != '' AND n < ? ORDER BY first_seq DESC, n DESC LIMIT 1`,
 		chatID, beforeN,
 	).Scan(&c.N, &c.ChatID, &c.FirstSequence, &c.LastSequence, &c.FirstAt, &c.LastAt, &c.Lines, &c.Medium, &c.Place, &c.Closed, &idsRaw, &audRaw, &c.Text)
 	if err == sql.ErrNoRows {
@@ -88,27 +96,61 @@ func (m *MessageDB) ListChatsForUser(userID string) ([]string, error) {
 	return out, rows.Err()
 }
 
-// CloseQuiet closes any open chunk whose silence threshold has elapsed by `nowSimMS`.
+// CloseQuiet closes any open chunk whose silence threshold has strictly elapsed by `nowSimMS`.
 func (m *MessageDB) CloseQuiet(nowSimMS int64) error {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db == nil {
 		return sql.ErrConnDone
 	}
-	_, err := m.db.Exec(
-		`UPDATE chunks SET closed = 'silence'
+	m.ensureVectorTables()
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(
+		`SELECT n FROM chunks
 		 WHERE closed = '' AND (
-		   (medium = 'in person' AND ? - last_at >= ?) OR
-		   (medium = 'text' AND ? - last_at >= ?)
-		 )`,
+		   (medium = 'in person' AND ? - last_at > ?) OR
+		   (medium = 'text' AND ? - last_at > ?)
+		 ) ORDER BY n ASC`,
 		nowSimMS, EpisodeSilenceInPersonMS, nowSimMS, EpisodeSilenceTextMS,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	var toClose []int64
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		toClose = append(toClose, n)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(toClose) == 0 {
+		return tx.Commit()
+	}
+	var maxClosed int64
+	_ = tx.QueryRow(`SELECT COALESCE(MAX(closed_seq), 0) FROM chunks`).Scan(&maxClosed)
+	for _, n := range toClose {
+		maxClosed++
+		if _, err := tx.Exec(`UPDATE chunks SET closed = 'silence', closed_seq = ? WHERE n = ?`, maxClosed, n); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (m *MessageDB) ChunkIndexState(model string) (ChunkIndexInfo, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db == nil {
 		return ChunkIndexInfo{}, sql.ErrConnDone
 	}
@@ -118,14 +160,14 @@ func (m *MessageDB) ChunkIndexState(model string) (ChunkIndexInfo, error) {
 func (m *MessageDB) chunkIndexStateLocked(model string) (ChunkIndexInfo, error) {
 	m.ensureVectorTables()
 	var info ChunkIndexInfo
-	_ = m.db.QueryRow(`SELECT COUNT(*) FROM chunks WHERE closed != ''`).Scan(&info.Closed)
+	_ = m.db.QueryRow(`SELECT COALESCE(MAX(closed_seq), 0) FROM chunks WHERE closed != ''`).Scan(&info.Closed)
 	_ = m.db.QueryRow(`SELECT through FROM chunk_index_state WHERE model = ?`, model).Scan(&info.EmbeddedThrough)
 	return info, nil
 }
 
 func (m *MessageDB) PendingChunks(model string, limit int) ([]PendingChunkItem, int64, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db == nil {
 		return nil, 0, sql.ErrConnDone
 	}
@@ -135,20 +177,20 @@ func (m *MessageDB) PendingChunks(model string, limit int) ([]PendingChunkItem, 
 		return nil, 0, err
 	}
 	rows, err := m.db.Query(
-		`SELECT n, text FROM chunks WHERE closed != '' AND n > ? ORDER BY n ASC LIMIT ?`,
+		`SELECT closed_seq, text FROM chunks WHERE closed != '' AND closed_seq > ? ORDER BY closed_seq ASC LIMIT ?`,
 		state.EmbeddedThrough, limit,
 	)
 	if err != nil {
 		return nil, state.EmbeddedThrough, err
 	}
 	type rawRow struct {
-		n   int64
-		txt string
+		cseq int64
+		txt  string
 	}
 	var rawRows []rawRow
 	for rows.Next() {
 		var rr rawRow
-		if err := rows.Scan(&rr.n, &rr.txt); err != nil {
+		if err := rows.Scan(&rr.cseq, &rr.txt); err != nil {
 			continue
 		}
 		rawRows = append(rawRows, rr)
@@ -160,10 +202,10 @@ func (m *MessageDB) PendingChunks(model string, limit int) ([]PendingChunkItem, 
 	}
 	through := state.EmbeddedThrough
 	seen := make(map[string]bool)
-	var items []PendingChunkItem
+	items := make([]PendingChunkItem, 0)
 	for _, rr := range rawRows {
-		if rr.n > through {
-			through = rr.n
+		if rr.cseq > through {
+			through = rr.cseq
 		}
 		sum := sha256.Sum256([]byte(rr.txt))
 		h := hex.EncodeToString(sum[:])
@@ -189,8 +231,8 @@ func encodeVec(v []float32) []byte {
 }
 
 func (m *MessageDB) AddChunkVectors(model string, entries []ChunkVectorEntry, through int64) error {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.db == nil {
 		return sql.ErrConnDone
 	}
@@ -202,7 +244,7 @@ func (m *MessageDB) AddChunkVectors(model string, entries []ChunkVectorEntry, th
 	defer tx.Rollback()
 	for _, e := range entries {
 		if _, err := tx.Exec(
-			`INSERT OR REPLACE INTO chunk_vectors (model, hash, vec) VALUES (?, ?, ?)`,
+			`INSERT OR IGNORE INTO chunk_vectors (model, hash, vec) VALUES (?, ?, ?)`,
 			model, e.Hash, encodeVec(e.Vector),
 		); err != nil {
 			return err
@@ -228,7 +270,11 @@ func (m *MessageDB) SearchMessages(query string, limit int) ([]StoredMessage, er
 	if m.db == nil {
 		return nil, sql.ErrConnDone
 	}
-	clean := `"` + strings.ReplaceAll(strings.TrimSpace(query), `"`, `""`) + `"`
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return []StoredMessage{}, nil
+	}
+	clean := `"` + strings.ReplaceAll(trimmed, `"`, `""`) + `"`
 	rows, err := m.db.Query(
 		`SELECT ms.seq, ms.id, ms.chat_id, ms.sender, ms.sender_name, ms.text, ms.msg_type, ms.sim_time, ms.created_at, ms.audience, ms.place
 		 FROM messages_fts

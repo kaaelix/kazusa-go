@@ -36,7 +36,17 @@ type FriendList struct {
 	Friends  []string `json:"friends"`
 	Incoming []string `json:"incoming"`
 	Outgoing []string `json:"outgoing"`
+	Starting []string `json:"starting"`
+	Settled  []string `json:"settled"`
+	Ended    []string `json:"ended"`
 }
+
+// NotFriendsError mirrors `NotFriends` in kazusa-ref `messaging/friends.ts:44`.
+type NotFriendsError struct {
+	Msg string
+}
+
+func (e *NotFriendsError) Error() string { return e.Msg }
 
 func pairKey(a, b string) string {
 	s := []string{a, b}
@@ -62,7 +72,26 @@ type FriendsManager struct {
 	mu             sync.RWMutex
 	store          *store.Store
 	knownFromStart func(a, b string) bool
+	setStart       func(a, b string, friends bool) error
 	cache          map[string]Friendship
+}
+
+// SetStarter wires the starting-friends setter (`StartingFriends.set` in #294).
+func (f *FriendsManager) SetStarter(fn func(a, b string, friends bool) error) {
+	f.mu.Lock()
+	f.setStart = fn
+	f.mu.Unlock()
+}
+
+// SetStart updates whether two characters start as friends without altering settled records (#294).
+func (f *FriendsManager) SetStart(a, b string, friends bool) error {
+	f.mu.RLock()
+	fn := f.setStart
+	f.mu.RUnlock()
+	if fn == nil {
+		return &NotFriendsError{Msg: "Starting friends cannot be changed in this world."}
+	}
+	return fn(a, b, friends)
 }
 
 func NewFriendsManager(st *store.Store, knownFromStart func(a, b string) bool) *FriendsManager {
@@ -86,7 +115,7 @@ func (f *FriendsManager) Between(a, b string) Friendship {
 	if ok {
 		return p
 	}
-	return Friendship{Friends: f.knownFromStart(a, b) && f.knownFromStart(b, a)}
+	return Friendship{Friends: f.knownFromStart(a, b)}
 }
 
 func (f *FriendsManager) CanText(a, b string) bool {
@@ -98,10 +127,18 @@ func (f *FriendsManager) CanText(a, b string) bool {
 
 func (f *FriendsManager) save(a, b string, p Friendship) error {
 	f.mu.Lock()
-	f.cache[pairKey(a, b)] = p
-	err := f.store.SetWorldJSON("friends", f.cache)
-	f.mu.Unlock()
-	return err
+	defer f.mu.Unlock()
+	next := make(map[string]Friendship, len(f.cache)+1)
+	for k, v := range f.cache {
+		next[k] = v
+	}
+	key := pairKey(a, b)
+	next[key] = p
+	if err := f.store.SetWorldJSON("friends", next); err != nil {
+		return err
+	}
+	f.cache = next
+	return nil
 }
 
 func (f *FriendsManager) Add(actor, other string) (FriendChange, error) {
@@ -155,12 +192,36 @@ func (f *FriendsManager) change(a, b string, ch FriendChange, pair Friendship, t
 }
 
 func (f *FriendsManager) ListOf(id string, others []string) FriendList {
-	var out FriendList
+	out := FriendList{
+		Friends:  []string{},
+		Incoming: []string{},
+		Outgoing: []string{},
+		Starting: []string{},
+		Settled:  []string{},
+		Ended:    []string{},
+	}
 	for _, other := range others {
 		if other == id {
 			continue
 		}
-		p := f.Between(id, other)
+		started := f.knownFromStart(id, other)
+		key := pairKey(id, other)
+		f.mu.RLock()
+		played, hasPlayed := f.cache[key]
+		f.mu.RUnlock()
+		p := played
+		if !hasPlayed {
+			p = Friendship{Friends: started}
+		}
+		if started {
+			out.Starting = append(out.Starting, other)
+		}
+		if hasPlayed {
+			out.Settled = append(out.Settled, other)
+		}
+		if p.EndedBy != "" {
+			out.Ended = append(out.Ended, other)
+		}
 		switch {
 		case p.Friends:
 			out.Friends = append(out.Friends, other)

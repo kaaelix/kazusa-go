@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/editor"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
@@ -55,6 +54,10 @@ func (s *Server) registerExtendedRoutes(mux *http.ServeMux) {
 }
 
 func (s *Server) handleStageSet(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var body struct {
 		ID      string `json:"id"`
 		Onstage bool   `json:"onstage"`
@@ -63,11 +66,14 @@ func (s *Server) handleStageSet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id required"})
 		return
 	}
-	_, _, simSec := s.world.State()
-	simMS := int64(simSec * 1000)
+	simMS := s.currentSimMS()
 	prev := s.stage.Get(body.ID)
 	if err := s.stage.SetOnstage(body.ID, body.Onstage, simMS); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if strings.Contains(err.Error(), "being played") || strings.Contains(err.Error(), "already") {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	if !body.Onstage {
@@ -92,18 +98,7 @@ func (s *Server) handleStageSet(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if !prev.Onstage {
 		if prev.SinceMS > 0 {
-			var desRec desires.DesireRecord
-			if s.store.GetAgentJSON(body.ID, "desires", &desRec) {
-				dCfg := s.pluginDesiresConfig()
-				if s.desiresSvc != nil {
-					dCfg = s.desiresSvc.Config
-				}
-				resumed := desires.ResumeAfter(dCfg, desRec, prev.SinceMS, simMS)
-				_ = s.store.SetAgentJSON(body.ID, "desires", resumed)
-				if s.desiresSvc != nil {
-					s.desiresSvc.Notify(body.ID, resumed)
-				}
-			}
+			s.resumeDesiresIfElapsed(body.ID, prev.SinceMS, simMS)
 		}
 		var locRec location.LocationRecord
 		if s.store.GetAgentJSON(body.ID, "location", &locRec) && locRec.PlaceID != "" {
@@ -119,6 +114,10 @@ func (s *Server) handleStageSet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlayerTake(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var body struct {
 		ID       string `json:"id"`
 		PlayerID string `json:"playerId"`
@@ -127,23 +126,32 @@ func (s *Server) handlePlayerTake(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id required"})
 		return
 	}
-	if body.PlayerID == "" {
-		body.PlayerID = "owner"
-	}
-	_, _, simSec := s.world.State()
-	simMS := int64(simSec * 1000)
-	prev := s.stage.Get(body.ID)
-	if prev.PlayedBy != "" && prev.PlayedBy != body.PlayerID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": body.ID + " is already being played."})
+	if _, ok := s.store.GetCharacter(body.ID); !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "character not found"})
 		return
 	}
-	_ = s.stage.PlayAsPlayer(body.ID, body.PlayerID, body.PlayerID, simMS, !prev.Onstage)
+	playerID := s.loadWorldMeta().UserID
+	if playerID == "" {
+		playerID = "owner"
+	}
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
+	simMS := s.currentSimMS()
+	prev := s.stage.Get(body.ID)
+	if err := s.stage.PlayAsPlayer(body.ID, playerID, playerID, simMS, !prev.Onstage); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	s.settlePlayerTakeover(body.ID, simMS)
 	s.world.Broadcast("player", nil, nil)
 	writeJSON(w, http.StatusOK, s.stage.Get(body.ID))
 }
 
 func (s *Server) handlePlayerRelease(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var body struct {
 		ID string `json:"id"`
 	}
@@ -151,14 +159,18 @@ func (s *Server) handlePlayerRelease(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id required"})
 		return
 	}
-	_, _, simSec := s.world.State()
-	simMS := int64(simSec * 1000)
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
+	simMS := s.currentSimMS()
 	sr := s.stage.Get(body.ID)
 	playedSince := sr.PlayedSince
 	if playedSince <= 0 {
 		playedSince = sr.SinceMS
 	}
-	_ = s.stage.ReleasePlayer(body.ID, simMS)
+	if err := s.stage.ReleasePlayer(body.ID, simMS); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	s.handBackCharacter(body.ID, playedSince, simMS)
 	s.world.Broadcast("player", nil, nil)
 	writeJSON(w, http.StatusOK, s.stage.Get(body.ID))
@@ -166,6 +178,9 @@ func (s *Server) handlePlayerRelease(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMemoriesGet(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.refuseSystemAgent(w, r, id) {
+		return
+	}
 	q := r.URL.Query().Get("q")
 	mems, err := s.store.SearchMemories(id, "", 50)
 	if err != nil {
@@ -181,49 +196,6 @@ func (s *Server) handleMemoriesGet(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBrainTrace(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"traces": s.traces.List()})
-}
-
-func (s *Server) handleAvatarGet(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
-	p, ct, ok := scene.FindAsset(s.workspacesDir, id, "", "avatar")
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "avatar not found"})
-		return
-	}
-	w.Header().Set("Content-Type", ct)
-	http.ServeFile(w, r, p)
-}
-
-func (s *Server) handleStickerGet(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
-	name := r.URL.Query().Get("name")
-	p, ct, ok := scene.FindAsset(s.workspacesDir, id, "stickers", name)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "sticker not found"})
-		return
-	}
-	w.Header().Set("Content-Type", ct)
-	http.ServeFile(w, r, p)
-}
-
-func (s *Server) handlePortraitsList(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":        id,
-		"portraits": scene.ListAssets(s.workspacesDir, id, "portraits"),
-	})
-}
-
-func (s *Server) handlePortraitGet(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
-	name := r.URL.Query().Get("name")
-	p, ct, ok := scene.FindAsset(s.workspacesDir, id, "portraits", name)
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "portrait not found"})
-		return
-	}
-	w.Header().Set("Content-Type", ct)
-	http.ServeFile(w, r, p)
 }
 
 func (s *Server) handleSceneTime(w http.ResponseWriter, _ *http.Request) {
@@ -254,6 +226,10 @@ func (s *Server) handleWikiRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWikiSave(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var body struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
@@ -273,6 +249,7 @@ func (s *Server) handleWikiSave(w http.ResponseWriter, r *http.Request) {
 	_, _, _ = world.LoadWikiDir(s.wikiDir, s.store, s.worldMap)
 	s.invalidateFullMap()
 	s.invalidateFullMemoryIndex()
+	invalidatePlacesCache()
 	writeJSON(w, http.StatusOK, page)
 }
 
@@ -293,6 +270,10 @@ func (s *Server) handleWikiSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWorldGenerate(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var body struct {
 		Prompt   string `json:"prompt"`
 		Provider string `json:"provider"`
@@ -327,6 +308,9 @@ func (s *Server) handleWorldGenerate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	s.invalidateFullMap()
+	s.invalidateFullMemoryIndex()
+	invalidatePlacesCache()
 	writeJSON(w, http.StatusOK, gw)
 }
 
@@ -343,7 +327,11 @@ func (s *Server) handleStatusRoute(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleAccessGet(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleAccessGet(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var access map[string]any
 	if !s.store.GetWorldJSON("access", &access) {
 		access = map[string]any{"mode": "private", "tokenProtected": s.cfg.OwnerToken != ""}
@@ -352,6 +340,10 @@ func (s *Server) handleAccessGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleAccessPost(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var access map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&access); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -384,7 +376,11 @@ func (s *Server) handleOwnerAuth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-func (s *Server) handleSavesGet(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleSavesGet(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	if s.worldRootDir() != "" {
 		if resp, err := s.readSavesWire(); err == nil {
 			writeJSON(w, http.StatusOK, resp)
@@ -407,6 +403,10 @@ func (s *Server) handleSavesGet(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSavesPost(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	var body struct {
 		Op           string `json:"op"`
 		Name         string `json:"name"`
@@ -453,7 +453,11 @@ func (s *Server) handleSetupGet(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleWorldUpdateCheck(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleWorldUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.isOwnerRequest(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only the owner can use this route."})
+		return
+	}
 	if s.wikiDir == "" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": false})
 		return

@@ -36,6 +36,7 @@ func HeadStartMs(items []StimulusPriority) float64 {
 
 type slotWaiter struct {
 	rank     float64
+	seq      uint64
 	onGrant  func()
 	onCancel func()
 }
@@ -45,7 +46,8 @@ type BrainSlots struct {
 	mu                 sync.Mutex
 	chosen             *int
 	chosenPlayersFirst *bool
-	held               map[string]struct{}
+	nextSeq            uint64
+	held               map[string]int
 	dispatching        map[string]struct{}
 	waiting            map[string]slotWaiter
 	now                func() float64
@@ -59,7 +61,7 @@ func NewBrainSlots(nowFn func() float64) *BrainSlots {
 		}
 	}
 	return &BrainSlots{
-		held:        make(map[string]struct{}),
+		held:        make(map[string]int),
 		dispatching: make(map[string]struct{}),
 		waiting:     make(map[string]slotWaiter),
 		now:         nowFn,
@@ -75,12 +77,13 @@ func (b *BrainSlots) Acquire(agentID string, limit int, onGrant func(), headStar
 // the same agentID (preventing orphaned Go goroutines from leaking until timeout).
 func (b *BrainSlots) AcquireCancelable(agentID string, limit int, onGrant, onCancel func(), headStart float64) bool {
 	b.mu.Lock()
-	if _, ok := b.held[agentID]; ok {
+	if n, ok := b.held[agentID]; ok {
+		b.held[agentID] = n + 1
 		b.mu.Unlock()
 		return true
 	}
 	if len(b.held) < limit && len(b.waiting) == 0 {
-		b.held[agentID] = struct{}{}
+		b.held[agentID] = 1
 		b.mu.Unlock()
 		return true
 	}
@@ -90,7 +93,8 @@ func (b *BrainSlots) AcquireCancelable(agentID string, limit int, onGrant, onCan
 		rank = math.Min(prev.rank, rank)
 		prevCancel = prev.onCancel
 	}
-	b.waiting[agentID] = slotWaiter{rank: rank, onGrant: onGrant, onCancel: onCancel}
+	b.nextSeq++
+	b.waiting[agentID] = slotWaiter{rank: rank, seq: b.nextSeq, onGrant: onGrant, onCancel: onCancel}
 	b.mu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
@@ -157,6 +161,11 @@ func (b *BrainSlots) PlayersFirst(configured bool) bool {
 
 func (b *BrainSlots) Release(agentID string, limit int) {
 	b.mu.Lock()
+	if n := b.held[agentID]; n > 1 {
+		b.held[agentID] = n - 1
+		b.mu.Unlock()
+		return
+	}
 	delete(b.held, agentID)
 	delete(b.dispatching, agentID)
 	callbacks := b.popGrantsLocked(limit)
@@ -197,14 +206,14 @@ func (b *BrainSlots) popGrantsLocked(limit int) []func() {
 		var bestWaiter slotWaiter
 		first := true
 		for id, w := range b.waiting {
-			if first || w.rank < bestWaiter.rank {
+			if first || w.rank < bestWaiter.rank || (w.rank == bestWaiter.rank && w.seq < bestWaiter.seq) {
 				bestID = id
 				bestWaiter = w
 				first = false
 			}
 		}
 		delete(b.waiting, bestID)
-		b.held[bestID] = struct{}{}
+		b.held[bestID] = 1
 		grants = append(grants, bestWaiter.onGrant)
 	}
 	return grants

@@ -9,12 +9,15 @@ import (
 type Stimulus struct {
 	SessionKey   string `json:"sessionKey"`
 	Sender       string `json:"sender,omitempty"`
+	SenderName   string `json:"senderName,omitempty"`
 	MessageID    string `json:"messageId,omitempty"`
 	Text         string `json:"text,omitempty"`
 	Timestamp    int64  `json:"timestamp"`
 	ByPlayer     bool   `json:"byPlayer,omitempty"`
 	Outsider     bool   `json:"outsider,omitempty"`
 	OneToOne     bool   `json:"oneToOne,omitempty"`
+	Opening      bool   `json:"opening,omitempty"`
+	Foreseen     bool   `json:"foreseen,omitempty"`
 	Idle         bool   `json:"idle,omitempty"`
 	Deadline     bool   `json:"deadline,omitempty"`
 	Silence      bool   `json:"silence,omitempty"`

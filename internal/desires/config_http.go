@@ -3,6 +3,7 @@ package desires
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strings"
@@ -27,7 +28,8 @@ func ValidateConfig(cfg Config) error {
 		if !nameRe.MatchString(st.Name) {
 			return fmt.Errorf("invalid state name %q", st.Name)
 		}
-		if st.Min < 0 || st.Min > 100 || st.Level < 0 || st.Level > 100 {
+		if math.IsNaN(st.Min) || math.IsInf(st.Min, 0) || math.IsNaN(st.Level) || math.IsInf(st.Level, 0) ||
+			st.Min < 0 || st.Min > 100 || st.Level < 0 || st.Level > 100 {
 			return fmt.Errorf("state %q bounds must be within 0..100", st.Name)
 		}
 		if seenStates[st.Name] {
@@ -57,7 +59,7 @@ func ValidateConfig(cfg Config) error {
 		if strings.TrimSpace(d.Description) == "" {
 			return fmt.Errorf("desire %q requires a description", d.Name)
 		}
-		if d.Drain < 0 {
+		if math.IsNaN(d.Drain) || math.IsInf(d.Drain, 0) || d.Drain < 0 {
 			return fmt.Errorf("desire %q drain must be non-negative", d.Name)
 		}
 		if seenCat[d.Name] {
@@ -88,7 +90,10 @@ func (s *Service) Notify(agentID string, rec DesireRecord) {
 	list := append(([]func(string, DesireRecord))(nil), s.listeners...)
 	s.mu.Unlock()
 	for _, fn := range list {
-		fn(agentID, rec)
+		func() {
+			defer func() { _ = recover() }()
+			fn(agentID, rec)
+		}()
 	}
 }
 
@@ -109,6 +114,9 @@ func (s *Service) RegisterHTTP(mux *http.ServeMux) {
 			}
 			if rec.Drain == nil {
 				rec.Drain = map[string]float64{}
+			}
+			if rec.Effects != nil && rec.Effects.ByDesire == nil {
+				rec.Effects.ByDesire = map[string]DesireEffect{}
 			}
 			return rec
 		}

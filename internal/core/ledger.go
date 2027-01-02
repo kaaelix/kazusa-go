@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"sync"
 )
 
@@ -115,8 +116,13 @@ func (l *LedgerStore) Append(agentID, stream, text string, timestampMS int64, ki
 	}
 	k := ledgerCacheKey(agentID, stream)
 	l.versions[k]++
-	l.cache[k] = cachedLedger{version: l.versions[k], rows: rows}
-	if kind != "" && payload != nil {
+	if err == nil {
+		l.cache[k] = cachedLedger{version: l.versions[k], rows: rows}
+	} else {
+		// Never cache uncommitted rows when persistence fails (`ledger-reads.ts`).
+		delete(l.cache, k)
+	}
+	if err == nil && kind != "" && payload != nil {
 		j := append(l.journal[agentID], LedgerJournalRow{
 			SimTime: timestampMS,
 			Kind:    kind,
@@ -168,17 +174,39 @@ func (l *LedgerStore) Journal(agentID string) []LedgerJournalRow {
 	return append([]LedgerJournalRow(nil), out...)
 }
 
-// ForgetAgent clears persisted & cached ledger rows for a deleted character (`ledger.ts` forgetSessions).
+// ForgetAgent clears persisted & cached ledger rows for all streams of a deleted character (`ledger.ts` forgetSessions).
 func (l *LedgerStore) ForgetAgent(agentID string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	k := ledgerCacheKey(agentID, "tasks")
-	l.versions[k]++
-	delete(l.cache, k)
+	prefix := agentID + "\x00"
+	streams := map[string]bool{"tasks": true}
+	for k := range l.cache {
+		if strings.HasPrefix(k, prefix) {
+			streams[strings.TrimPrefix(k, prefix)] = true
+			l.versions[k]++
+			delete(l.cache, k)
+		}
+	}
+	for k := range l.versions {
+		if strings.HasPrefix(k, prefix) {
+			streams[strings.TrimPrefix(k, prefix)] = true
+			delete(l.versions, k)
+		}
+	}
 	delete(l.journal, agentID)
 	if l.backend != nil {
-		_ = l.backend.SetAgentJSON(agentID, ledgerNamespace("tasks"), []LedgerRow{})
+		for s := range streams {
+			_ = l.backend.SetAgentJSON(agentID, ledgerNamespace(s), []LedgerRow{})
+		}
 	}
+}
+
+// Reset clears cached ledger reads (`resetLedgerReads` in `ledger-reads.ts`).
+func (l *LedgerStore) Reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cache = make(map[string]cachedLedger)
+	l.journal = make(map[string][]LedgerJournalRow)
 }
 
 func (l *LedgerStore) Stats() LedgerReadStats {

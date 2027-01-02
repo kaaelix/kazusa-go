@@ -1,12 +1,14 @@
 package location
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
@@ -39,6 +41,27 @@ func yamlBlock(key string, v any) []string {
 
 // WithKey mirrors `withKey` in kazusa-ref `location/map-edit.ts`.
 // Replaces or removes one top-level frontmatter key and verifies no other keys were altered.
+func fmtFloat(v float64) string {
+	return strconv.FormatFloat(v, 'f', -1, 64)
+}
+
+func sameYAMLValue(a, b any) bool {
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	if errA != nil || errB != nil {
+		return reflect.DeepEqual(a, b)
+	}
+	return bytes.Equal(ab, bb)
+}
+
+func marshalNoEscape(v any) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return string(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
+}
+
 func WithKey(text, key string, lines []string, hasLines bool) (string, error) {
 	m := reOpeningFM.FindStringSubmatchIndex(text)
 	if m == nil {
@@ -81,27 +104,38 @@ func WithKey(text, key string, lines []string, hasLines bool) (string, error) {
 	before, okB := parseYAMLMap(strings.ReplaceAll(text[m[2]:m[3]], "\r\n", "\n"))
 	after, okA := parseYAMLMap(strings.Join(front, "\n"))
 	var wanted any
-	if hasLines && len(lines) > 0 {
+	wantPresent := hasLines && len(lines) > 0
+	if wantPresent {
 		if wm, ok := parseYAMLMap(strings.Join(lines, "\n")); ok {
-			wanted = wm[key]
+			wanted, wantPresent = wm[key]
+		} else {
+			wantPresent = false
 		}
 	}
-	if !okB || !okA || !reflect.DeepEqual(after[key], wanted) {
+	afterVal, afterPresent := after[key]
+	if !okB || !okA || afterPresent != wantPresent || (wantPresent && !sameYAMLValue(afterVal, wanted)) {
 		return "", &PlaceEditError{
 			Status:  409,
 			Message: fmt.Sprintf("A place page's `%s` is written in a way the map editor can't change safely; edit it in the Wiki.", key),
 		}
 	}
 	for k, v := range before {
-		if k != key && !reflect.DeepEqual(v, after[k]) {
+		if k == key {
+			continue
+		}
+		av, ok := after[k]
+		if !ok || !sameYAMLValue(v, av) {
 			return "", &PlaceEditError{
 				Status:  409,
 				Message: fmt.Sprintf("A place page's `%s` is written in a way the map editor can't change safely; edit it in the Wiki.", key),
 			}
 		}
 	}
-	for k, v := range after {
-		if k != key && !reflect.DeepEqual(before[k], v) {
+	for k := range after {
+		if k == key {
+			continue
+		}
+		if _, ok := before[k]; !ok {
 			return "", &PlaceEditError{
 				Status:  409,
 				Message: fmt.Sprintf("A place page's `%s` is written in a way the map editor can't change safely; edit it in the Wiki.", key),
@@ -111,9 +145,40 @@ func WithKey(text, key string, lines []string, hasLines bool) (string, error) {
 	return out, nil
 }
 
-// WithPositionStrict mirrors `withPosition` in kazusa-ref `location/map-edit.ts`.
-// If `plane` is nil it keeps the existing plane; empty string removes plane.
-func WithPositionStrict(text string, x, y float64, plane *string) (string, error) {
+// OptionalString distinguishes omitted JSON fields (`Set == false`) from explicit `null` (`Set == true, Value == nil`)
+// and string values (`Set == true, Value != nil`), matching TypeScript `string | null | undefined`.
+type OptionalString struct {
+	Set   bool
+	Value *string
+}
+
+func SomeString(s string) OptionalString { return OptionalString{Set: true, Value: &s} }
+func NullString() OptionalString         { return OptionalString{Set: true, Value: nil} }
+
+func (o *OptionalString) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	o.Value = &s
+	return nil
+}
+
+func (o OptionalString) MarshalJSON() ([]byte, error) {
+	if !o.Set || o.Value == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(*o.Value)
+}
+
+// WithPositionStrict mirrors `withPosition` in kazusa-ref `location/map-edit.ts:129-145`.
+// If `plane` is omitted (`!plane.Set`) it keeps the existing plane; explicit `null` or `""` removes plane.
+func WithPositionStrict(text string, x, y float64, plane OptionalString) (string, error) {
 	m := reOpeningFM.FindStringSubmatchIndex(text)
 	if m == nil {
 		return "", &PlaceEditError{Status: 409, Message: "This place's page has front matter that doesn't read; fix it in the Wiki first."}
@@ -129,14 +194,18 @@ func WithPositionStrict(text string, x, y float64, plane *string) (string, error
 		}
 	}
 	usePlane := kept
-	if plane != nil {
-		usePlane = *plane
+	if plane.Set {
+		if plane.Value == nil {
+			usePlane = ""
+		} else {
+			usePlane = *plane.Value
+		}
 	}
 	planePart := ""
 	if usePlane != "" {
 		planePart = "plane: " + yamlScalar(usePlane) + ", "
 	}
-	return WithKey(text, "map", []string{fmt.Sprintf("map: { %sx: %g, y: %g }", planePart, x, y)}, true)
+	return WithKey(text, "map", []string{fmt.Sprintf("map: { %sx: %s, y: %s }", planePart, fmtFloat(x), fmtFloat(y))}, true)
 }
 
 // WithNameStrict mirrors `withName` in kazusa-ref `location/map-edit.ts`.
@@ -184,8 +253,8 @@ func WithNameStrict(text, id, name string) (string, error) {
 			aliases = append(aliases, old)
 		}
 	}
-	nb, _ := json.Marshal(name)
-	next, err := WithKey(text, "name", []string{"name: " + string(nb)}, true)
+	nb := marshalNoEscape(name)
+	next, err := WithKey(text, "name", []string{"name: " + nb}, true)
 	if err != nil {
 		return "", err
 	}
@@ -205,26 +274,26 @@ func WithNameStrict(text, id, name string) (string, error) {
 
 // PlaceCreateSpec describes a new place created by `ApplyPlaceEdit`.
 type PlaceCreateSpec struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	Parent       string  `json:"parent,omitempty"`
-	EntryMinutes float64 `json:"entryMinutes,omitempty"`
-	Plane        string  `json:"plane,omitempty"`
-	X            float64 `json:"x"`
-	Y            float64 `json:"y"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Parent       string   `json:"parent,omitempty"`
+	EntryMinutes *float64 `json:"entryMinutes,omitempty"`
+	Plane        string   `json:"plane,omitempty"`
+	X            float64  `json:"x"`
+	Y            float64  `json:"y"`
 }
 
-// PlaceMapCoordPatch describes a map position update (`Plane == nil` keeps existing plane).
+// PlaceMapCoordPatch describes a map position update (`!Plane.Set` keeps existing plane; `null`/`""` removes it).
 type PlaceMapCoordPatch struct {
-	X     float64 `json:"x"`
-	Y     float64 `json:"y"`
-	Plane *string `json:"plane,omitempty"`
+	X     float64        `json:"x"`
+	Y     float64        `json:"y"`
+	Plane OptionalString `json:"plane,omitempty"`
 }
 
-// PlaceUpdateSpec describes updates to an existing place.
+// PlaceUpdateSpec describes updates to an existing place (`!Parent.Set` keeps existing parent; `null`/`""` removes it).
 type PlaceUpdateSpec struct {
 	Name         *string             `json:"name,omitempty"`
-	Parent       *string             `json:"parent,omitempty"`
+	Parent       OptionalString      `json:"parent,omitempty"`
 	EntryMinutes *float64            `json:"entryMinutes,omitempty"`
 	Map          *PlaceMapCoordPatch `json:"map,omitempty"`
 }
@@ -282,9 +351,9 @@ func withConnections(text, id string, keep func(items []map[string]any) []map[st
 }
 
 func newPlaceText(p PlaceCreateSpec) string {
-	em := p.EntryMinutes
-	if em == 0 {
-		em = 1
+	em := 1.0
+	if p.EntryMinutes != nil {
+		em = *p.EntryMinutes
 	}
 	fm := map[string]any{
 		"name":          p.Name,
@@ -299,11 +368,33 @@ func newPlaceText(p PlaceCreateSpec) string {
 	if p.Plane != "" {
 		planePart = "plane: " + yamlScalar(p.Plane) + ", "
 	}
-	return fmt.Sprintf("---\n%smap: { %sx: %g, y: %g }\n---\n\n# %s\n", string(b), planePart, p.X, p.Y, p.Name)
+	return fmt.Sprintf("---\n%smap: { %sx: %s, y: %s }\n---\n\n# %s\n", string(b), planePart, fmtFloat(p.X), fmtFloat(p.Y), p.Name)
 }
 
 // ApplyPlaceEdit mirrors `applyPlaceEdit` in kazusa-ref `location/map-edit.ts`.
 func ApplyPlaceEdit(wikiDir string, wm *FullWorldMap, edit PlaceEditSpec, cwd string) (PlaceEditOutcome, error) {
+	// Validate IDs up front to prevent path traversal (`create[].id` -> filepath.Join(dir, id+".md")).
+	for _, c := range edit.Create {
+		if !IsValidPlaceID(c.ID) {
+			return PlaceEditOutcome{}, &PlaceEditError{Status: 400, Message: fmt.Sprintf("Invalid place id %q.", c.ID)}
+		}
+		if c.Parent != "" && !IsValidPlaceID(c.Parent) {
+			return PlaceEditOutcome{}, &PlaceEditError{Status: 400, Message: fmt.Sprintf("Invalid parent id %q.", c.Parent)}
+		}
+	}
+	for id, u := range edit.Update {
+		if !IsValidPlaceID(id) {
+			return PlaceEditOutcome{}, &PlaceEditError{Status: 400, Message: fmt.Sprintf("Invalid place id %q.", id)}
+		}
+		if u.Parent.Set && u.Parent.Value != nil && *u.Parent.Value != "" && !IsValidPlaceID(*u.Parent.Value) {
+			return PlaceEditOutcome{}, &PlaceEditError{Status: 400, Message: fmt.Sprintf("Invalid parent id %q.", *u.Parent.Value)}
+		}
+	}
+	for _, id := range edit.Remove {
+		if !IsValidPlaceID(id) {
+			return PlaceEditOutcome{}, &PlaceEditError{Status: 400, Message: fmt.Sprintf("Invalid place id %q.", id)}
+		}
+	}
 	places := map[string]Place{}
 	if wm != nil {
 		places = wm.Places
@@ -362,12 +453,16 @@ func ApplyPlaceEdit(wikiDir string, wm *FullWorldMap, edit PlaceEditSpec, cwd st
 			skipped[id] = true
 			continue
 		}
-		if u.Parent != nil && *u.Parent != "" && !exists(*u.Parent) {
-			skipped[*u.Parent] = true
+		if u.Parent.Set && u.Parent.Value != nil && *u.Parent.Value != "" && !exists(*u.Parent.Value) {
+			skipped[*u.Parent.Value] = true
 			continue
 		}
-		if u.Parent != nil {
-			parents[id] = *u.Parent
+		if u.Parent.Set {
+			if u.Parent.Value == nil {
+				parents[id] = ""
+			} else {
+				parents[id] = *u.Parent.Value
+			}
 		}
 		activeUpdates[id] = u
 	}
@@ -431,7 +526,15 @@ func ApplyPlaceEdit(wikiDir string, wm *FullWorldMap, edit PlaceEditSpec, cwd st
 		texts[file] = newPlaceText(p)
 	}
 
-	var outcome PlaceEditOutcome
+	outcome := PlaceEditOutcome{
+		Changed: []string{},
+		Renamed: []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}{},
+		Skipped: []string{},
+		Remove:  []string{},
+	}
 	for id, u := range activeUpdates {
 		if u.Name != nil {
 			_, before, err := readPage(id)
@@ -449,19 +552,19 @@ func ApplyPlaceEdit(wikiDir string, wm *FullWorldMap, edit PlaceEditSpec, cwd st
 				}{ID: id, Name: *u.Name})
 			}
 		}
-		if u.Parent != nil {
+		if u.Parent.Set {
 			if err := change(id, func(t string) (string, error) {
-				if *u.Parent == "" {
+				if u.Parent.Value == nil || *u.Parent.Value == "" {
 					return WithKey(t, "parent", nil, false)
 				}
-				return WithKey(t, "parent", []string{"parent: " + yamlScalar(*u.Parent)}, true)
+				return WithKey(t, "parent", []string{"parent: " + yamlScalar(*u.Parent.Value)}, true)
 			}); err != nil {
 				return PlaceEditOutcome{}, err
 			}
 		}
 		if u.EntryMinutes != nil {
 			if err := change(id, func(t string) (string, error) {
-				return WithKey(t, "entry_minutes", []string{fmt.Sprintf("entry_minutes: %g", *u.EntryMinutes)}, true)
+				return WithKey(t, "entry_minutes", []string{"entry_minutes: " + fmtFloat(*u.EntryMinutes)}, true)
 			}); err != nil {
 				return PlaceEditOutcome{}, err
 			}

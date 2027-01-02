@@ -465,6 +465,10 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			if chatID == "" {
 				chatID = r.URL.Query().Get("channel")
 			}
+			if chatID == "" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "chatId is required"})
+				return
+			}
 			limit := 50
 			if raw := r.URL.Query().Get("limit"); raw != "" {
 				if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 100 {
@@ -568,19 +572,20 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		// other chats send as the played character when playing one, else operator.
 		viewerID, isOwner := s.viewerPersonID(r)
 		targetsConsole := false
+		cMem := s.consoleIDs().Member
 		if meta.SystemAgent != "" {
 			for _, m := range body.Members {
-				if m == meta.SystemAgent {
+				if m == meta.SystemAgent || (cMem != "" && m == cMem) {
 					targetsConsole = true
 					break
 				}
 			}
-			if strings.Contains(body.SessionKey, meta.SystemAgent) || strings.Contains(body.ChatID, meta.SystemAgent) {
+			if strings.Contains(body.SessionKey, meta.SystemAgent) || strings.Contains(body.ChatID, meta.SystemAgent) || (cMem != "" && (strings.Contains(body.SessionKey, cMem) || strings.Contains(body.ChatID, cMem))) {
 				targetsConsole = true
 			}
 			if !targetsConsole && s.msgSvc != nil && body.ChatID != "" && s.msgSvc.HasChat(body.ChatID) {
 				for _, m := range s.msgSvc.MembersOf(body.ChatID) {
-					if m == meta.SystemAgent || isUserID(m) {
+					if m == meta.SystemAgent || (cMem != "" && m == cMem) || isUserID(m) {
 						targetsConsole = true
 						break
 					}
@@ -624,6 +629,11 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		sendStatus := "delivered"
 		var msgObj map[string]any
 		var seq int64
+		sendText := body.Text
+		msgType := body.Type
+		if msgType == "" {
+			msgType = "speech"
+		}
 		if s.msgSvc != nil {
 			cleanMembers := make([]string, 0, len(body.Members))
 			for _, m := range body.Members {
@@ -633,14 +643,14 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				}
 				cleanMembers = append(cleanMembers, m)
 			}
-			sendText := body.Text
 			var sendSticker *messaging.MessageSticker
 			if stName := strings.TrimSpace(body.Sticker); stName != "" {
 				body.Type = "sticker"
+				msgType = "sticker"
 				if ws := s.safeWorkspaceDir(sender); ws != "" {
 					sset := stickers.ReadStickers(ws)
 					if st, ok := sset.Stickers[stName]; ok {
-						sendSticker = &messaging.MessageSticker{Name: st.Name, V: st.Version}
+						sendSticker = &messaging.MessageSticker{Name: st.Name, V: st.Version, Seen: st.Look}
 						if strings.TrimSpace(sendText) == "" {
 							sendText = stickers.StickerText(s.actorName(sender), st)
 						}
@@ -653,6 +663,10 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					sendText = "[sticker=" + stName + "]"
 				}
 			}
+			sendRoster := s.allRosterMap()
+			if !isOwner {
+				sendRoster = s.castRosterMap()
+			}
 			res, err := s.msgSvc.Send(sender, s.actorName(sender), messaging.SendRequest{
 				RequestID:  body.RequestID,
 				SessionKey: sessionKey,
@@ -662,7 +676,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				Type:       body.Type,
 				Sticker:    sendSticker,
 				Text:       sendText,
-			}, s.allRosterMap(), true)
+			}, sendRoster, true)
 			if err != nil {
 				log.Printf("[messaging-v4] send err sender=%s chat=%s sk=%s members=%v: %v", sender, chatID, sessionKey, body.Members, err)
 				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
@@ -688,9 +702,19 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			if res.Message.Type != "" {
 				msgObj["type"] = res.Message.Type
 			}
-			if sendStatus != "duplicate" {
-				s.recordMessageFamiliarity(sender, s.msgSvc.MembersOf(broadcastChatID), simMS)
+			if res.Message.Sticker != nil {
+				msgObj["sticker"] = res.Message.Sticker
 			}
+			if res.Duplicate || sendStatus == "duplicate" {
+				httphelper.SendJSON(w, http.StatusOK, map[string]any{
+					"chatId":     broadcastChatID,
+					"sessionKey": sessionKey,
+					"message":    msgObj,
+					"status":     sendStatus,
+				})
+				return
+			}
+			s.recordMessageFamiliarity(sender, s.msgSvc.MembersOf(broadcastChatID), simMS)
 			_, _ = s.store.AppendMessage(simSec, broadcastChatID, sender, sendText)
 		} else {
 			var err error
@@ -714,8 +738,8 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				ID:        fmt.Sprintf("msg-%d", seq),
 				ChatID:    broadcastChatID,
 				Sender:    sender,
-				Text:      body.Text,
-				Type:      "speech",
+				Text:      sendText,
+				Type:      msgType,
 				Timestamp: simMS,
 			})
 		}
@@ -794,6 +818,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			}
 			baseURL, apiKey, model := s.loadLLMConfig("")
 			go func(cid string, targets []string, reqID, senderID, senderName, userText string, bURL, key, mdl string, curSimMS int64, grp, byPl bool, delIDs []string) {
+				aiFloorIdx := 0
 				for idx, charID := range targets {
 					planID := fmt.Sprintf("%s-%d", reqID, idx)
 					sk := s.canonicalSendSessionKey(charID, cid)
@@ -813,16 +838,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					}
 					// Route user/owner DMs targeting a worn face to the console brain (`core.BrainFor`).
 					if !grp && meta.SystemAgent != "" && (senderID == meta.UserID || senderID == "owner" || strings.HasPrefix(senderID, "user:")) {
-						worldDir := ""
-						if s.wikiDir != "" {
-							worldDir = filepath.Dir(filepath.Dir(s.wikiDir))
-						}
-						face := core.ReadFace(worldDir)
-						member := meta.SystemAgent
-						if face != "" {
-							member = face
-						}
-						cIDs := core.ConsoleIDs{Agent: meta.SystemAgent, Member: member}
+						cIDs := s.consoleIDs()
 						charID = core.BrainFor(cIDs, charID, sk)
 					}
 					if (byPl || senderID == meta.UserID || senderID == "owner") && s.cont != nil {
@@ -839,12 +855,14 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					if s.llm == nil || bURL == "" || mdl == "" {
 						continue
 					}
+					curFloorIdx := aiFloorIdx
+					aiFloorIdx++
 					q := queuedStimulus{
 						chatID: cid, sessionKey: sk, deliveryIDs: delIDs,
 						charID: charID, planID: planID,
 						senderID: senderID, senderName: senderName, text: userText,
 						simMS: curSimMS, isGroup: grp, byPlayer: byPl,
-						baseURL: bURL, apiKey: key, model: mdl, floorIdx: idx,
+						baseURL: bURL, apiKey: key, model: mdl, floorIdx: curFloorIdx,
 					}
 					if s.turnQ != nil && (!byPl || grp || s.turnQ.isTurnActive(charID)) {
 						s.turnQ.enqueue(q, s.coalesceDelayFor(charID, item))
@@ -852,7 +870,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					}
 					s.processCoalescedBatch([]queuedStimulus{q})
 				}
-			}(broadcastChatID, allRecipients, body.RequestID, body.SenderID, s.actorName(body.SenderID), body.Text, baseURL, apiKey, model, simMS, isGroup, isPlayer, msgDelIDs)
+			}(broadcastChatID, allRecipients, body.RequestID, body.SenderID, s.actorName(body.SenderID), sendText, baseURL, apiKey, model, simMS, isGroup, isPlayer, msgDelIDs)
 		}
 
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{
@@ -922,11 +940,24 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		}
 		viewerID, isOwner := s.viewerPersonID(r)
 		meta := s.loadWorldMeta()
+		cMem := s.consoleIDs().Member
 		if !isOwner && meta.SystemAgent != "" {
 			for _, m := range members {
-				if m == meta.SystemAgent || isUserID(m) {
+				if m == meta.SystemAgent || (cMem != "" && m == cMem) || isUserID(m) {
 					httphelper.SendJSON(w, http.StatusForbidden, map[string]any{"error": "Only the owner can include the console operator."})
 					return
+				}
+			}
+			if strings.Contains(body.SessionKey, meta.SystemAgent) || strings.Contains(body.ChatID, meta.SystemAgent) || (cMem != "" && (strings.Contains(body.SessionKey, cMem) || strings.Contains(body.ChatID, cMem))) {
+				httphelper.SendJSON(w, http.StatusForbidden, map[string]any{"error": "Only the owner can manage the console chat."})
+				return
+			}
+			if s.msgSvc != nil && body.ChatID != "" && s.msgSvc.HasChat(body.ChatID) {
+				for _, m := range s.msgSvc.MembersOf(body.ChatID) {
+					if m == meta.SystemAgent || (cMem != "" && m == cMem) || isUserID(m) {
+						httphelper.SendJSON(w, http.StatusForbidden, map[string]any{"error": "Only the owner can manage the console chat."})
+						return
+					}
 				}
 			}
 		}
@@ -942,12 +973,16 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			sk = s.canonicalSendSessionKey(actor, body.ChatID)
 		}
 		if s.msgSvc != nil {
+			manageRoster := s.allRosterMap()
+			if !isOwner {
+				manageRoster = s.castRosterMap()
+			}
 			sum, err := s.msgSvc.ManageChat(actor, messaging.ManageChatParams{
 				Action:     act,
 				SessionKey: sk,
 				Title:      strings.TrimSpace(body.Title),
 				Members:    members,
-			}, s.allRosterMap())
+			}, manageRoster)
 			if err != nil {
 				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 				return
@@ -1002,6 +1037,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			}
 			httphelper.SendJSON(w, http.StatusOK, messaging.FriendList{
 				Friends: friends, Incoming: []string{}, Outgoing: []string{},
+				Starting: []string{}, Settled: []string{}, Ended: []string{},
 			})
 			return
 		}
@@ -1014,6 +1050,15 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		}
 		if fl.Outgoing == nil {
 			fl.Outgoing = []string{}
+		}
+		if fl.Starting == nil {
+			fl.Starting = []string{}
+		}
+		if fl.Settled == nil {
+			fl.Settled = []string{}
+		}
+		if fl.Ended == nil {
+			fl.Ended = []string{}
 		}
 		httphelper.SendJSON(w, http.StatusOK, fl)
 	})
@@ -1068,6 +1113,42 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 		}
 		httphelper.SendJSON(w, http.StatusOK, map[string]any{"change": string(change)})
 	})
+	mux.HandleFunc("POST /kazusa/friends/start", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Pair    []string `json:"pair"`
+			Friends *bool    `json:"friends"`
+		}
+		if err := httphelper.ReadJSONBody(r, &body, 8_000); err != nil || len(body.Pair) != 2 || body.Friends == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "pair and friends are required"})
+			return
+		}
+		a, b := strings.TrimSpace(body.Pair[0]), strings.TrimSpace(body.Pair[1])
+		if a == "" || b == "" || a == b {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "pair must contain two distinct characters"})
+			return
+		}
+		castMap := s.castRosterMap()
+		if !castMap[a] || !castMap[b] {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "Only characters can be friends."})
+			return
+		}
+		var err error
+		if s.msgSvc != nil {
+			err = s.msgSvc.SetStartingFriends(a, b, *body.Friends)
+		} else if s.friends != nil {
+			err = s.friends.SetStart(a, b, *body.Friends)
+			if err == nil && s.world != nil {
+				s.world.Broadcast("friends", []string{a, b}, map[string]any{"pair": []string{a, b}})
+			}
+		} else {
+			err = fmt.Errorf("This world has no friend lists.")
+		}
+		if err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
 
 	// ---- real timeline via timeline.RegisterHTTP (`timeline/http.ts`) ----
 	timeline.RegisterHTTP(mux, s.isOwnerRequest, timeline.Sources{
@@ -1089,8 +1170,38 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 				if meta.SystemAgent != "" && c.ID == meta.SystemAgent {
 					continue
 				}
+				if len(win.Without) > 0 {
+					excluded := false
+					for _, w := range win.Without {
+						if w == c.ID {
+							excluded = true
+							break
+						}
+					}
+					if excluded {
+						continue
+					}
+				}
+				if len(win.Actors) > 0 {
+					wanted := false
+					for _, a := range win.Actors {
+						if a == c.ID {
+							wanted = true
+							break
+						}
+					}
+					if !wanted {
+						continue
+					}
+				}
 				for _, r := range s.ledger.Journal(c.ID) {
 					if !validTimelineKind[r.Kind] {
+						continue
+					}
+					if win.Before != nil && r.SimTime >= *win.Before {
+						continue
+					}
+					if win.After != nil && r.SimTime <= *win.After {
 						continue
 					}
 					out = append(out, timeline.JournalEvent{
@@ -1100,6 +1211,12 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 						Payload: r.Payload,
 					})
 				}
+			}
+			sort.Slice(out, func(i, j int) bool {
+				return out[i].SimTime > out[j].SimTime
+			})
+			if win.Limit > 0 && len(out) > win.Limit {
+				out = out[:win.Limit]
 			}
 			return out
 		},
@@ -1112,6 +1229,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 					Limit:   win.Limit,
 					Actors:  win.Actors,
 					Without: win.Without,
+					Said:    win.Said,
 				})
 				out = make([]timeline.JournalEvent, 0, len(deliveries))
 				for _, d := range deliveries {
@@ -1292,6 +1410,7 @@ func (s *Server) registerRealRoutes(mux *http.ServeMux) {
 			if s.perception != nil {
 				if bs := s.perception.GetBrainState(agentID); bs.Failure != nil {
 					return &perception.RunFailure{
+						RunID:    bs.Failure.RunID,
 						Error:    bs.Failure.Error,
 						At:       bs.Failure.At,
 						Reason:   bs.Failure.Reason,

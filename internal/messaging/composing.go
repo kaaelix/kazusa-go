@@ -65,14 +65,87 @@ func secondsOfRune(r rune, medium Medium, rates ComposingRates) float64 {
 	}
 }
 
+func isGraphemeExtend(r rune) bool {
+	return unicode.In(r, unicode.Mn, unicode.Me, unicode.Mc) ||
+		r == 0xFE0E || r == 0xFE0F ||
+		(r >= 0x1F3FB && r <= 0x1F3FF) ||
+		(r >= 0xE0020 && r <= 0xE007F)
+}
+
+func isRegionalIndicator(r rune) bool {
+	return r >= 0x1F1E6 && r <= 0x1F1FF
+}
+
+// splitGraphemes segments text into grapheme clusters without external deps,
+// matching `Intl.Segmenter(..., { granularity: "grapheme" })` for CRLF, combining marks,
+// skin-tone/VS/tag sequences, ZWJ emoji chains, and regional indicator pairs.
+func splitGraphemes(text string) []string {
+	rs := []rune(text)
+	if len(rs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(rs))
+	for i := 0; i < len(rs); {
+		start := i
+		r := rs[i]
+		i++
+		if r == '\r' && i < len(rs) && rs[i] == '\n' {
+			i++
+			out = append(out, string(rs[start:i]))
+			continue
+		}
+		if isRegionalIndicator(r) {
+			if i < len(rs) && isRegionalIndicator(rs[i]) {
+				i++
+			}
+			for i < len(rs) && isGraphemeExtend(rs[i]) {
+				i++
+			}
+			out = append(out, string(rs[start:i]))
+			continue
+		}
+		for i < len(rs) {
+			if isGraphemeExtend(rs[i]) {
+				i++
+				continue
+			}
+			if rs[i] == 0x200D && i+1 < len(rs) {
+				i += 2
+				continue
+			}
+			break
+		}
+		out = append(out, string(rs[start:i]))
+	}
+	return out
+}
+
+func secondsOfCluster(cluster string, medium Medium, rates ComposingRates) float64 {
+	var first rune
+	for _, r := range cluster {
+		first = r
+		break
+	}
+	return secondsOfRune(first, medium, rates)
+}
+
+func spacedCluster(cluster string) bool {
+	var first rune
+	for _, r := range cluster {
+		first = r
+		break
+	}
+	return spacedRune(first)
+}
+
 // ComposingMs computes typing/speaking duration in sim ms (isSticker=true uses 1.5s pick time).
 func ComposingMs(text string, isSticker bool, medium Medium, rates ComposingRates) int64 {
 	seconds := 0.0
 	if isSticker {
 		seconds = stickerSeconds
 	} else {
-		for _, r := range text {
-			seconds += secondsOfRune(r, medium, rates)
+		for _, g := range splitGraphemes(text) {
+			seconds += secondsOfCluster(g, medium, rates)
 		}
 	}
 	if seconds < minSeconds {
@@ -85,10 +158,10 @@ func spacedRune(r rune) bool {
 	return isSpoken(r) && !unicode.In(r, unicode.Han) && !isKana(r)
 }
 
-func saidUpTo(runes []rune, fraction float64, rates ComposingRates) int {
+func saidUpTo(clusters []string, fraction float64, rates ComposingRates) int {
 	total := 0.0
-	for _, r := range runes {
-		total += secondsOfRune(r, MediumSpeaking, rates)
+	for _, g := range clusters {
+		total += secondsOfCluster(g, MediumSpeaking, rates)
 	}
 	if fraction < 0 {
 		fraction = 0
@@ -96,8 +169,8 @@ func saidUpTo(runes []rune, fraction float64, rates ComposingRates) int {
 	reached := total * fraction
 	spent := 0.0
 	end := 0
-	for ; end < len(runes); end++ {
-		sec := secondsOfRune(runes[end], MediumSpeaking, rates)
+	for ; end < len(clusters); end++ {
+		sec := secondsOfCluster(clusters[end], MediumSpeaking, rates)
 		if spent+sec > reached+1e-9 {
 			break
 		}
@@ -111,34 +184,34 @@ func HeardOf(text string, fraction float64, rates ComposingRates) string {
 	if fraction >= 1 {
 		return text
 	}
-	runes := []rune(text)
-	end := saidUpTo(runes, fraction, rates)
-	if end < len(runes) && spacedRune(runes[end]) {
-		for end > 0 && spacedRune(runes[end-1]) {
+	clusters := splitGraphemes(text)
+	end := saidUpTo(clusters, fraction, rates)
+	if end < len(clusters) && spacedCluster(clusters[end]) {
+		for end > 0 && spacedCluster(clusters[end-1]) {
 			end--
 		}
 	}
-	kept := strings.TrimRightFunc(string(runes[:end]), func(r rune) bool {
-		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	kept := strings.TrimRightFunc(strings.Join(clusters[:end], ""), func(r rune) bool {
+		return isJSSpace(r) || unicode.IsPunct(r)
 	})
-	for _, r := range kept {
-		if secondsOfRune(r, MediumSpeaking, rates) > 0 {
+	for _, g := range splitGraphemes(kept) {
+		if secondsOfCluster(g, MediumSpeaking, rates) > 0 {
 			return kept
 		}
 	}
 	return ""
 }
 
-// SayingOf returns the character-by-character reveal prefix at `fraction`.
+// SayingOf returns the grapheme-by-grapheme reveal prefix at `fraction`.
 func SayingOf(text string, fraction float64, rates ComposingRates) string {
 	if fraction >= 1 {
 		return text
 	}
-	if fraction <= 0 {
+	if !(fraction > 0) {
 		return ""
 	}
-	runes := []rune(text)
-	return string(runes[:saidUpTo(runes, fraction, rates)])
+	clusters := splitGraphemes(text)
+	return strings.Join(clusters[:saidUpTo(clusters, fraction, rates)], "")
 }
 
 // CutOff formats an interrupted line as `heard—`.

@@ -3,7 +3,6 @@ package clock
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -56,11 +55,13 @@ type State struct {
 type Listener func(snapshot, previous Snapshot)
 
 type Options struct {
-	Store        Store
-	InitialTime  int64
-	DefaultSpeed *float64
-	StartPaused  bool
-	NowWallMS    func() int64
+	Store          Store
+	InitialTime    int64
+	HasInitialTime bool
+	DefaultSpeed   *float64
+	StartPaused    bool
+	LoadedSave     bool
+	NowWallMS      func() int64
 }
 
 // Clock is a full port of `Clock` in kazusa-ref `clock/clock.ts`.
@@ -68,6 +69,7 @@ type Clock struct {
 	mu          sync.Mutex
 	store       Store
 	startPaused bool
+	loadedSave  bool
 	hasStart    bool
 	start       int64
 	nowWallMS   func() int64
@@ -97,13 +99,17 @@ func New(opts Options) (*Clock, error) {
 	now := wall()
 	sim := now
 	hasStart := false
-	if opts.InitialTime > 0 {
+	if opts.HasInitialTime || opts.InitialTime > 0 {
 		sim = opts.InitialTime
 		hasStart = true
+	}
+	if opts.StartPaused {
+		speed = 0
 	}
 	return &Clock{
 		store:       opts.Store,
 		startPaused: opts.StartPaused,
+		loadedSave:  opts.LoadedSave,
 		hasStart:    hasStart,
 		start:       opts.InitialTime,
 		nowWallMS:   wall,
@@ -137,7 +143,7 @@ func (c *Clock) Init() error {
 		c.simTime = rec.SimTime
 		c.speed = rec.Speed
 		c.ran = rec.Ran || rec.Speed > 0
-		if rec.Speed == 0 && !c.startPaused && rec.Hold != nil && rec.Hold.Provider != "" && (rec.Hold.Problem == "credit" || rec.Hold.Problem == "key") {
+		if rec.Speed == 0 && !c.loadedSave && rec.Hold != nil && rec.Hold.Provider != "" && (rec.Hold.Problem == "credit" || rec.Hold.Problem == "key") {
 			c.hold = rec.Hold
 		} else {
 			c.hold = nil
@@ -147,7 +153,8 @@ func (c *Clock) Init() error {
 	if c.startPaused {
 		c.speed = 0
 	}
-	if !loaded || (c.startPaused && (rec.Speed != 0 || rec.Hold != nil)) {
+	holdChanged := (rec.Hold == nil) != (c.hold == nil) || (rec.Hold != nil && c.hold != nil && *rec.Hold != *c.hold)
+	if !loaded || rec.Speed != c.speed || holdChanged {
 		if err := c.persistLocked(); err != nil {
 			return err
 		}
@@ -191,9 +198,9 @@ func (c *Clock) Now() Snapshot {
 }
 
 func (c *Clock) HasRun() bool {
-	snap := c.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	snap := c.snapshotLocked()
 	return snap.Speed > 0 || c.ran || (c.hasStart && snap.SimTime > c.start)
 }
 
@@ -230,7 +237,10 @@ func (c *Clock) notify(prev, cur Snapshot) {
 	}
 	c.mu.Unlock()
 	for _, fn := range list {
-		fn(cur, prev)
+		func() {
+			defer func() { _ = recover() }()
+			fn(cur, prev)
+		}()
 	}
 }
 
@@ -240,6 +250,7 @@ func (c *Clock) SetSpeed(speed float64) (Snapshot, error) {
 	}
 	c.mu.Lock()
 	prev := c.snapshotLocked()
+	oldSim, oldAnchor, oldSpeed, oldHold, oldRan := c.simTime, c.anchorTime, c.speed, c.hold, c.ran
 	c.simTime = c.timeLocked()
 	c.anchorTime = c.nowWallMS()
 	c.speed = speed
@@ -248,6 +259,7 @@ func (c *Clock) SetSpeed(speed float64) (Snapshot, error) {
 		c.ran = true
 	}
 	if err := c.persistLocked(); err != nil {
+		c.simTime, c.anchorTime, c.speed, c.hold, c.ran = oldSim, oldAnchor, oldSpeed, oldHold, oldRan
 		c.mu.Unlock()
 		return Snapshot{}, err
 	}
@@ -290,8 +302,13 @@ func (c *Clock) ClearHold() {
 		return
 	}
 	prev := c.snapshotLocked()
+	oldHold := c.hold
 	c.hold = nil
-	_ = c.persistLocked()
+	if err := c.persistLocked(); err != nil {
+		c.hold = oldHold
+		c.mu.Unlock()
+		return
+	}
 	cur := c.snapshotLocked()
 	c.mu.Unlock()
 	c.notify(prev, cur)
@@ -317,10 +334,12 @@ func (c *Clock) Advance(minutes float64) (Snapshot, error) {
 	}
 	c.mu.Lock()
 	prev := c.snapshotLocked()
+	oldSim, oldAnchor, oldRan := c.simTime, c.anchorTime, c.ran
 	c.simTime = c.timeLocked() + int64(math.Round(minutes*60_000))
 	c.anchorTime = c.nowWallMS()
 	c.ran = true
 	if err := c.persistLocked(); err != nil {
+		c.simTime, c.anchorTime, c.ran = oldSim, oldAnchor, oldRan
 		c.mu.Unlock()
 		return Snapshot{}, err
 	}
@@ -370,6 +389,10 @@ func SleepSim(ctx context.Context, c *Clock, simMS int64, release, hurry <-chan 
 				wait = wallMS
 			}
 		}
+		var releaseCh <-chan struct{}
+		if snap.Speed <= 0 {
+			releaseCh = release
+		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -378,11 +401,9 @@ func SleepSim(ctx context.Context, c *Clock, simMS int64, release, hurry <-chan 
 		case <-hurry:
 			timer.Stop()
 			return false, nil
-		case <-release:
+		case <-releaseCh:
 			timer.Stop()
-			if snap.Speed == 0 {
-				return false, nil
-			}
+			return false, nil
 		case <-timer.C:
 		}
 	}
@@ -424,29 +445,51 @@ var DefaultCapabilities = map[string]string{
 // RegisterHTTP mounts `POST /kazusa/clock` matching `clock/http.ts`.
 func (c *Clock) RegisterHTTP(mux *http.ServeMux, onPlay func()) {
 	mux.HandleFunc("POST /kazusa/clock", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Action  string  `json:"action"`
-			Speed   float64 `json:"speed"`
-			Minutes float64 `json:"minutes"`
+		if err := c.Init(); err != nil {
+			writeClockJSON(w, 500, map[string]any{"error": err.Error()})
+			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var body struct {
+			Action  string   `json:"action"`
+			Speed   *float64 `json:"speed"`
+			Minutes *float64 `json:"minutes"`
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
 			writeClockJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
 		var err error
+		status := 500
 		switch body.Action {
 		case "set_speed":
-			_, err = c.SetSpeed(body.Speed)
-			if err == nil && body.Speed > 0 && onPlay != nil {
+			if body.Speed == nil {
+				writeClockJSON(w, 400, map[string]any{"error": "speed is required"})
+				return
+			}
+			if math.IsNaN(*body.Speed) || math.IsInf(*body.Speed, 0) || *body.Speed < 0 {
+				status = 400
+			}
+			_, err = c.SetSpeed(*body.Speed)
+			if err == nil && *body.Speed > 0 && onPlay != nil {
 				onPlay()
 			}
 		case "advance":
-			_, err = c.Advance(body.Minutes)
+			if body.Minutes == nil {
+				writeClockJSON(w, 400, map[string]any{"error": "minutes is required"})
+				return
+			}
+			if math.IsNaN(*body.Minutes) || math.IsInf(*body.Minutes, 0) || *body.Minutes <= 0 {
+				status = 400
+			}
+			_, err = c.Advance(*body.Minutes)
 		default:
-			err = errors.New("unknown clock action")
+			writeClockJSON(w, 400, map[string]any{"error": "unknown clock action"})
+			return
 		}
 		if err != nil {
-			writeClockJSON(w, 400, map[string]any{"error": err.Error()})
+			writeClockJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
 		writeClockJSON(w, 200, map[string]any{"clock": c.ToState()})

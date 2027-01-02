@@ -2,6 +2,8 @@ package scene
 
 import (
 	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,7 +38,7 @@ func ReadBackdrops(libraryDir string) BackdropLibrary {
 		names = append(names, e.Name())
 	}
 	sort.Strings(names)
-	var keys []any
+	keys := make([]any, 0)
 	for _, name := range names {
 		set, ok := ReadBackdropSet(libraryDir, name)
 		if !ok {
@@ -49,7 +51,11 @@ func ReadBackdrops(libraryDir string) BackdropLibrary {
 			f := set.Files[fn]
 			fileStamps = append(fileStamps, f.Name+":"+f.Version)
 		}
-		keys = append(keys, map[string]any{"set": name, "files": fileStamps, "states": set.States})
+		var manifestStamp any
+		if mt, ok := fileMtimeMS(filepath.Join(libraryDir, name, "backdrops.json")); ok {
+			manifestStamp = mt
+		}
+		keys = append(keys, map[string]any{"set": name, "files": fileStamps, "states": set.States, "manifest": manifestStamp})
 	}
 	kb, _ := json.Marshal(keys)
 	lib.Key = string(kb)
@@ -149,29 +155,37 @@ func readPicturesDir(dir string) []PortraitFull {
 	if err != nil {
 		return nil
 	}
-	var out []PortraitFull
+	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() {
-			continue
+		if !e.IsDir() {
+			names = append(names, e.Name())
 		}
-		ext := strings.ToLower(filepath.Ext(e.Name()))
+	}
+	sort.Strings(names)
+	seen := make(map[string]bool)
+	var out []PortraitFull
+	for _, entryName := range names {
+		rawExt := filepath.Ext(entryName)
+		ext := strings.ToLower(rawExt)
 		ct, ok := sceneImgTypes[ext]
 		if !ok {
 			continue
 		}
-		name := strings.TrimSuffix(e.Name(), ext)
-		if !pictureNameRe.MatchString(name) {
+		name := entryName[:len(entryName)-len(rawExt)]
+		if !isPictureName(name) || seen[name] {
 			continue
 		}
-		fi, err := e.Info()
+		full := filepath.Join(dir, entryName)
+		fi, err := os.Stat(full)
 		if err != nil {
 			continue
 		}
+		seen[name] = true
 		mod := fi.ModTime().UnixMilli()
 		out = append(out, PortraitFull{
 			PortraitItem: PortraitItem{
 				Name:        name,
-				File:        filepath.Join(dir, e.Name()),
+				File:        full,
 				ContentType: ct,
 				Version:     strconv.FormatInt(mod, 36),
 			},
@@ -182,31 +196,110 @@ func readPicturesDir(dir string) []PortraitFull {
 	return out
 }
 
+func isFinite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+func parsePlacementEntry(raw json.RawMessage) (PortraitPlacement, bool) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return PortraitPlacement{}, false
+	}
+	var pl PortraitPlacement
+	if b, ok := fields["centre"]; ok {
+		var v float64
+		if json.Unmarshal(b, &v) == nil && isFinite(v) && v >= 0 && v <= 1 {
+			pl.Centre = &v
+		}
+	}
+	if b, ok := fields["floor"]; ok {
+		var v float64
+		if json.Unmarshal(b, &v) == nil && isFinite(v) && v > 0 && v <= 1 {
+			pl.Floor = &v
+		}
+	}
+	if b, ok := fields["eyes"]; ok {
+		var v float64
+		if json.Unmarshal(b, &v) == nil && isFinite(v) && v >= 0 && v <= 1 {
+			pl.Eyes = &v
+		}
+	}
+	if b, ok := fields["scale"]; ok {
+		var v float64
+		if json.Unmarshal(b, &v) == nil && isFinite(v) && v > 0 {
+			pl.Scale = &v
+		}
+	}
+	if b, ok := fields["offset"]; ok {
+		var arr [2]float64
+		if json.Unmarshal(b, &arr) == nil && isFinite(arr[0]) && isFinite(arr[1]) {
+			pl.Offset = &arr
+		}
+	}
+	if b, ok := fields["sticker"]; ok {
+		var sq [3]int
+		if json.Unmarshal(b, &sq) == nil && sq[2] > 0 && sq[2] <= 4096 {
+			pl.Sticker = &sq
+		}
+	}
+	return pl, true
+}
+
+func parsePatchSpec(raw json.RawMessage) (PatchSpec, bool) {
+	var spec PatchSpec
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		return PatchSpec{}, false
+	}
+	if !isPictureName(spec.On) {
+		return PatchSpec{}, false
+	}
+	if spec.At != nil && (spec.At[0] < 0 || spec.At[1] < 0) {
+		return PatchSpec{}, false
+	}
+	return spec, true
+}
+
 func ReadPortraitsManifest(workspace string) PortraitsManifest {
 	raw, err := os.ReadFile(filepath.Join(PortraitsDir(workspace), "portraits.json"))
 	if err != nil {
 		return PortraitsManifest{}
 	}
-	var m PortraitsManifest
-	if err := json.Unmarshal(raw, &m); err == nil {
-		return m
-	}
-	// Per-field fallback (`scene/portrait-files.ts`): a single invalid layout hint must not drop `patches`.
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return PortraitsManifest{}
 	}
+	var m PortraitsManifest
 	if b, ok := obj["size"]; ok {
-		_ = json.Unmarshal(b, &m.Size)
+		var sz [2]float64
+		if json.Unmarshal(b, &sz) == nil && isFinite(sz[0]) && isFinite(sz[1]) && sz[0] > 0 && sz[1] > 0 {
+			m.Size = &sz
+		}
 	}
 	if b, ok := obj["eyeline"]; ok {
-		_ = json.Unmarshal(b, &m.Eyeline)
+		var el float64
+		if json.Unmarshal(b, &el) == nil && isFinite(el) && el >= 0 && el <= 1 {
+			m.Eyeline = &el
+		}
 	}
 	if b, ok := obj["placement"]; ok {
-		_ = json.Unmarshal(b, &m.Placement)
+		var rawPl map[string]json.RawMessage
+		if json.Unmarshal(b, &rawPl) == nil && rawPl != nil {
+			m.Placement = make(map[string]PortraitPlacement, len(rawPl))
+			for k, v := range rawPl {
+				if pl, ok := parsePlacementEntry(v); ok {
+					m.Placement[k] = pl
+				}
+			}
+		}
 	}
 	if b, ok := obj["patches"]; ok {
-		_ = json.Unmarshal(b, &m.Patches)
+		var rawPa map[string]json.RawMessage
+		if json.Unmarshal(b, &rawPa) == nil && rawPa != nil {
+			m.Patches = make(map[string]PatchSpec, len(rawPa))
+			for k, v := range rawPa {
+				if spec, ok := parsePatchSpec(v); ok {
+					m.Patches[k] = spec
+				}
+			}
+		}
 	}
 	return m
 }
@@ -233,7 +326,7 @@ func ReadPortraitFiles(workspace string, manifest PortraitsManifest) []PortraitF
 
 	out := append([]PortraitFull(nil), whole...)
 	for name, look := range manifest.Patches {
-		if names[name] || !pictureNameRe.MatchString(name) {
+		if names[name] || !isPictureName(name) {
 			continue
 		}
 		body, ok := bodies[look.On]
@@ -291,19 +384,49 @@ func ReadPortraitsJSON(workspace string) (map[string]any, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	if out == nil {
+		return nil, fmt.Errorf("portraits.json must be a JSON object")
+	}
+	if rawPatches, exists := out["patches"]; exists && rawPatches != nil {
+		b, err := json.Marshal(rawPatches)
+		if err != nil {
+			return nil, err
+		}
+		var pm map[string]json.RawMessage
+		if err := json.Unmarshal(b, &pm); err != nil || pm == nil {
+			return nil, fmt.Errorf("portraits.json patches must be an object")
+		}
+		for k, v := range pm {
+			if _, ok := parsePatchSpec(v); !ok {
+				return nil, fmt.Errorf("portraits.json patch %q is invalid", k)
+			}
+		}
+	}
 	return out, nil
 }
 
 func WritePortraitsJSON(workspace string, data map[string]any) error {
 	dir := PortraitsDir(workspace)
+	copyData := make(map[string]any, len(data))
+	for k, v := range data {
+		copyData[k] = v
+	}
 	usedBodies := make(map[string]bool)
 	usedPatches := make(map[string]bool)
-	if rawPatches, ok := data["patches"]; ok && rawPatches != nil {
-		b, _ := json.Marshal(rawPatches)
-		var pm map[string]PatchSpec
-		if err := json.Unmarshal(b, &pm); err == nil {
+	if rawPatches, ok := copyData["patches"]; ok {
+		if rawPatches == nil {
+			delete(copyData, "patches")
+		} else {
+			b, err := json.Marshal(rawPatches)
+			if err != nil {
+				return err
+			}
+			var pm map[string]PatchSpec
+			if err := json.Unmarshal(b, &pm); err != nil {
+				return fmt.Errorf("invalid patches map: %w", err)
+			}
 			if len(pm) == 0 {
-				delete(data, "patches")
+				delete(copyData, "patches")
 			} else {
 				for name, spec := range pm {
 					usedBodies[spec.On] = true
@@ -314,7 +437,7 @@ func WritePortraitsJSON(workspace string, data map[string]any) error {
 			}
 		}
 	}
-	b, err := json.MarshalIndent(data, "", "  ")
+	b, err := json.MarshalIndent(copyData, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -370,13 +493,13 @@ func splitOutfitMood(name string, outfits map[string]bool) (outfit, mood string)
 func ReadPortraits(workspace string) PortraitSet {
 	manifest := ReadPortraitsManifest(workspace)
 	pics := ReadPortraitFiles(workspace, manifest)
+	if len(pics) == 0 {
+		return PortraitSet{Portraits: make(map[string]PortraitFull)}
+	}
 	set := PortraitSet{
 		Portraits: make(map[string]PortraitFull, len(pics)),
 		Size:      manifest.Size,
 		Eyeline:   manifest.Eyeline,
-	}
-	if len(pics) == 0 {
-		return set
 	}
 	outfits := make(map[string]bool)
 	for o := range stickers.DeclaredOutfits(workspace) {
@@ -387,11 +510,13 @@ func ReadPortraits(workspace string) PortraitSet {
 		outfit, mood := splitOutfitMood(p.Name, outfits)
 		p.Outfit = outfit
 		p.Mood = mood
-		if pl, ok := manifest.Placement[p.Name]; ok && pl.hasLayoutFields() {
-			cp := pl
-			p.Placement = &cp
+		// Match scene/portraits.ts:90: any entry at placement[p.Name] blocks fallback to placement[outfit].
+		if pl, ok := manifest.Placement[p.Name]; ok {
+			if pl.hasLayoutFields() {
+				cp := pl
+				p.Placement = &cp
+			}
 		} else if pl, ok := manifest.Placement[outfit]; ok && pl.hasLayoutFields() {
-			// Match scene/portraits.ts:59-71: fall back to placement[""] for usual clothes too.
 			cp := pl
 			p.Placement = &cp
 		}

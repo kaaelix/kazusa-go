@@ -2,7 +2,6 @@ package stage
 
 import (
 	"fmt"
-	"sync"
 )
 
 // Configure sets stage defaults (DefaultOnstage and starting Cast).
@@ -14,13 +13,16 @@ func (m *Manager) Configure(cfg StageConfig) {
 }
 
 func (m *Manager) startsOnstage(id string) bool {
-	if !m.hasCfg {
+	m.mu.RLock()
+	hasCfg, cfg := m.hasCfg, m.cfg
+	m.mu.RUnlock()
+	if !hasCfg {
 		return true
 	}
-	if m.cfg.DefaultOnstage {
+	if cfg.DefaultOnstage {
 		return true
 	}
-	for _, c := range m.cfg.Cast {
+	for _, c := range cfg.Cast {
 		if c == id {
 			return true
 		}
@@ -91,7 +93,7 @@ func (m *Manager) PresentAt(id string, atMS int64) bool {
 }
 
 func (m *Manager) Onstage(ids []string) []string {
-	var out []string
+	out := make([]string, 0)
 	for _, id := range ids {
 		if m.IsOnstage(id) {
 			out = append(out, id)
@@ -101,7 +103,7 @@ func (m *Manager) Onstage(ids []string) []string {
 }
 
 func (m *Manager) Simulated(ids []string) []string {
-	var out []string
+	out := make([]string, 0)
 	for _, id := range ids {
 		if m.IsSimulated(id) {
 			out = append(out, id)
@@ -138,7 +140,7 @@ func (m *Manager) PlayingNow(personID string) (string, bool) {
 }
 
 func (m *Manager) Players() []Played {
-	var out []Played
+	out := make([]Played, 0)
 	for _, id := range m.store.ListAgentIDs("stage") {
 		rec, ok := m.Lookup(id)
 		if !ok || rec.PlayedBy == "" {
@@ -168,6 +170,8 @@ func (m *Manager) claim(id string, person Person, prev StageRecord, hasPrev bool
 
 // Set records an onstage/offstage transition and optional simultaneous takeover (`set` in `stage.ts`).
 func (m *Manager) Set(id string, onstage bool, atMS int64, person *Person) (StageRecord, bool, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	prev, hasPrev := m.Lookup(id)
 	if !onstage && hasPrev && prev.PlayedBy != "" {
 		return StageRecord{}, false, fmt.Errorf("%s is being played; stop playing them first.", id)
@@ -190,25 +194,29 @@ func (m *Manager) Set(id string, onstage bool, atMS int64, person *Person) (Stag
 		next.PlayedBy = prev.PlayedBy
 		next.PlayerName = prev.PlayerName
 		next.PlayedSince = prev.PlayedSince
+		next.BroughtOn = prev.BroughtOn
+		next.Activity = prev.Activity
 		if next.PlayedSince == 0 {
 			next.PlayedSince = atMS
 		}
 	}
 	idx := m.ensurePlayerIndex()
+	if err := m.store.SetAgentJSON(id, "stage", next); err != nil {
+		return StageRecord{}, false, err
+	}
 	m.mu.Lock()
 	m.cache[id] = next
 	if person != nil {
 		idx[person.ID] = id
 	}
 	m.mu.Unlock()
-	if err := m.store.SetAgentJSON(id, "stage", next); err != nil {
-		return StageRecord{}, false, err
-	}
 	return prev, hasPrev, nil
 }
 
 // SetPlayer assigns or clears who plays a character (`setPlayer` in `stage.ts`).
 func (m *Manager) SetPlayer(id string, person *Person, atMS int64) (StageRecord, bool, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	idx := m.ensurePlayerIndex()
 	prev, hasPrev := m.Lookup(id)
 	if person != nil {
@@ -231,6 +239,9 @@ func (m *Manager) SetPlayer(id string, person *Person, atMS int64) (StageRecord,
 		next.PlayerName = person.Name
 		next.PlayedSince = atMS
 	}
+	if err := m.store.SetAgentJSON(id, "stage", next); err != nil {
+		return StageRecord{}, false, err
+	}
 	m.mu.Lock()
 	m.cache[id] = next
 	if hasPrev && prev.PlayedBy != "" {
@@ -240,10 +251,17 @@ func (m *Manager) SetPlayer(id string, person *Person, atMS int64) (StageRecord,
 		idx[person.ID] = id
 	}
 	m.mu.Unlock()
-	if err := m.store.SetAgentJSON(id, "stage", next); err != nil {
-		return StageRecord{}, false, err
-	}
 	return prev, hasPrev, nil
 }
 
-var _ sync.Locker
+// Forget removes a deleted character from in-memory stage caches so recreating the same ID starts fresh.
+func (m *Manager) Forget(id string) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if prev, ok := m.cache[id]; ok && prev.PlayedBy != "" && m.byPerson != nil {
+		delete(m.byPerson, prev.PlayedBy)
+	}
+	delete(m.cache, id)
+}

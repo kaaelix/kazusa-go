@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -36,12 +38,17 @@ func (e *Embedder) FetchEmbedding(ctx context.Context, baseURL, apiKey, model, t
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("api-key", apiKey)
 	}
 	resp, err := e.http.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return nil, fmt.Errorf("Embeddings failed: HTTP %d", resp.StatusCode)
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, err
@@ -51,8 +58,11 @@ func (e *Embedder) FetchEmbedding(ctx context.Context, baseURL, apiKey, model, t
 			Embedding []float32 `json:"embedding"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &out); err != nil || len(out.Data) == 0 {
+	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
+	}
+	if len(out.Data) == 0 || len(out.Data[0].Embedding) == 0 {
+		return nil, errors.New("Embeddings failed: empty vector response")
 	}
 	return out.Data[0].Embedding, nil
 }

@@ -57,7 +57,7 @@ type PictureModel struct {
 }
 
 var validThinkingLevels = map[string]bool{
-	"off": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
+	"off": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "adaptive": true, "max": true,
 }
 
 func filterThinkingOptions(levels []ThinkingOption) []ThinkingOption {
@@ -72,7 +72,7 @@ func filterThinkingOptions(levels []ThinkingOption) []ThinkingOption {
 
 // CatalogModels filters models runnable by characters (`models/http.ts`).
 func CatalogModels(payload ModelsListPayload, shortlistAliases map[string]string) []ModelOption {
-	var out []ModelOption
+	out := make([]ModelOption, 0, len(payload.Models))
 	for _, m := range payload.Models {
 		if m.SupportsTools != nil && !*m.SupportsTools {
 			continue
@@ -83,7 +83,9 @@ func CatalogModels(payload ModelsListPayload, shortlistAliases map[string]string
 		ref := m.Provider + "/" + m.ID
 		alias := m.Alias
 		if alias == "" {
-			alias = shortlistAliases[ref]
+			if shortlistAliases != nil {
+				alias = shortlistAliases[ref]
+			}
 		}
 		avail := m.Available == nil || *m.Available
 		td := ""
@@ -109,7 +111,7 @@ func CatalogModels(payload ModelsListPayload, shortlistAliases map[string]string
 
 // PictureModels filters models accepting image input (`models/http.ts`).
 func PictureModels(payload ModelsListPayload) []PictureModel {
-	var out []PictureModel
+	out := make([]PictureModel, 0)
 	for _, m := range payload.Models {
 		if !slices.Contains(m.Input, "image") || m.UnavailableReason == "missing-auth" {
 			continue

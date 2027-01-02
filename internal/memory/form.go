@@ -25,9 +25,9 @@ type FormGroupEntry struct {
 
 // FormRoute mirrors one connection route entry on a place page.
 type FormRoute struct {
-	To   string         `json:"to"`
-	Ways []markdown.Way `json:"ways"`
-	Note string         `json:"note,omitempty"`
+	To   string         `json:"to" yaml:"to"`
+	Ways []markdown.Way `json:"ways" yaml:"ways"`
+	Note string         `json:"note,omitempty" yaml:"note,omitempty"`
 }
 
 // FormOtherField represents an author-owned frontmatter field not managed by the form.
@@ -79,6 +79,8 @@ var (
 		"date":     true,
 		"strength": true,
 		"peer_id":  true,
+		"friends":  true,
+		"learned":  true,
 		"groups":   true,
 		"renown":   true,
 		"known_by": true,
@@ -256,6 +258,9 @@ func formFrontOf(text string) (map[string]any, int) {
 	if loc == nil {
 		return map[string]any{}, 0
 	}
+	if loc[2] < 0 || loc[3] < 0 {
+		return map[string]any{}, loc[1]
+	}
 	var m map[string]any
 	if err := yaml.Unmarshal([]byte(text[loc[2]:loc[3]]), &m); err != nil || m == nil {
 		return map[string]any{}, loc[1]
@@ -381,6 +386,9 @@ func SplitPage(text string, spot PageSpot) WikiPageForm {
 			case int:
 				f := float64(mv)
 				fields.EntryMinutes = &f
+			case int64:
+				f := float64(mv)
+				fields.EntryMinutes = &f
 			case float64:
 				f := mv
 				fields.EntryMinutes = &f
@@ -389,8 +397,8 @@ func SplitPage(text string, spot PageSpot) WikiPageForm {
 			fields.Connections = formRoutesOf(front["connections"])
 		}
 	}
-	var kept []string
-	var other []FormOtherField
+	kept := make([]string, 0)
+	other := make([]FormOtherField, 0)
 	for k, v := range front {
 		if formKeptKeys[k] || (k == "short_name" && spot.Kind == "person") || (k == "map" && containsKey(keys, k)) {
 			kept = append(kept, k)
@@ -525,10 +533,24 @@ func ComposePage(original string, form WikiPageForm, moveOther bool, spot PageSp
 					out["entry_minutes"] = *fields.EntryMinutes
 				}
 			case "connections":
-				put("connections", fields.Connections)
+				var clean []FormRoute
+				for _, rt := range fields.Connections {
+					to := strings.TrimSpace(rt.To)
+					if to == "" || len(rt.Ways) == 0 {
+						continue
+					}
+					clean = append(clean, FormRoute{
+						To:   to,
+						Ways: rt.Ways,
+						Note: strings.TrimSpace(rt.Note),
+					})
+				}
+				if len(clean) > 0 {
+					put("connections", clean)
+				}
 			case "map":
 				if mv, ok := front["map"]; ok {
-					out["map"] = mv
+					put("map", mv)
 				}
 			}
 		}

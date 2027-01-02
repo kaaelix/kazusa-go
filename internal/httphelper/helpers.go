@@ -67,10 +67,27 @@ func CheckAuth(r *http.Request, expectedToken string) bool {
 	return subtle.ConstantTimeCompare([]byte(actual), []byte(expectedToken)) == 1
 }
 
+var rasterExts = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".avif": true,
+}
+
 // SendPicture streams a local raster picture with immutable cache and nosniff (`http/picture.ts`).
+// Follows symlinks and verifies the resolved target is a regular raster image (`pictures.ts:32-44`).
 func SendPicture(w http.ResponseWriter, filePath, contentType string) bool {
+	return sendPictureWithCache(w, filePath, contentType, "public, max-age=31536000, immutable")
+}
+
+// SendPicturePrivate streams a private user-uploaded picture with `Cache-Control: private` (`sent-pictures/register.ts:220`).
+func SendPicturePrivate(w http.ResponseWriter, filePath, contentType string) bool {
+	return sendPictureWithCache(w, filePath, contentType, "private, max-age=31536000, immutable")
+}
+
+func sendPictureWithCache(w http.ResponseWriter, filePath, contentType, cacheControl string) bool {
 	resolved, err := filepath.EvalSymlinks(filePath)
 	if err != nil {
+		return false
+	}
+	if !rasterExts[strings.ToLower(filepath.Ext(resolved))] {
 		return false
 	}
 	fi, err := os.Stat(resolved)
@@ -84,7 +101,7 @@ func SendPicture(w http.ResponseWriter, filePath, contentType string) bool {
 	defer f.Close()
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", fi.Size()))
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(200)
 	_, _ = io.Copy(w, f)

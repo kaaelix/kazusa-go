@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 )
@@ -57,7 +58,7 @@ func (s *Server) handleBrainAbort(w http.ResponseWriter, r *http.Request) {
 		AgentID string `json:"agentId"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.AgentID) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agentId required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing agentId."})
 		return
 	}
 	if _, ok := s.store.GetCharacter(body.AgentID); !ok {
@@ -69,17 +70,13 @@ func (s *Server) handleBrainAbort(w http.ResponseWriter, r *http.Request) {
 		aborted = true
 	}
 	if s.limiter != nil {
-		s.limiter.StopAgent(body.AgentID, "aborted by owner")
+		s.limiter.StopAgent(body.AgentID, "operator")
 	}
 	if s.cont != nil {
-		if _, had := s.cont.Take(body.AgentID); had {
-			aborted = true
-		}
+		_, _ = s.cont.Take(body.AgentID)
 	}
 	if s.msgSvc != nil {
-		if s.msgSvc.Interrupt(body.AgentID, nil) {
-			aborted = true
-		}
+		_ = s.msgSvc.Interrupt(body.AgentID, nil)
 	}
 	if s.slots != nil {
 		s.slots.CancelWait(body.AgentID)
@@ -128,17 +125,31 @@ func (s *Server) handlePerceptionDrain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChunksSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	reader := r.URL.Query().Get("reader")
+	_, _, simSec := s.world.State()
+	nowMS := int64(simSec * 1000)
+	if s.msgStore != nil {
+		if q == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"episodes": []messaging.Episode{}})
+			return
+		}
+		eps := messaging.FindEpisodes(s.msgStore, reader, messaging.EpisodeSearchQuery{
+			Texts:   []string{q},
+			Recency: &messaging.EpisodeRecency{Now: nowMS},
+			Limits:  &messaging.EpisodeLimits{Diversity: 0.4},
+		}, messaging.EpisodesTokens)
+		writeJSON(w, http.StatusOK, map[string]any{"episodes": eps})
+		return
+	}
 	if s.msgDB == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"episodes": []any{}})
 		return
 	}
-	q := r.URL.Query().Get("q")
-	reader := r.URL.Query().Get("reader")
-	_, _, simSec := s.world.State()
 	eps, err := messaging.RankEpisodes(s.msgDB, messaging.EpisodeQuery{
 		Query:     q,
 		ReaderID:  reader,
-		NowMS:     int64(simSec * 1000),
+		NowMS:     nowMS,
 		Diversity: 0.4,
 	})
 	if err != nil {
@@ -171,6 +182,10 @@ func (s *Server) handleFriendsAdd(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "actor and other required"})
 		return
 	}
+	if s.friends == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "friends store unavailable"})
+		return
+	}
 	ch, err := s.friends.Add(body.Actor, body.Other)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -186,6 +201,10 @@ func (s *Server) handleFriendsRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Actor == "" || body.Other == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "actor and other required"})
+		return
+	}
+	if s.friends == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "friends store unavailable"})
 		return
 	}
 	ch, err := s.friends.Remove(body.Actor, body.Other)
@@ -208,11 +227,18 @@ func (s *Server) handleMemoryFTSSearch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if hits == nil {
+		hits = []memory.IndexedHit{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"hits": hits})
 }
 
 func (s *Server) handlePlaceRoutes(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if s.worldMap == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("place %q not found", id)})
+		return
+	}
 	if _, ok := s.worldMap.Places[id]; !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("place %q not found", id)})
 		return

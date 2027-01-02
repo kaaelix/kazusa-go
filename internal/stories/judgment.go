@@ -63,9 +63,9 @@ func QuestionsAbout(
 	if skill.Frontmatter == nil || skill.Frontmatter.Rubric == nil {
 		return decisions.Batch{}, "", fmt.Errorf("story-judgment skill missing rubric frontmatter")
 	}
-	version, _ := skill.Frontmatter.Metadata["rubricVersion"].(string)
-	if version == "" {
-		version = "2"
+	version, hasVer := skill.Frontmatter.Metadata["rubricVersion"].(string)
+	if !hasVer {
+		return decisions.Batch{}, "", fmt.Errorf("story-judgment rubric missing string rubricVersion")
 	}
 	rubric := skill.Frontmatter.Rubric
 	instructions, _ := rubric["instructions"].(string)
@@ -75,29 +75,42 @@ func QuestionsAbout(
 		return decisions.Batch{}, "", fmt.Errorf("story-judgment rubric incomplete")
 	}
 
+	// Validate all rubric questions upfront even when len(stories) == 0 (`stories/judgment.ts:64`).
+	type validatedQ struct {
+		desc   string
+		levels []string
+	}
+	validated := make(map[string]validatedQ, len(Questions))
+	for _, qName := range Questions {
+		qMap, _ := rawQuestions[qName].(map[string]any)
+		desc, _ := qMap["description"].(string)
+		rawLevels, ok := qMap["levels"].([]any)
+		if desc == "" || !ok || len(rawLevels) != judgmentLevels {
+			return decisions.Batch{}, "", fmt.Errorf("story-judgment rubric question %q invalid", qName)
+		}
+		levels := make([]string, 0, len(rawLevels))
+		for _, lv := range rawLevels {
+			s, ok := lv.(string)
+			if !ok || s == "" {
+				return decisions.Batch{}, "", fmt.Errorf("story-judgment rubric question %q has invalid level", qName)
+			}
+			levels = append(levels, s)
+		}
+		validated[qName] = validatedQ{desc: desc, levels: levels}
+	}
+
 	questions := make(map[string]decisions.Question)
 	for i := range stories {
 		slot := storySlotName(i)
 		for _, qName := range Questions {
-			qMap, _ := rawQuestions[qName].(map[string]any)
-			desc, _ := qMap["description"].(string)
-			rawLevels, _ := qMap["levels"].([]any)
-			levels := make([]string, 0, len(rawLevels))
-			for _, lv := range rawLevels {
-				if s, ok := lv.(string); ok {
-					levels = append(levels, s)
-				}
-			}
-			if desc == "" || len(levels) != judgmentLevels {
-				return decisions.Batch{}, "", fmt.Errorf("story-judgment rubric question %q invalid", qName)
-			}
+			vq := validated[qName]
 			questions[qName+"_"+slot] = decisions.Question{
 				Type: "score",
-				Instructions: fillTemplate(instructions+"\n\n"+desc, map[string]string{
+				Instructions: fillTemplate(instructions+"\n\n"+vq.desc, map[string]string{
 					"me":    me,
 					"story": slot,
 				}),
-				Criteria: levels,
+				Criteria: vq.levels,
 			}
 		}
 	}

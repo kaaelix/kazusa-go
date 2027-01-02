@@ -44,7 +44,8 @@ func AuditWorld(
 	}
 
 	known := make(map[string]bool)
-	var knowNobody, knowNoPlaces []string
+	knowNobody := make([]string, 0)
+	knowNoPlaces := make([]string, 0)
 
 	for _, id := range cast {
 		own := personal(id)
@@ -72,7 +73,7 @@ func AuditWorld(
 	}
 
 	seen := make(map[string]bool)
-	var groups [][]string
+	groups := make([][]string, 0)
 	for _, start := range cast {
 		if seen[start] {
 			continue
@@ -87,11 +88,14 @@ func AuditWorld(
 			}
 			seen[next] = true
 			group = append(group, next)
+			nbs := make([]string, 0, len(edges[next]))
 			for nb := range edges[next] {
 				if !seen[nb] {
-					queue = append(queue, nb)
+					nbs = append(nbs, nb)
 				}
 			}
+			sort.Strings(nbs)
+			queue = append(queue, nbs...)
 		}
 		groups = append(groups, group)
 	}
@@ -117,7 +121,8 @@ func AuditWorld(
 		mapRoots[root.ID]++
 	}
 
-	var withoutCard, knownByNobody []string
+	withoutCard := make([]string, 0)
+	knownByNobody := make([]string, 0)
 	for _, id := range cast {
 		if p, ok := wm.Pages[id]; !ok || p.Kind != "person" {
 			withoutCard = append(withoutCard, id)

@@ -156,11 +156,11 @@ func TestPR288SinceVisitorNamedChunksOverAndSaid(t *testing.T) {
 		}},
 		Limits: &EpisodeLimits{Weights: w, Floor: &zero},
 	}
-	eps := FindEpisodes(eStore, "alice", q, 0)
+	eps := FindEpisodes(eStore, "alice", q, EpisodesTokens)
 	if len(eps) == 0 {
 		t.Fatalf("expected episodes for alice via PageLink.Said")
 	}
-	if len(FindEpisodes(eStore, "carol", q, 0)) != 0 {
+	if len(FindEpisodes(eStore, "carol", q, EpisodesTokens)) != 0 {
 		t.Fatalf("expected no episodes for carol")
 	}
 }

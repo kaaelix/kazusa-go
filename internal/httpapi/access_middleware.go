@@ -64,6 +64,7 @@ var kazusaRoutes = map[string]routePolicy{
 	"chats/open":              {"POST", "play"},
 	"friends":                 {"GET", "observe"},
 	"friends/manage":          {"POST", "play"},
+	"friends/start":           {"POST", "manage"},
 	"bridges":                 {"GET", "manage"},
 	"bridges/token":           {"POST", "manage"},
 	"bridges/link":            {"POST", "manage"},
@@ -165,7 +166,7 @@ func hasRolePermission(role, perm string) bool {
 
 func checkBearerToken(r *http.Request, expected string) bool {
 	if expected == "" {
-		return true
+		return false
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(auth) < 8 || !strings.EqualFold(auth[:7], "Bearer ") {
@@ -201,11 +202,46 @@ func parseViewerPerson(raw string) *AuthPerson {
 // on all `/kazusa/*` endpoints (Bearer token, x-kazusa-role, x-kazusa-person, KAZUSA_AUTH_MODE, and route permissions).
 func (s *Server) withKazusaAccess(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/kazusa/") {
+		if !strings.HasPrefix(r.URL.Path, "/kazusa/") && r.URL.Path != "/saves" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if s.cfg.OwnerToken != "" && !checkBearerToken(r, s.cfg.OwnerToken) {
+		if r.URL.Path == "/saves" {
+			roleVals := r.Header.Values("X-Kazusa-Role")
+			if (s.cfg.OwnerToken != "" || len(roleVals) > 0) && !checkBearerToken(r, s.cfg.OwnerToken) {
+				httphelper.SendJSON(w, http.StatusUnauthorized, map[string]string{
+					"error": "Unauthorized: Invalid or missing gateway token.",
+				})
+				return
+			}
+			mode := strings.TrimSpace(os.Getenv("KAZUSA_AUTH_MODE"))
+			if mode == "" {
+				mode = "local"
+			}
+			if mode != "local" && mode != "public" {
+				httphelper.SendJSON(w, http.StatusForbidden, map[string]string{
+					"error": "Your access does not allow this action.",
+				})
+				return
+			}
+			role := "owner"
+			if mode == "public" {
+				role = "visitor"
+			}
+			if len(roleVals) == 1 {
+				role = strings.TrimSpace(roleVals[0])
+			}
+			if mode == "public" || role != "owner" {
+				httphelper.SendJSON(w, http.StatusForbidden, map[string]string{
+					"error": "Your access does not allow this action.",
+				})
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(WithAuthViewer(r.Context(), AuthViewer{Role: "owner"})))
+			return
+		}
+		roleVals := r.Header.Values("X-Kazusa-Role")
+		if (s.cfg.OwnerToken != "" || len(roleVals) > 0) && !checkBearerToken(r, s.cfg.OwnerToken) {
 			httphelper.SendJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "Unauthorized: Invalid or missing gateway token.",
 			})
@@ -233,7 +269,6 @@ func (s *Server) withKazusaAccess(next http.Handler) http.Handler {
 			return
 		}
 
-		roleVals := r.Header.Values("X-Kazusa-Role")
 		if len(roleVals) > 1 || (len(roleVals) == 1 && strings.Contains(roleVals[0], ",")) {
 			httphelper.SendJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "Invalid or unsupported viewer identity.",
@@ -243,6 +278,12 @@ func (s *Server) withKazusaAccess(next http.Handler) http.Handler {
 		mode := strings.TrimSpace(os.Getenv("KAZUSA_AUTH_MODE"))
 		if mode == "" {
 			mode = "local"
+		}
+		if mode != "local" && mode != "public" {
+			httphelper.SendJSON(w, http.StatusForbidden, map[string]string{
+				"error": "Your access does not allow this action.",
+			})
+			return
 		}
 		effective := "owner"
 		if mode == "public" {

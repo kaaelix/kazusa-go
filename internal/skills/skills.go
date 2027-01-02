@@ -3,13 +3,15 @@ package skills
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 
-	"github.com/f1yingbanana/kazusa-go/internal/markdown"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
+	"gopkg.in/yaml.v3"
 )
 
 const MaxGroupedSkillScanDepth = 6
@@ -54,8 +56,18 @@ func EngineSkills(extra ...string) map[string]bool {
 
 func collectSkills(dir string, depth int, add func(name string, copy SkillCopy)) {
 	skillFile := filepath.Join(dir, "SKILL.md")
-	if b, err := os.ReadFile(skillFile); err == nil {
-		fm, _, _ := markdown.ReadFrontmatter[SkillMeta](string(b))
+	if fi, err := os.Stat(skillFile); err == nil {
+		if fi.IsDir() {
+			return
+		}
+		b, rerr := os.ReadFile(skillFile)
+		if rerr != nil {
+			return
+		}
+		var fm SkillMeta
+		if fmYAML, _, hasFM := core.SplitSkillFrontmatter(string(b)); hasFM {
+			_ = yaml.Unmarshal([]byte(fmYAML), &fm)
+		}
 		if !fm.DisableModelInvocation {
 			name := fm.Name
 			if name == "" {
@@ -63,6 +75,8 @@ func collectSkills(dir string, depth int, add func(name string, copy SkillCopy))
 			}
 			add(name, SkillCopy{File: skillFile, Description: fm.Description})
 		}
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	if depth >= MaxGroupedSkillScanDepth {
@@ -92,7 +106,13 @@ func CharacterSkills(extraDirs []string, agentIDs []string, engine map[string]bo
 		}
 	}
 	for _, d := range extraDirs {
-		collectSkills(d, 0, addFor("world"))
+		expanded := core.ExpandUserPath(d, os.Getenv)
+		if expanded != "" && !filepath.IsAbs(expanded) {
+			if abs, err := filepath.Abs(expanded); err == nil {
+				expanded = abs
+			}
+		}
+		collectSkills(expanded, 0, addFor("world"))
 	}
 	sorted := append([]string(nil), agentIDs...)
 	sort.Strings(sorted)

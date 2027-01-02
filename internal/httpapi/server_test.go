@@ -63,6 +63,8 @@ func TestWiredFullRoutesIntegration(t *testing.T) {
 		t.Fatalf("sent-picture upload failed: %d %s", rec.Code, rec.Body.String())
 	}
 
+	_ = os.WriteFile(filepath.Join(filepath.Dir(wikiDir), "stats.json"), []byte(`[{"name":"energy","description":"Wakefulness","on":"character","kind":"number","changedBy":"manual","shown":"self","min":0,"max":10,"initial":5}]`), 0o644)
+
 	// 2. Stats GET + set
 	for _, tc := range []struct {
 		method, path, body string
@@ -70,6 +72,7 @@ func TestWiredFullRoutesIntegration(t *testing.T) {
 	}{
 		{"GET", "/kazusa/stats", "", 200},
 		{"POST", "/kazusa/stats/set", `{"subject":"kazusa","name":"energy","value":7}`, 200},
+		{"POST", "/kazusa/stats/set", `{"subject":"kazusa","name":"unknown_stat","value":1}`, 400},
 		{"GET", "/kazusa/providers", "", 200},
 		{"POST", "/kazusa/providers/pause", `{"enabled":false}`, 200},
 		{"GET", "/kazusa/portraits?id=kazusa", "", 200},

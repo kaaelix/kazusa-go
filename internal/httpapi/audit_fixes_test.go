@@ -416,6 +416,9 @@ func TestVoiceSpeakSingleflightAndPreSynthCacheHit(t *testing.T) {
 		case "/speech/models":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"catalog":{"models":[{"name":"m1","task":"synthesis","languages":["en"],"voice_files":true,"files":[{"fetched":true}]}]}}`))
+		case "/speech/load":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"type\":\"loaded\"}\n\n"))
 		case "/speech/voices":
 			w.WriteHeader(200)
 		case "/v1/audio/speech":

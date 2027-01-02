@@ -2,6 +2,7 @@ package memory
 
 import (
 	"fmt"
+	"math"
 )
 
 // EmbeddingConfig configures an OpenAI-compatible embedding endpoint.
@@ -48,13 +49,13 @@ func (c MemoryConfig) Validate() error {
 	if c.RosterLimit < 0 || c.RosterLimit > 200 {
 		return fmt.Errorf("memory.rosterLimit must be in [0, 200], got %d", c.RosterLimit)
 	}
-	if c.Familiarity.Decay <= 0 || c.Familiarity.Decay >= 1 {
+	if math.IsNaN(c.Familiarity.Decay) || c.Familiarity.Decay <= 0 || c.Familiarity.Decay >= 1 {
 		return fmt.Errorf("memory.familiarity.decay must be in (0, 1), got %v", c.Familiarity.Decay)
 	}
 	if c.Familiarity.RecentKeep < 1 || c.Familiarity.RecentKeep > 32 {
 		return fmt.Errorf("memory.familiarity.recent must be in [1, 32], got %d", c.Familiarity.RecentKeep)
 	}
-	if c.Familiarity.EpisodeHours < 0 {
+	if math.IsNaN(c.Familiarity.EpisodeHours) || c.Familiarity.EpisodeHours < 0 {
 		return fmt.Errorf("memory.familiarity.episodeHours must be >= 0, got %v", c.Familiarity.EpisodeHours)
 	}
 	for k, v := range c.Anchors {

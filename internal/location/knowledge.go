@@ -1,6 +1,7 @@
 package location
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,21 +16,21 @@ import (
 
 type PlaceCard struct {
 	PlaceID string   `json:"placeId"`
-	Aliases []string `json:"aliases,omitempty"`
+	Aliases []string `json:"aliases"`
 }
 
 // PlacesNamedIn mirrors `placesNamedIn` in kazusa-ref `location/knowledge.ts`.
 func PlacesNamedIn(wm *WorldMap, text string) []string {
 	haystack := strings.ToLower(text)
 	if haystack == "" || wm == nil {
-		return nil
+		return []string{}
 	}
 	ids := make([]string, 0, len(wm.Places))
 	for id := range wm.Places {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	var matched []string
+	matched := make([]string, 0)
 	for _, id := range ids {
 		p := wm.Places[id]
 		names := append([]string{p.Name}, p.Aliases...)
@@ -54,6 +55,9 @@ func ReadPlaceCards(workspaceDir string, warn ...func(string)) []PlaceCard {
 	for _, dir := range wikilayout.PlaceDirs(filepath.Join(workspaceDir, "wiki")) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) && warnFn != nil {
+				warnFn(fmt.Sprintf("Location: unreadable place card dir %s: %v", dir, err))
+			}
 			continue
 		}
 		for _, e := range entries {
@@ -63,7 +67,7 @@ func ReadPlaceCards(workspaceDir string, warn ...func(string)) []PlaceCard {
 		}
 	}
 	sort.Strings(files)
-	var cards []PlaceCard
+	cards := make([]PlaceCard, 0, len(files))
 	for _, filePath := range files {
 		file := filepath.Base(filePath)
 		raw, err := os.ReadFile(filePath)
@@ -78,14 +82,12 @@ func ReadPlaceCards(workspaceDir string, warn ...func(string)) []PlaceCard {
 			PlaceID string   `yaml:"place_id"`
 			Aliases []string `yaml:"aliases"`
 		}
-		if strings.HasPrefix(s, "---\n") {
-			if idx := strings.Index(s[4:], "\n---"); idx >= 0 {
-				if err := yaml.Unmarshal([]byte(s[4:4+idx]), &fm); err != nil {
-					if warnFn != nil {
-						warnFn(fmt.Sprintf("Location: unreadable place card %s: %v", file, err))
-					}
-					continue
+		if m := reOpeningFM.FindStringSubmatch(s); len(m) >= 2 {
+			if err := yaml.Unmarshal([]byte(m[1]), &fm); err != nil {
+				if warnFn != nil {
+					warnFn(fmt.Sprintf("Location: unreadable place card %s: %v", file, err))
 				}
+				continue
 			}
 		}
 		id := fm.PlaceID

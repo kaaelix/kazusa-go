@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -34,13 +35,50 @@ type modelSelection struct {
 }
 
 func (s *Server) readModelSelection() modelSelection {
-	var sel modelSelection
-	_ = s.store.GetWorldJSON("model_selection", &sel)
+	// Unified onto `models` store (`models/selection.ts`), with legacy `model_selection` fallback.
+	if s.store == nil {
+		return modelSelection{}
+	}
+	cur := s.selectionStore().Read("")
+	sel := modelSelection{
+		Picture:   cur.Picture,
+		Decision:  cur.Decision,
+		Voice:     cur.Voice,
+		Embedding: cur.Embedding,
+	}
+	var legacy modelSelection
+	if s.store.GetWorldJSON("model_selection", &legacy) {
+		if sel.Picture == "" {
+			sel.Picture = legacy.Picture
+		}
+		if sel.Decision == "" {
+			sel.Decision = legacy.Decision
+		}
+		if sel.Voice == "" {
+			sel.Voice = legacy.Voice
+		}
+		if sel.Embedding == "" {
+			sel.Embedding = legacy.Embedding
+		}
+	}
 	return sel
 }
 
 func (s *Server) writeModelSelection(sel modelSelection) error {
-	return s.store.SetWorldJSON("model_selection", sel)
+	_, err := s.selectionStore().UpdateWithClearFields("", models.ModelSelection{
+		Picture:   sel.Picture,
+		Decision:  sel.Decision,
+		Voice:     sel.Voice,
+		Embedding: sel.Embedding,
+	}, models.ClearFields{
+		Picture:   sel.Picture == "",
+		Decision:  sel.Decision == "",
+		Voice:     sel.Voice == "",
+		Embedding: sel.Embedding == "",
+	})
+	// Keep legacy key clear so subsequent reads never resurrect cleared fields.
+	_ = s.store.SetWorldJSON("model_selection", sel)
+	return err
 }
 
 func (s *Server) registerFullRoutes(mux *http.ServeMux) {
@@ -54,8 +92,18 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			}
 		}
 	}
-	picOptions := func(_ bool) []models.PictureModel {
-		var opts []models.PictureModel
+	var picOptMu sync.Mutex
+	var picOptCached []models.PictureModel
+	var picOptAt time.Time
+	picOptions := func(fresh bool) []models.PictureModel {
+		picOptMu.Lock()
+		if !fresh && len(picOptCached) > 0 && time.Since(picOptAt) < 60*time.Second {
+			cp := append([]models.PictureModel(nil), picOptCached...)
+			picOptMu.Unlock()
+			return cp
+		}
+		picOptMu.Unlock()
+		opts := make([]models.PictureModel, 0)
 		var custom []providers.CustomProvider
 		_ = s.store.GetWorldJSON("custom_providers", &custom)
 		seenRef := map[string]bool{}
@@ -79,42 +127,131 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		if spec, ok := providers.BuiltinCatalog[s.cfg.DefaultProv]; ok {
 			_, _, _, hasKey := s.store.GetProviderKey(spec.ID)
 			if !hasKey {
-				hasKey = os.Getenv(strings.ToUpper(spec.ID)+"_API_KEY") != "" || s.cfg.DefaultKey != ""
+				hasKey = os.Getenv(strings.ToUpper(spec.ID)+"_API_KEY") != "" ||
+					(spec.ID == "google" && os.Getenv("GEMINI_API_KEY") != "") ||
+					(spec.ID == "qwen" && (os.Getenv("MODELSTUDIO_API_KEY") != "" || os.Getenv("DASHSCOPE_API_KEY") != "")) ||
+					s.cfg.DefaultKey != ""
 			}
-			mID := spec.DefaultModel
-			if s.cfg.DefaultModel != "" {
-				mID = s.cfg.DefaultModel
+			if hasKey {
+				mID := spec.DefaultModel
+				if s.cfg.DefaultModel != "" {
+					mID = s.cfg.DefaultModel
+				}
+				addOpt(models.PictureModel{
+					Ref: spec.ID + "/" + mID, Provider: spec.ID, ID: mID,
+					Name: mID, Available: true,
+				})
 			}
-			addOpt(models.PictureModel{
-				Ref: spec.ID + "/" + mID, Provider: spec.ID, ID: mID,
-				Name: mID, Available: hasKey,
-			})
 		} else if s.cfg.DefaultProv != "" && s.cfg.DefaultModel != "" {
 			_, _, _, hasKey := s.store.GetProviderKey(s.cfg.DefaultProv)
 			if !hasKey {
 				hasKey = s.cfg.DefaultKey != ""
 			}
-			addOpt(models.PictureModel{
-				Ref: s.cfg.DefaultProv + "/" + s.cfg.DefaultModel, Provider: s.cfg.DefaultProv, ID: s.cfg.DefaultModel,
-				Name: s.cfg.DefaultModel, Available: hasKey,
-			})
-		}
-		// Include all vision-capable built-in providers (matching sent-pictures/register.ts).
-		for _, pid := range []string{"openai", "anthropic", "google", "openrouter", "openrp", "dashscope"} {
-			if spec, ok := providers.BuiltinCatalog[pid]; ok {
-				_, _, _, hasKey := s.store.GetProviderKey(pid)
-				if !hasKey {
-					hasKey = os.Getenv(strings.ToUpper(pid)+"_API_KEY") != "" || (pid == s.cfg.DefaultProv && s.cfg.DefaultKey != "")
-				}
+			if hasKey {
 				addOpt(models.PictureModel{
-					Ref: pid + "/" + spec.DefaultModel, Provider: pid, ID: spec.DefaultModel,
-					Name: spec.DefaultModel, Available: hasKey,
+					Ref: s.cfg.DefaultProv + "/" + s.cfg.DefaultModel, Provider: s.cfg.DefaultProv, ID: s.cfg.DefaultModel,
+					Name: s.cfg.DefaultModel, Available: true,
 				})
 			}
 		}
+		fetchLiveVisionModels := func(pid, baseURL, apiKey string) []models.PictureModel {
+			if strings.TrimSpace(baseURL) == "" {
+				return nil
+			}
+			client := &http.Client{Timeout: 4 * time.Second}
+			req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+"/models", nil)
+			if err != nil {
+				return nil
+			}
+			if apiKey != "" {
+				switch {
+				case pid == "anthropic":
+					req.Header.Set("x-api-key", apiKey)
+					req.Header.Set("anthropic-version", "2023-06-01")
+				case pid == "google" && strings.Contains(baseURL, "generativelanguage.googleapis.com"):
+					req.Header.Set("x-goog-api-key", apiKey)
+				default:
+					req.Header.Set("Authorization", "Bearer "+apiKey)
+				}
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return nil
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil
+			}
+			var body any
+			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+				return nil
+			}
+			listed, ok := providers.ListedModels(body)
+			if !ok {
+				return nil
+			}
+			var found []models.PictureModel
+			for _, m := range listed {
+				if m.Use == "chat" && m.Pictures {
+					found = append(found, models.PictureModel{
+						Ref: pid + "/" + m.ID, Provider: pid, ID: m.ID, Name: m.Name, Available: true,
+					})
+				}
+			}
+			return found
+		}
+		// Include configured vision-capable built-in providers (`sent-pictures/register.ts` + `models/http.ts:188-200`).
+		for _, pid := range []string{"openai", "anthropic", "google", "openrouter", "openrp", "qwen", "dashscope"} {
+			if spec, ok := providers.BuiltinCatalog[pid]; ok {
+				key, baseURL, _, hasKey := s.store.GetProviderKey(pid)
+				if !hasKey {
+					switch {
+					case os.Getenv(strings.ToUpper(pid)+"_API_KEY") != "":
+						key, hasKey = os.Getenv(strings.ToUpper(pid)+"_API_KEY"), true
+					case pid == "google" && os.Getenv("GEMINI_API_KEY") != "":
+						key, hasKey = os.Getenv("GEMINI_API_KEY"), true
+					case (pid == "qwen" || pid == "dashscope") && os.Getenv("QWEN_API_KEY") != "":
+						key, hasKey = os.Getenv("QWEN_API_KEY"), true
+					case (pid == "qwen" || pid == "dashscope") && os.Getenv("MODELSTUDIO_API_KEY") != "":
+						key, hasKey = os.Getenv("MODELSTUDIO_API_KEY"), true
+					case (pid == "qwen" || pid == "dashscope") && os.Getenv("DASHSCOPE_API_KEY") != "":
+						key, hasKey = os.Getenv("DASHSCOPE_API_KEY"), true
+					case pid == s.cfg.DefaultProv && s.cfg.DefaultKey != "":
+						key, hasKey = s.cfg.DefaultKey, true
+					}
+				}
+				if !hasKey {
+					continue
+				}
+				if baseURL == "" {
+					baseURL = spec.BaseURL
+				}
+				if live := fetchLiveVisionModels(pid, baseURL, key); len(live) > 0 {
+					for _, lm := range live {
+						addOpt(lm)
+					}
+					continue
+				}
+				addOpt(models.PictureModel{
+					Ref: pid + "/" + spec.DefaultModel, Provider: pid, ID: spec.DefaultModel,
+					Name: spec.DefaultModel, Available: true,
+				})
+			}
+		}
+		picOptMu.Lock()
+		picOptCached = append([]models.PictureModel(nil), opts...)
+		picOptAt = time.Now()
+		picOptMu.Unlock()
 		return opts
 	}
 	worldModel := func() string {
+		if picked := strings.TrimSpace(s.selectionStore().Read("").Model); picked != "" {
+			return picked
+		}
+		var worldStarting string
+		if s.store != nil && s.store.GetWorldJSON("model_starting", &worldStarting) && worldStarting != "" {
+			return worldStarting
+		}
 		if m := s.cfg.DefaultModel; m != "" {
 			if strings.Contains(m, "/") {
 				return m
@@ -152,13 +289,14 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		}
 		return sentpictures.VisionEndpoint{BaseURL: baseURL, APIKey: key, Model: cur.ID}, true
 	})
-	if st := s.skillTextLoader(""); st.CandidateRoots != nil {
-		if p, ok, _ := st.Maybe("picture-description#prompt", nil); ok && strings.TrimSpace(p) != "" {
-			describer.Prompt = p
+	describer.PromptLoader = func() (string, string) {
+		st := s.skillTextLoader("")
+		if st.CandidateRoots == nil {
+			return "", ""
 		}
-		if cp, ok, _ := st.Maybe("picture-description#caption", nil); ok && strings.TrimSpace(cp) != "" {
-			describer.CaptionPrompt = cp
-		}
+		p, _, _ := st.Maybe("picture-description#prompt", nil)
+		cp, _, _ := st.Maybe("picture-description#caption", nil)
+		return p, cp
 	}
 	s.picDescriber = describer
 	sentpictures.RegisterHTTP(mux, sentpictures.HTTPDeps{
@@ -177,11 +315,7 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 	})
 
 	// 2. World/character stats catalog & values (`stats/http.ts`)
-	statsPath := core.SharedDir(s.cfg.DataDir, "stats.json")
-	if s.wikiDir != "" {
-		statsPath = filepath.Join(filepath.Dir(s.wikiDir), "stats.json")
-	}
-	catFile := stats.NewCatalogFile(statsPath, nil)
+	catFile := s.sharedStatsCatalog()
 	stats.RegisterHTTP(mux, stats.HTTPDeps{
 		Cast: func() []string {
 			chars, err := s.store.ListCharacters()
@@ -247,6 +381,12 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			for _, id := range s.store.ListAgentIDs("stats") {
 				var rec stats.FullRecord
 				if s.store.GetAgentJSON(id, "stats", &rec) {
+					if rec.Own == nil {
+						rec.Own = map[string]stats.StatEntry{}
+					}
+					if rec.Toward == nil {
+						rec.Toward = map[string]map[string]stats.StatEntry{}
+					}
 					for k, e := range rec.Own {
 						e.By = normalizeBy(e.By)
 						rec.Own[k] = e
@@ -264,10 +404,12 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			return out
 		},
 		SaveCatalog: func(catalog []stats.StatDef, base string) error {
+			s.statsCatMu.Lock()
+			defer s.statsCatMu.Unlock()
 			if !catFile.Readable() {
 				return stats.ErrUnreadableCatalog
 			}
-			if base != "" && base != stats.CatalogRevision(catFile.Read()) {
+			if base != stats.CatalogRevision(catFile.Read()) {
 				return stats.ErrStaleCatalog
 			}
 			if err := catFile.Write(catalog); err != nil {
@@ -277,142 +419,45 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			return nil
 		},
 		SetValue: func(subject, name, toward string, value any, by string) error {
-			if name == "" {
-				return fmt.Errorf("name is required")
-			}
-			isWorld := subject == "" || subject == stats.WorldKey
-			if subject == "" {
-				subject = stats.WorldKey
-			}
-			// Validate stat name, scope (`on`), `toward`, and clamp/check `value` against catalog (`stats/register.ts:207-265`).
-			cat := s.statsCatalogFor(subject)
-			if isWorld {
-				cat = catFile.Read()
-			}
-			if len(cat) > 0 {
-				var def *stats.StatDef
-				for i := range cat {
-					if cat[i].Name == name {
-						def = &cat[i]
-						break
-					}
-				}
-				if def == nil {
-					return fmt.Errorf("Unknown state: %s", name)
-				}
-				if def.On == "world" && !isWorld {
-					return fmt.Errorf("%s is a world state.", name)
-				}
-				if def.On == "character" && isWorld {
-					return fmt.Errorf("%s needs a characterId.", name)
-				}
-				if def.On == "pair" && (isWorld || strings.TrimSpace(toward) == "") {
-					return fmt.Errorf("%s needs both characterId and toward.", name)
-				}
-				if def.On == "pair" && strings.TrimSpace(toward) == subject {
-					return fmt.Errorf("%s cannot point toward %s itself.", name, subject)
-				}
-				if def.On != "pair" && strings.TrimSpace(toward) != "" {
-					return fmt.Errorf("%s is not a pair state.", name)
-				}
-				if value != nil {
-					switch def.Kind {
-					case "number":
-						num, ok := value.(float64)
-						if !ok {
-							return fmt.Errorf("%s expects a number between %g and %g.", name, def.Min, def.Max)
-						}
-						if num < def.Min || num > def.Max {
-							return fmt.Errorf("%s must be between %g and %g.", name, def.Min, def.Max)
-						}
-					case "choice":
-						if sv, ok := value.(string); ok && len(def.Values) > 0 {
-							found := false
-							for _, cv := range def.Values {
-								if cv.Name == sv {
-									found = true
-									break
-								}
-							}
-							if !found {
-								return fmt.Errorf("Invalid value %q for %s.", sv, name)
-							}
-						}
-					}
-				}
-			}
-			var rec stats.FullRecord
-			s.store.GetAgentJSON(subject, "stats", &rec)
-			_, _, simSec := s.world.State()
-			var ep *stats.StatEntry
-			if value != nil {
-				e := stats.StatEntry{Value: value, At: int64(simSec * 1000), By: by}
-				ep = &e
-			}
-			updated := stats.WithEntry(&rec, stats.StatTarget{Name: name, Toward: toward}, ep)
-			if err := s.store.SetAgentJSON(subject, "stats", updated); err != nil {
-				return err
-			}
-			payload := map[string]any{"record": updated}
-			if !isWorld {
-				payload["characterId"] = subject
-			}
-			s.world.Broadcast("stats", []string{subject}, payload)
-			return nil
+			return s.setStatValue(subject, name, toward, value, by)
 		},
 	})
 
-	// 3. Providers catalog, keys, custom servers, pause switch
-	provKeys := make([]string, 0, len(providers.BuiltinCatalog))
-	for k := range providers.BuiltinCatalog {
-		provKeys = append(provKeys, k)
+	// 3. Providers catalog, keys, custom servers, pause switch (matches packages/client/src/index.ts:1117-1262).
+	entries := []providers.ProviderEntry{
+		{ID: "anthropic", Label: "Anthropic", KeysURL: "https://console.anthropic.com/settings/keys", KeyName: "ANTHROPIC_API_KEY", EnvVars: []string{"ANTHROPIC_API_KEY"}},
+		{ID: "byteplus", Label: "BytePlus", KeyName: "BYTEPLUS_API_KEY", EnvVars: []string{"BYTEPLUS_API_KEY"}},
+		{ID: "cerebras", Label: "Cerebras", KeysURL: "https://cloud.cerebras.ai", KeyName: "CEREBRAS_API_KEY", EnvVars: []string{"CEREBRAS_API_KEY"}},
+		{ID: "chutes", Label: "Chutes", KeysURL: "https://chutes.ai/app/settings/api-keys", KeyName: "CHUTES_API_KEY", EnvVars: []string{"CHUTES_API_KEY"}},
+		{ID: "deepinfra", Label: "DeepInfra", KeysURL: "https://deepinfra.com/dash/api_keys", KeyName: "DEEPINFRA_API_KEY", EnvVars: []string{"DEEPINFRA_API_KEY"}},
+		{ID: "deepseek", Label: "DeepSeek", KeysURL: "https://platform.deepseek.com/api_keys", KeyName: "DEEPSEEK_API_KEY", EnvVars: []string{"DEEPSEEK_API_KEY"}},
+		{ID: "elevenlabs", Label: "ElevenLabs", KeysURL: "https://elevenlabs.io/app/settings/api-keys", KeyName: "ELEVENLABS_API_KEY", EnvVars: []string{"ELEVENLABS_API_KEY", "XI_API_KEY"}, Speech: true},
+		{ID: "fireworks", Label: "Fireworks", KeysURL: "https://fireworks.ai/account/api-keys", KeyName: "FIREWORKS_API_KEY", EnvVars: []string{"FIREWORKS_API_KEY"}},
+		{ID: "google", Label: "Google Gemini", KeysURL: "https://aistudio.google.com/apikey", KeyName: "GEMINI_API_KEY", EnvVars: []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"}},
+		{ID: "groq", Label: "Groq", KeysURL: "https://console.groq.com/keys", KeyName: "GROQ_API_KEY", EnvVars: []string{"GROQ_API_KEY"}},
+		{ID: "huggingface", Label: "Hugging Face", KeysURL: "https://huggingface.co/settings/tokens", KeyName: "HF_TOKEN", EnvVars: []string{"HUGGINGFACE_HUB_TOKEN", "HF_TOKEN"}},
+		{ID: "litellm", Label: "LiteLLM", KeyName: "LITELLM_API_KEY", EnvVars: []string{"LITELLM_API_KEY"}, Address: "http://localhost:4000"},
+		{ID: "lmstudio", Label: "LM Studio", KeysURL: "https://lmstudio.ai/download", KeyName: "LM_API_TOKEN", EnvVars: []string{"LM_API_TOKEN"}, Local: true, Address: "http://localhost:1234"},
+		{ID: "mistral", Label: "Mistral AI", KeysURL: "https://console.mistral.ai/api-keys", KeyName: "MISTRAL_API_KEY", EnvVars: []string{"MISTRAL_API_KEY"}},
+		{ID: "moonshot", Label: "Moonshot AI", KeysURL: "https://platform.kimi.ai", KeyName: "MOONSHOT_API_KEY", EnvVars: []string{"MOONSHOT_API_KEY", "KIMI_API_KEY"}},
+		{ID: "novita", Label: "Novita AI", KeysURL: "https://novita.ai/settings/key-management", KeyName: "NOVITA_API_KEY", EnvVars: []string{"NOVITA_API_KEY"}},
+		{ID: "nvidia", Label: "NVIDIA", KeysURL: "https://build.nvidia.com/settings/api-keys", KeyName: "NVIDIA_API_KEY", EnvVars: []string{"NVIDIA_API_KEY"}},
+		{ID: "ollama", Label: "Ollama", KeysURL: "https://ollama.com/download", KeyName: "OLLAMA_API_KEY", EnvVars: []string{"OLLAMA_API_KEY"}, Local: true, Address: "http://127.0.0.1:11434"},
+		{ID: "ollama-cloud", Label: "Ollama Cloud", Plugin: "ollama", KeysURL: "https://ollama.com/settings/keys", KeyName: "OLLAMA_API_KEY", EnvVars: []string{"OLLAMA_API_KEY"}},
+		{ID: "openai", Label: "OpenAI", KeysURL: "https://platform.openai.com/api-keys", KeyName: "OPENAI_API_KEY", EnvVars: []string{"OPENAI_API_KEY"}},
+		{ID: "opencode-go", Label: "OpenCode", KeyName: "OPENCODE_API_KEY", EnvVars: []string{"OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"}},
+		{ID: "openrouter", Label: "OpenRouter", KeysURL: "https://openrouter.ai/keys", KeyName: "OPENROUTER_API_KEY", EnvVars: []string{"OPENROUTER_API_KEY"}},
+		{ID: "openrp", Label: "OpenRP", KeysURL: "https://openrp.ai/settings/api-keys", KeyName: "OPENRP_API_KEY", EnvVars: []string{"OPENRP_API_KEY"}},
+		{ID: "qwen", Label: "Qwen Cloud", KeysURL: "https://home.qwencloud.com/api-keys", KeyName: "QWEN_API_KEY", EnvVars: []string{"QWEN_API_KEY", "MODELSTUDIO_API_KEY", "DASHSCOPE_API_KEY"}},
+		{ID: "speechcpp", Label: "speech.cpp", Plugin: "kazusa", KeyName: "SPEECHCPP_API_KEY", Local: true, Address: "http://127.0.0.1:8080", Speech: true},
+		{ID: "synthetic", Label: "Synthetic", KeyName: "SYNTHETIC_API_KEY", EnvVars: []string{"SYNTHETIC_API_KEY"}},
+		{ID: "together", Label: "Together AI", KeysURL: "https://api.together.ai/settings/api-keys", KeyName: "TOGETHER_API_KEY", EnvVars: []string{"TOGETHER_API_KEY"}},
+		{ID: "typesafe", Label: "TypeSafe", Plugin: "kazusa", KeyName: "TYPESAFE_API_KEY"},
+		{ID: "venice", Label: "Venice AI", KeysURL: "https://venice.ai/settings/api", KeyName: "VENICE_API_KEY", EnvVars: []string{"VENICE_API_KEY"}},
+		{ID: "volcengine", Label: "Volcano Engine", KeyName: "VOLCANO_ENGINE_API_KEY", EnvVars: []string{"VOLCANO_ENGINE_API_KEY"}},
+		{ID: "xai", Label: "xAI", KeysURL: "https://console.x.ai", KeyName: "XAI_API_KEY", EnvVars: []string{"XAI_API_KEY"}},
+		{ID: "zai", Label: "Z.AI", KeysURL: "https://z.ai/manage-apikey/apikey-list", KeyName: "ZAI_API_KEY", EnvVars: []string{"ZAI_API_KEY", "Z_AI_API_KEY"}},
 	}
-	sort.Strings(provKeys)
-	keysURLByProvider := map[string]string{
-		"openrouter": "https://openrouter.ai/keys",
-		"openai":     "https://platform.openai.com/api-keys",
-		"anthropic":  "https://console.anthropic.com/settings/keys",
-		"google":     "https://aistudio.google.com/apikey",
-		"xai":        "https://console.x.ai/",
-		"deepseek":   "https://platform.deepseek.com/api_keys",
-		"groq":       "https://console.groq.com/keys",
-		"mistral":    "https://console.mistral.ai/api-keys",
-		"elevenlabs": "https://elevenlabs.io/app/settings/api-keys",
-		"openrp":     "https://openrp.ai/settings/keys",
-	}
-	entries := make([]providers.ProviderEntry, 0, len(provKeys))
-	for _, id := range provKeys {
-		spec := providers.BuiltinCatalog[id]
-		entries = append(entries, providers.ProviderEntry{
-			ID:      spec.ID,
-			Label:   spec.Name,
-			KeyName: strings.ToUpper(spec.ID) + "_API_KEY",
-			EnvVars: []string{strings.ToUpper(spec.ID) + "_API_KEY"},
-			KeysURL: keysURLByProvider[spec.ID],
-			Local:   spec.ID == "ollama" || spec.ID == "lmstudio",
-			Address: spec.BaseURL,
-		})
-	}
-	// Include speech providers (`elevenlabs`, `speech-cpp`) matching `providers/http.ts`.
-	entries = append(entries,
-		providers.ProviderEntry{
-			ID:      "elevenlabs",
-			Label:   "ElevenLabs",
-			KeyName: "ELEVENLABS_API_KEY",
-			EnvVars: []string{"ELEVENLABS_API_KEY"},
-			Speech:  true,
-			Address: "https://api.elevenlabs.io",
-		},
-		providers.ProviderEntry{
-			ID:      "speechcpp",
-			Label:   "speech.cpp",
-			KeyName: "SPEECH_CPP_API_KEY",
-			EnvVars: []string{"SPEECH_CPP_API_KEY"},
-			Local:   true,
-			Speech:  true,
-			Address: "http://127.0.0.1:8080",
-		},
-	)
 	providers.RegisterHTTP(mux, providers.HTTPDeps{
 		Entries: entries,
 		Env: func() map[string]string {
@@ -463,7 +508,11 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 			} else {
 				addrs[entry.ID] = address
 			}
-			return s.store.SetWorldJSON("provider_addresses", addrs)
+			err := s.store.SetWorldJSON("provider_addresses", addrs)
+			if err == nil {
+				s.invalidateStartingModels()
+			}
+			return err
 		},
 		ListCustom: func() []providers.CustomProvider {
 			var list []providers.CustomProvider
@@ -538,8 +587,29 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 				defer cancel()
 				return voices.SpeechCppProblem(ctx, target, key, nil)
 			}
-			// Non-OpenAI / decision-only / speech providers cannot be checked via OpenAI GET /models.
-			if entry.Speech || entry.ID == "typesafe" || entry.ID == "anthropic" || entry.ID == "google" {
+			if entry.Speech || entry.ID == "typesafe" {
+				return ""
+			}
+			if entry.ID == "anthropic" {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.anthropic.com/v1/models", nil)
+				if err != nil {
+					return ""
+				}
+				req.Header.Set("x-api-key", key)
+				req.Header.Set("anthropic-version", "2023-06-01")
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					return "Couldn't reach Anthropic. Try again later."
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+					return "Anthropic rejected this key."
+				}
+				if resp.StatusCode >= 500 {
+					return fmt.Sprintf("Anthropic answered with an error (%d).", resp.StatusCode)
+				}
 				return ""
 			}
 			target := address
@@ -547,9 +617,14 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 				target = entry.Address
 			}
 			if target == "" {
+				if spec, ok := providers.BuiltinCatalog[entry.ID]; ok {
+					target = spec.BaseURL
+				}
+			}
+			if target == "" {
 				return ""
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			res := providers.LookUp(ctx, target, key, nil)
 			if res.Problem != "" {
@@ -575,8 +650,13 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		backdropsDir = scene.BackdropsBeside(s.wikiDir)
 	}
 	workspaceOf := func(agentID string) (string, bool) {
-		if s.workspacesDir == "" || strings.Contains(agentID, "..") || strings.ContainsAny(agentID, "/\\") {
+		if agentID == "" || s.workspacesDir == "" || strings.Contains(agentID, "..") || strings.ContainsAny(agentID, "/\\") {
 			return "", false
+		}
+		if s.store != nil {
+			if _, ok := s.store.GetCharacter(agentID); !ok {
+				return "", false
+			}
 		}
 		ws := filepath.Join(s.workspacesDir, agentID)
 		fi, err := os.Stat(ws)
@@ -615,90 +695,91 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		}
 		return r
 	}
-	decisions.RegisterHTTP(mux, decisions.HTTPDeps{
-		Routes: func() []decisions.JevRoute {
-			routes := append([]decisions.JevRoute(nil), decisions.JevRoutes...)
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			perSource := make([][]decisions.JevRoute, len(decisions.DecisionSources))
-			var wg sync.WaitGroup
-			for i, prov := range decisions.DecisionSources {
-				spec := decisions.Sources[prov]
-				key, baseURL, _, ok := s.store.GetProviderKey(prov)
-				if !ok {
-					key = os.Getenv(strings.ToUpper(prov) + "_API_KEY")
-				}
-				isLocal := spec.API == ""
-				if isLocal {
-					if baseURL == "" {
-						var addrs map[string]string
-						if s.store.GetWorldJSON("provider_addresses", &addrs) {
-							baseURL = addrs[prov]
-						}
+	listDecisionRoutes := func(withPick bool) []decisions.JevRoute {
+		routes := append([]decisions.JevRoute(nil), decisions.JevRoutes...)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		perSource := make([][]decisions.JevRoute, len(decisions.DecisionSources))
+		var wg sync.WaitGroup
+		for i, prov := range decisions.DecisionSources {
+			spec := decisions.Sources[prov]
+			key, baseURL, _, ok := s.store.GetProviderKey(prov)
+			if !ok {
+				key = os.Getenv(strings.ToUpper(prov) + "_API_KEY")
+			}
+			isLocal := spec.API == ""
+			if isLocal {
+				if baseURL == "" {
+					var addrs map[string]string
+					if s.store.GetWorldJSON("provider_addresses", &addrs) {
+						baseURL = addrs[prov]
 					}
-					if key == "" && baseURL == "" {
+				}
+				if key == "" && baseURL == "" {
+					continue
+				}
+			} else if key == "" || decisions.IsElsewhere(prov, baseURL) {
+				continue
+			}
+			root := baseURL
+			if isLocal {
+				root = localOwnRoot(prov, baseURL)
+			}
+			ep, ok := decisions.EndpointOf(prov, root)
+			if !ok {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, p, rRoot, k string, endpoint decisions.Endpoint) {
+				defer wg.Done()
+				var found []decisions.JevRoute
+				for _, m := range decisions.FetchDecisionModels(ctx, p, rRoot, k, nil) {
+					// Filter duplicate OpenRouter `~typesafe/jev-latest` (already in JevRoutes as `openrouter/jev-latest`).
+					if p == "openrouter" && (strings.EqualFold(m.ID, "~typesafe/jev-latest") || strings.EqualFold(m.ID, "typesafe/jev-latest")) {
 						continue
 					}
-				} else if key == "" || decisions.IsElsewhere(prov, baseURL) {
-					continue
-				}
-				root := baseURL
-				if isLocal {
-					root = localOwnRoot(prov, baseURL)
-				}
-				ep, ok := decisions.EndpointOf(prov, root)
-				if !ok {
-					continue
-				}
-				wg.Add(1)
-				go func(idx int, p, rRoot, k string, endpoint decisions.Endpoint) {
-					defer wg.Done()
-					var found []decisions.JevRoute
-					for _, m := range decisions.FetchDecisionModels(ctx, p, rRoot, k, nil) {
-						// Filter duplicate OpenRouter `~typesafe/jev-latest` (already in JevRoutes as `openrouter/jev-latest`).
-						if p == "openrouter" && (strings.EqualFold(m.ID, "~typesafe/jev-latest") || strings.EqualFold(m.ID, "typesafe/jev-latest")) {
-							continue
-						}
-						found = append(found, decisions.JevRoute{
-							Provider: p, Model: m.ID, Name: m.Name,
-							URL: endpoint.URL, Format: endpoint.Format, Own: endpoint.Own,
-						})
-					}
-					perSource[idx] = found
-				}(i, prov, root, key, ep)
-			}
-			wg.Wait()
-			for _, batch := range perSource {
-				routes = append(routes, batch...)
-			}
-			// Include custom providers' decision models (`decisions/jev.ts:86-97` customModels("decision"))
-			// plus any custom Jev/decision models so they can be selected in Settings -> Models -> Decisions.
-			var customProvs []providers.CustomProvider
-			_ = s.store.GetWorldJSON("custom_providers", &customProvs)
-			for _, cp := range customProvs {
-				base := strings.TrimRight(strings.TrimSpace(cp.Address), "/")
-				if base == "" {
-					continue
-				}
-				for _, m := range cp.Models {
-					isDec := m.Use == "decision" || strings.Contains(strings.ToLower(m.ID), "jev")
-					if !isDec {
-						continue
-					}
-					u := base
-					if !strings.HasSuffix(u, "/systemone") {
-						u = base + "/systemone"
-					}
-					name := m.Name
-					if name == "" {
-						name = m.ID
-					}
-					routes = append(routes, decisions.JevRoute{
-						Provider: cp.ID, Model: m.ID, Name: name, URL: u, Own: base,
+					found = append(found, decisions.JevRoute{
+						Provider: p, Model: m.ID, Name: m.Name,
+						URL: endpoint.URL, Format: endpoint.Format, Own: endpoint.Own,
 					})
 				}
+				perSource[idx] = found
+			}(i, prov, root, key, ep)
+		}
+		wg.Wait()
+		for _, batch := range perSource {
+			routes = append(routes, batch...)
+		}
+		// Include custom providers' decision models (`decisions/jev.ts:86-97` customModels("decision"))
+		// plus any custom Jev/decision models so they can be selected in Settings -> Models -> Decisions.
+		var customProvs []providers.CustomProvider
+		_ = s.store.GetWorldJSON("custom_providers", &customProvs)
+		for _, cp := range customProvs {
+			base := strings.TrimRight(strings.TrimSpace(cp.Address), "/")
+			if base == "" {
+				continue
 			}
-			// Match `routesWithPick` (`decisions/jev.ts:114-126`): preserve picked catalog model even if live listing fails.
+			for _, m := range cp.Models {
+				isDec := m.Use == "decision" || strings.Contains(strings.ToLower(m.ID), "jev")
+				if !isDec {
+					continue
+				}
+				u := base
+				if !strings.HasSuffix(u, "/systemone") {
+					u = base + "/systemone"
+				}
+				name := m.Name
+				if name == "" {
+					name = m.ID
+				}
+				routes = append(routes, decisions.JevRoute{
+					Provider: cp.ID, Model: m.ID, Name: name, URL: u, Own: base,
+				})
+			}
+		}
+		// Match `routesWithPick` (`decisions/jev.ts:114-126`): preserve picked catalog model for GET display only,
+		// NOT for POST /select validation (`decisions/http.ts:95,128`).
+		if withPick {
 			if picked := strings.TrimSpace(s.readModelSelection().Decision); picked != "" && picked != decisions.ModelOff {
 				exists := false
 				for _, r := range routes {
@@ -725,8 +806,12 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 					}
 				}
 			}
-			return routes
-		},
+		}
+		return routes
+	}
+	decisions.RegisterHTTP(mux, decisions.HTTPDeps{
+		Routes:           func() []decisions.JevRoute { return listDecisionRoutes(true) },
+		SelectableRoutes: func() []decisions.JevRoute { return listDecisionRoutes(false) },
 		KeyConfigured: func(provider string) bool {
 			if _, _, _, ok := s.store.GetProviderKey(provider); ok {
 				return true
@@ -763,14 +848,6 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 	})
 
 	// 5b. Real Embedding Models HTTP (`memory/embedding-models.ts`) backed by EmbeddingModelsService.
-	customEmbProvs := map[string]bool{}
-	{
-		var cps []providers.CustomProvider
-		_ = s.store.GetWorldJSON("custom_providers", &cps)
-		for _, cp := range cps {
-			customEmbProvs[cp.ID] = true
-		}
-	}
 	defModelsCfg := s.pluginModelsConfig()
 	memCfg := s.pluginMemoryConfig()
 	embSvc := memory.NewEmbeddingModelsService(memory.EmbeddingModelsDeps{
@@ -783,7 +860,16 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 		Configured:      memory.ConfiguredChoice(memCfg.Embedding),
 		PreferredModels: defModelsCfg.Embedding,
 		PreferredProvs:  defModelsCfg.Providers,
-		CustomProviders: customEmbProvs,
+		IsCustomProvider: func(provider string) bool {
+			var cps []providers.CustomProvider
+			_ = s.store.GetWorldJSON("custom_providers", &cps)
+			for _, cp := range cps {
+				if cp.ID == provider {
+					return true
+				}
+			}
+			return false
+		},
 		UseVectors: func(vectors string) {
 			if mi := s.ensureFullMemoryIndex(); mi != nil {
 				mi.UseVectors(vectors)
@@ -862,10 +948,20 @@ func (s *Server) registerFullRoutes(mux *http.ServeMux) {
 
 	// 7. Voice profile & recording routes backed by workspaces/<id>/voice/
 	voiceWS := func(id string) (string, bool) {
-		if s.workspacesDir == "" || strings.Contains(id, "..") || strings.ContainsAny(id, "/\\") {
+		if id == "" || s.workspacesDir == "" || strings.Contains(id, "..") || strings.ContainsAny(id, "/\\") {
 			return "", false
 		}
-		return filepath.Join(s.workspacesDir, id), true
+		if s.store != nil {
+			if _, ok := s.store.GetCharacter(id); !ok {
+				return "", false
+			}
+		}
+		ws := filepath.Join(s.workspacesDir, id)
+		fi, err := os.Stat(ws)
+		if err != nil || !fi.IsDir() {
+			return "", false
+		}
+		return ws, true
 	}
 	mux.HandleFunc("GET /kazusa/voice/{id}", func(w http.ResponseWriter, r *http.Request) {
 		ws, ok := voiceWS(r.PathValue("id"))

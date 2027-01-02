@@ -2,6 +2,7 @@ package contextengine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -18,6 +19,9 @@ import (
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/store"
 )
+
+// ErrInvalidContextOverrides is returned by ValidateContextOverrides on schema/bounds failure.
+var ErrInvalidContextOverrides = errors.New("invalid context overrides")
 
 // Config mirrors `CONTEXT_ENGINE_CONFIG` in kazusa-ref `context-engine/config.ts`.
 type Config struct {
@@ -46,18 +50,38 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
-	if len(aux.MaxContextTokens) > 0 {
+	if len(aux.MaxContextTokens) > 0 && string(aux.MaxContextTokens) != "null" {
 		var s string
-		if json.Unmarshal(aux.MaxContextTokens, &s) == nil && s == "unlimited" {
+		if json.Unmarshal(aux.MaxContextTokens, &s) == nil {
+			if s != "unlimited" {
+				return fmt.Errorf("invalid maxContextTokens: %q", s)
+			}
 			c.MaxContextTokens = UnlimitedContextTokens
 		} else {
 			var n int
-			if err := json.Unmarshal(aux.MaxContextTokens, &n); err == nil {
-				c.MaxContextTokens = n
+			if err := json.Unmarshal(aux.MaxContextTokens, &n); err != nil {
+				return fmt.Errorf("invalid maxContextTokens: %w", err)
 			}
+			c.MaxContextTokens = n
 		}
 	}
 	return nil
+}
+
+// MarshalJSON emits `"unlimited"` when MaxContextTokens == UnlimitedContextTokens (`context-engine/config.ts:17-19`).
+func (c Config) MarshalJSON() ([]byte, error) {
+	type alias Config
+	var maxTok any = c.MaxContextTokens
+	if c.MaxContextTokens == UnlimitedContextTokens {
+		maxTok = "unlimited"
+	}
+	return json.Marshal(struct {
+		MaxContextTokens any `json:"maxContextTokens"`
+		alias
+	}{
+		MaxContextTokens: maxTok,
+		alias:            alias(c),
+	})
 }
 
 func DefaultConfig() Config {
@@ -122,7 +146,7 @@ func FormatDayFrom(dateISO string, nowMS int64) string {
 	if err != nil {
 		return dateISO
 	}
-	nowDay := (nowMS / 86_400_000) * 86_400_000
+	nowDay := floorDiv64(nowMS, 86_400_000) * 86_400_000
 	days := int(math.Round(float64(t.UTC().UnixMilli()-nowDay) / 86_400_000))
 	switch {
 	case days == 0:
@@ -362,7 +386,8 @@ func RenderLedgerLines(records []RecordLine, wordsFrom int64, format map[string]
 func RenderLedgerRecords(records []RecordLine, simTimeMS, cutoffMS int64, tokenBudget int, trimTo float64, keepFrom *int64, wordsFrom int64, format map[string]string) (text string, from *int64) {
 	var inRange []RecordLine
 	for _, r := range records {
-		if strings.TrimSpace(r.Text) != "" && r.Timestamp >= cutoffMS && r.Timestamp <= simTimeMS {
+		if trimmed := strings.TrimSpace(r.Text); trimmed != "" && r.Timestamp >= cutoffMS && r.Timestamp <= simTimeMS {
+			r.Text = trimmed
 			inRange = append(inRange, r)
 		}
 	}
@@ -427,6 +452,63 @@ func RenderLedgerRecords(records []RecordLine, simTimeMS, cutoffMS int64, tokenB
 	return RenderLedgerLines(shown, wordsFrom, format), &f
 }
 
+// NewestWithin returns the longest contiguous suffix of `records` fitting within `tokenBudget`
+// (`newestWithin` in kazusa-ref `context-engine/context-engine.ts:876-894`).
+func NewestWithin(records []RecordLine, tokenBudget int, render func([]RecordLine) string) string {
+	if len(records) == 0 || tokenBudget <= 0 || render == nil {
+		return ""
+	}
+	lo, hi := 0, len(records)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if EstimateTokens(render(records[mid:])) <= tokenBudget {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	if lo >= len(records) {
+		return ""
+	}
+	return render(records[lo:])
+}
+
+// PackLedgerRecords packs newest-first formatted envelope records grouped by sessionKey within tokenBudget
+// (`packLedgerRecords` in kazusa-ref `context-engine/context-engine.ts:636-690`).
+func PackLedgerRecords(records []RecordLine, simTimeMS, cutoffMS int64, tokenBudget int) map[string][]string {
+	out := make(map[string][]string)
+	if len(records) == 0 || tokenBudget <= 0 {
+		return out
+	}
+	var inRange []RecordLine
+	for _, r := range records {
+		if strings.TrimSpace(r.Text) != "" && r.Timestamp >= cutoffMS && r.Timestamp <= simTimeMS {
+			inRange = append(inRange, r)
+		}
+	}
+	sort.SliceStable(inRange, func(i, j int) bool {
+		if inRange[i].Timestamp != inRange[j].Timestamp {
+			return inRange[i].Timestamp < inRange[j].Timestamp
+		}
+		return inRange[i].SessionKey < inRange[j].SessionKey
+	})
+	remaining := tokenBudget
+	for i := len(inRange) - 1; i >= 0; i-- {
+		r := inRange[i]
+		line := FormatEnvelopeRecord(r.SessionKey, r.Sender, r.Text, r.Timestamp)
+		cost := EstimateTokens(line)
+		if _, seen := out[r.SessionKey]; !seen {
+			cost += EstimateTokens("\n\n### " + FormatSessionHeader(r.SessionKey))
+		}
+		if cost > remaining {
+			continue
+		}
+		out[r.SessionKey] = append(out[r.SessionKey], line)
+		remaining -= cost
+	}
+	return out
+}
+
 // NamesOf mirrors `namesOf` in `context-engine/decision-context.ts`.
 func NamesOf(id, fullName, shortName string, aliases []string) []string {
 	raw := []string{id}
@@ -453,7 +535,7 @@ func NamesOf(id, fullName, shortName string, aliases []string) []string {
 
 func isLatinLike(s string) bool {
 	for _, r := range s {
-		if r > 0x024F && !unicode.IsDigit(r) && !unicode.IsSpace(r) && r != '.' && r != '_' && r != '\'' && r != '-' {
+		if !unicode.Is(unicode.Latin, r) && !unicode.IsDigit(r) && !unicode.IsSpace(r) && r != '.' && r != '_' && r != '\'' && r != '-' {
 			return false
 		}
 	}
@@ -606,51 +688,54 @@ func (o *ContextOverrides) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*o = ContextOverrides{}
-	if v, ok := raw["maxContextTokens"]; ok && string(v) != "null" {
+	if v, ok := raw["maxContextTokens"]; ok {
 		var s string
-		if json.Unmarshal(v, &s) == nil && strings.EqualFold(strings.TrimSpace(s), "unlimited") {
+		if json.Unmarshal(v, &s) == nil {
+			if s != "unlimited" {
+				return fmt.Errorf("%w: maxContextTokens must be \"unlimited\" or an integer >= 16000", ErrInvalidContextOverrides)
+			}
 			u := UnlimitedContextTokens
 			o.MaxContextTokens = &u
 		} else {
 			var n int
 			if err := json.Unmarshal(v, &n); err != nil {
-				return fmt.Errorf("invalid maxContextTokens: %w", err)
+				return fmt.Errorf("%w: invalid maxContextTokens: %v", ErrInvalidContextOverrides, err)
 			}
 			o.MaxContextTokens = &n
 		}
 	}
-	if v, ok := raw["onYourMindTokens"]; ok && string(v) != "null" {
+	if v, ok := raw["onYourMindTokens"]; ok {
 		var n int
 		if err := json.Unmarshal(v, &n); err != nil {
-			return err
+			return fmt.Errorf("%w: invalid onYourMindTokens: %v", ErrInvalidContextOverrides, err)
 		}
 		o.OnYourMindTokens = &n
 	}
-	if v, ok := raw["peopleLimit"]; ok && string(v) != "null" {
+	if v, ok := raw["peopleLimit"]; ok {
 		var n int
 		if err := json.Unmarshal(v, &n); err != nil {
-			return err
+			return fmt.Errorf("%w: invalid peopleLimit: %v", ErrInvalidContextOverrides, err)
 		}
 		o.PeopleLimit = &n
 	}
-	if v, ok := raw["placesLimit"]; ok && string(v) != "null" {
+	if v, ok := raw["placesLimit"]; ok {
 		var n int
 		if err := json.Unmarshal(v, &n); err != nil {
-			return err
+			return fmt.Errorf("%w: invalid placesLimit: %v", ErrInvalidContextOverrides, err)
 		}
 		o.PlacesLimit = &n
 	}
-	if v, ok := raw["maxConcurrentBrains"]; ok && string(v) != "null" {
+	if v, ok := raw["maxConcurrentBrains"]; ok {
 		var n int
 		if err := json.Unmarshal(v, &n); err != nil {
-			return err
+			return fmt.Errorf("%w: invalid maxConcurrentBrains: %v", ErrInvalidContextOverrides, err)
 		}
 		o.MaxConcurrentBrains = &n
 	}
-	if v, ok := raw["answerPlayersFirst"]; ok && string(v) != "null" {
+	if v, ok := raw["answerPlayersFirst"]; ok {
 		var b bool
 		if err := json.Unmarshal(v, &b); err != nil {
-			return err
+			return fmt.Errorf("%w: invalid answerPlayersFirst: %v", ErrInvalidContextOverrides, err)
 		}
 		o.AnswerPlayersFirst = &b
 	}
@@ -682,22 +767,22 @@ func (o ContextOverrides) apply(base ContextSettings, isWorld bool) ContextSetti
 	return out
 }
 
-// ValidateContextOverrides checks bounds matching ContextOverridesSchema (`context-engine/settings.ts`).
+// ValidateContextOverrides checks bounds matching ContextOverridesSchema (`context-engine/settings.ts`, `packages/client/src/index.ts:1685-1699`).
 func ValidateContextOverrides(ov ContextOverrides) error {
-	if ov.MaxContextTokens != nil && *ov.MaxContextTokens != UnlimitedContextTokens && (*ov.MaxContextTokens < 4000 || *ov.MaxContextTokens > 2_000_000) {
-		return fmt.Errorf("maxContextTokens must be \"unlimited\" or between 4000 and 2000000")
+	if ov.MaxContextTokens != nil && *ov.MaxContextTokens != UnlimitedContextTokens && *ov.MaxContextTokens < 16_000 {
+		return fmt.Errorf("%w: maxContextTokens must be \"unlimited\" or >= 16000", ErrInvalidContextOverrides)
 	}
 	if ov.OnYourMindTokens != nil && (*ov.OnYourMindTokens < 0 || *ov.OnYourMindTokens > 32_000) {
-		return fmt.Errorf("onYourMindTokens must be between 0 and 32000")
+		return fmt.Errorf("%w: onYourMindTokens must be between 0 and 32000", ErrInvalidContextOverrides)
 	}
 	if ov.PeopleLimit != nil && (*ov.PeopleLimit < 0 || *ov.PeopleLimit > 200) {
-		return fmt.Errorf("peopleLimit must be between 0 and 200")
+		return fmt.Errorf("%w: peopleLimit must be between 0 and 200", ErrInvalidContextOverrides)
 	}
-	if ov.PlacesLimit != nil && (*ov.PlacesLimit < 0 || *ov.PlacesLimit > 200) {
-		return fmt.Errorf("placesLimit must be between 0 and 200")
+	if ov.PlacesLimit != nil && (*ov.PlacesLimit < 0 || *ov.PlacesLimit > 50) {
+		return fmt.Errorf("%w: placesLimit must be between 0 and 50", ErrInvalidContextOverrides)
 	}
-	if ov.MaxConcurrentBrains != nil && (*ov.MaxConcurrentBrains < 1 || *ov.MaxConcurrentBrains > 100) {
-		return fmt.Errorf("maxConcurrentBrains must be between 1 and 100")
+	if ov.MaxConcurrentBrains != nil && (*ov.MaxConcurrentBrains < 1 || *ov.MaxConcurrentBrains > 200) {
+		return fmt.Errorf("%w: maxConcurrentBrains must be between 1 and 200", ErrInvalidContextOverrides)
 	}
 	return nil
 }
@@ -719,7 +804,11 @@ func (ss *SettingsStore) load(scope string) ContextOverrides {
 	}
 	var ov ContextOverrides
 	if ss.store != nil {
-		ss.store.GetAgentJSON(scope, "contextSettings", &ov)
+		if ss.store.GetAgentJSON(scope, "contextSettings", &ov) {
+			if ValidateContextOverrides(ov) != nil {
+				ov = ContextOverrides{}
+			}
+		}
 	}
 	if ss.cache == nil {
 		ss.cache = make(map[string]ContextOverrides)
@@ -782,13 +871,11 @@ func RegisterSettingsHTTPWithModels(mux *http.ServeMux, ss *SettingsStore, base 
 		}
 		if agentID != "" {
 			resp["agentId"] = agentID
-			win := base.MaxContextTokens
 			if modelWindow != nil {
 				if w := modelWindow(agentID); w > 0 {
-					win = w
+					resp["modelContextTokens"] = w
 				}
 			}
-			resp["modelContextTokens"] = win
 		}
 		return resp
 	}
@@ -802,31 +889,42 @@ func RegisterSettingsHTTPWithModels(mux *http.ServeMux, ss *SettingsStore, base 
 	})
 	mux.HandleFunc("POST /kazusa/context/settings/save", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			AgentID   string           `json:"agentId"`
-			Overrides ContextOverrides `json:"overrides"`
+			AgentID   *string           `json:"agentId"`
+			Overrides *ContextOverrides `json:"overrides"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 64_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
-		if body.AgentID != "" && hasAgent != nil && !hasAgent(body.AgentID) {
-			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Unknown agent: " + body.AgentID + "."})
+		if body.Overrides == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "overrides is required"})
 			return
 		}
-		saved, err := ss.Save(body.Overrides, body.AgentID)
+		agentID := ""
+		if body.AgentID != nil {
+			if *body.AgentID == "" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "agentId must be non-empty"})
+				return
+			}
+			agentID = *body.AgentID
+		}
+		if agentID != "" && hasAgent != nil && !hasAgent(agentID) {
+			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Unknown agent: " + agentID + "."})
+			return
+		}
+		saved, err := ss.Save(*body.Overrides, agentID)
 		if err != nil {
 			status := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "must be between") {
+			if errors.Is(err, ErrInvalidContextOverrides) {
 				status = http.StatusBadRequest
 			}
 			httphelper.SendJSON(w, status, map[string]any{"error": err.Error()})
 			return
 		}
-		if body.AgentID == "" && slots != nil {
-			_ = json.Marshal
+		if agentID == "" && slots != nil {
 			slots.ChooseLimit(saved.MaxConcurrentBrains, base.MaxConcurrentBrains)
 			slots.ChoosePlayersFirst(saved.AnswerPlayersFirst)
 		}
-		httphelper.SendJSON(w, http.StatusOK, read(body.AgentID))
+		httphelper.SendJSON(w, http.StatusOK, read(agentID))
 	})
 }

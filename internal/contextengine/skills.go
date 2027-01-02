@@ -30,31 +30,33 @@ type SkillDocument struct {
 }
 
 // ParseSkillMarkdown parses `SKILL.md` YAML frontmatter (`---` or `...` closing delimiter)
-// and unwraps prose-wrapped body lines (`context-engine/skill-loader.ts`).
+// and unwraps prose-wrapped body lines (`context-engine/skill-loader.ts:35-62`).
 func ParseSkillMarkdown(raw string) SkillDocument {
-	norm := strings.TrimPrefix(raw, "\uFEFF")
-	norm = strings.ReplaceAll(norm, "\r\n", "\n")
-	if !strings.HasPrefix(norm, "---\n") {
-		return SkillDocument{Body: core.UnwrapLines(strings.TrimSpace(norm))}
-	}
-	rest := norm[4:]
-	end := strings.Index(rest, "\n---\n")
-	delimLen := 5
-	if dot := strings.Index(rest, "\n...\n"); dot >= 0 && (end < 0 || dot < end) {
-		end = dot
-	}
-	if end < 0 {
-		return SkillDocument{Body: core.UnwrapLines(strings.TrimSpace(norm))}
+	fmYAML, bodyRaw, hasFM := core.SplitSkillFrontmatter(raw)
+	body := core.UnwrapLines(strings.TrimSpace(bodyRaw))
+	if !hasFM {
+		return SkillDocument{Body: body}
 	}
 	var fm SkillFrontmatter
-	body := core.UnwrapLines(strings.TrimSpace(rest[end+delimLen:]))
-	if err := yaml.Unmarshal([]byte(rest[:end]), &fm); err != nil {
+	if err := yaml.Unmarshal([]byte(fmYAML), &fm); err != nil {
+		return SkillDocument{Body: body}
+	}
+	if fm.CommandDispatch != "" && fm.CommandDispatch != "tool" {
+		return SkillDocument{Body: body}
+	}
+	if fm.CommandArgMode != "" && fm.CommandArgMode != "raw" {
 		return SkillDocument{Body: body}
 	}
 	return SkillDocument{
 		Frontmatter: &fm,
 		Body:        body,
 	}
+}
+
+type cachedSkillDoc struct {
+	mtimeNS int64
+	size    int64
+	doc     SkillDocument
 }
 
 // SkillLoader resolves `<name>/SKILL.md` in priority order:
@@ -67,64 +69,73 @@ type SkillLoader struct {
 	WorkspaceOf func(agentID string) string
 
 	mu    sync.RWMutex
-	cache map[string]*SkillDocument
+	cache map[string]cachedSkillDoc
 }
 
 func NewSkillLoader(worldDir, defaultsDir string, workspaceOf func(string) string) *SkillLoader {
-	return &SkillLoader{
+	l := &SkillLoader{
 		WorldDir:    worldDir,
 		DefaultsDir: defaultsDir,
 		WorkspaceOf: workspaceOf,
-		cache:       make(map[string]*SkillDocument),
+		cache:       make(map[string]cachedSkillDoc),
 	}
+	core.RegisterSkillCacheClearer(l.ClearCache)
+	return l
 }
 
 func (l *SkillLoader) ClearCache() {
 	l.mu.Lock()
-	l.cache = make(map[string]*SkillDocument)
+	l.cache = make(map[string]cachedSkillDoc)
 	l.mu.Unlock()
 }
 
 func (l *SkillLoader) CandidateRoots(agentID string) []string {
 	var roots []string
-	if agentID != "" && l.WorkspaceOf != nil {
-		if ws := l.WorkspaceOf(agentID); ws != "" {
-			roots = append(roots, filepath.Join(ws, "skills"))
+	seen := make(map[string]bool)
+	add := func(r string) {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			roots = append(roots, r)
 		}
 	}
-	if l.WorldDir != "" {
-		roots = append(roots, l.WorldDir)
+	if agentID != "" && l.WorkspaceOf != nil {
+		if ws := l.WorkspaceOf(agentID); ws != "" {
+			add(filepath.Join(ws, "skills"))
+		}
 	}
-	if l.DefaultsDir != "" {
-		roots = append(roots, l.DefaultsDir)
-	}
+	add(l.WorldDir)
+	add(l.DefaultsDir)
 	return roots
 }
 
 func (l *SkillLoader) Load(name, agentID string) (SkillDocument, error) {
-	for _, root := range l.CandidateRoots(agentID) {
+	if !core.IsSafeSkillName(name) {
+		return SkillDocument{}, fmt.Errorf("invalid skill name %q", name)
+	}
+	roots := l.CandidateRoots(agentID)
+	for _, root := range roots {
 		file := filepath.Join(root, name, "SKILL.md")
-		l.mu.RLock()
-		doc, cached := l.cache[file]
-		l.mu.RUnlock()
-		if cached {
-			if doc != nil {
-				return *doc, nil
-			}
+		fi, err := os.Stat(file)
+		if err != nil || fi.IsDir() {
 			continue
+		}
+		mt := fi.ModTime().UnixNano()
+		sz := fi.Size()
+		l.mu.RLock()
+		hit, cached := l.cache[file]
+		l.mu.RUnlock()
+		if cached && hit.mtimeNS == mt && hit.size == sz {
+			return hit.doc, nil
 		}
 		raw, err := os.ReadFile(file)
 		if err != nil {
-			l.mu.Lock()
-			l.cache[file] = nil
-			l.mu.Unlock()
 			continue
 		}
 		parsed := ParseSkillMarkdown(string(raw))
 		l.mu.Lock()
-		l.cache[file] = &parsed
+		l.cache[file] = cachedSkillDoc{mtimeNS: mt, size: sz, doc: parsed}
 		l.mu.Unlock()
 		return parsed, nil
 	}
-	return SkillDocument{}, fmt.Errorf("skill %q not found", name)
+	return SkillDocument{}, fmt.Errorf("skill %q not found in %v", name, roots)
 }

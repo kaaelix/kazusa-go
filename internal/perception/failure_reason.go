@@ -161,7 +161,7 @@ func ClassifyFailureCauseWithProfiles(
 		}
 		return c
 	}
-	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(errText), "⚠️"))
+	trimmed := strings.TrimLeft(strings.TrimPrefix(errText, "⚠️"), " \t\n\r")
 	for _, rule := range reCooling {
 		if m := rule.re.FindStringSubmatch(trimmed); len(m) > 1 {
 			return FailureCause{Reason: rule.reason, Provider: m[1]}
@@ -176,31 +176,23 @@ func ClassifyFailureCauseWithProfiles(
 	if reTooLong.MatchString(errText) {
 		return FailureCause{Reason: ReasonContextOverflow, Provider: observedProvider}
 	}
-	if observedProvider != "" {
-		if _, r, ok := findSetAside(observedProvider, profiles, now); ok {
-			return FailureCause{Reason: r, Provider: observedProvider}
-		}
+	if observedProvider == "" {
+		return FailureCause{}
 	}
-	lower := strings.ToLower(errText)
-	switch {
-	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit"):
-		return FailureCause{Reason: ReasonRateLimit, Provider: observedProvider}
-	case strings.Contains(lower, "402") || strings.Contains(lower, "billing") || strings.Contains(lower, "insufficient_quota") || strings.Contains(lower, "credit balance"):
-		return FailureCause{Reason: ReasonBilling, Provider: observedProvider}
-	case strings.Contains(lower, "overloaded") || strings.Contains(lower, "529"):
-		return FailureCause{Reason: ReasonOverloaded, Provider: observedProvider}
-	case strings.Contains(lower, "auth_permanent") || strings.Contains(lower, "403"):
-		return FailureCause{Reason: ReasonAuthPermanent, Provider: observedProvider}
-	case strings.Contains(lower, "401") || strings.Contains(lower, "invalid api key") || strings.Contains(lower, "invalid_api_key"):
-		return FailureCause{Reason: ReasonAuth, Provider: observedProvider}
-	case strings.Contains(lower, "model_not_found") || strings.Contains(lower, "model not found") || strings.Contains(lower, "404"):
-		return FailureCause{Reason: ReasonModelNotFound, Provider: observedProvider}
-	case strings.Contains(lower, "500") || strings.Contains(lower, "502") || strings.Contains(lower, "503") || strings.Contains(lower, "504") || strings.Contains(lower, "server error"):
-		return FailureCause{Reason: ReasonServerError, Provider: observedProvider}
-	case strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded"):
-		return FailureCause{Reason: ReasonTimeout, Provider: observedProvider}
+	// Match failure-reason.ts:187-191: unknown error text checks only set-aside profiles,
+	// never guessing from bare HTTP code substrings.
+	if _, r, ok := findSetAside(observedProvider, profiles, now); ok {
+		return FailureCause{Reason: r, Provider: observedProvider}
 	}
 	return FailureCause{Provider: observedProvider}
+}
+
+// CallErrorReason mirrors `callErrorReason` in kazusa-ref `perception/failure-reason.ts:217-221`.
+func CallErrorReason(callError string) FailureReason {
+	if callError != "" && reTooLong.MatchString(callError) {
+		return ReasonContextOverflow
+	}
+	return ""
 }
 
 func ClassifyFailureCause(errText, provider string) FailureCause {

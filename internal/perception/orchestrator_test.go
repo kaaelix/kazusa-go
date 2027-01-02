@@ -182,7 +182,7 @@ func TestDrainStatePausedPlayedBusyReviewAndTuneOut(t *testing.T) {
 		t.Fatalf("expected line dropped & tunedOut stored, got pending=%d tunedOut=%+v", len(ps.Pending), ps.TunedOut)
 	}
 	recs, err := decDB.Window(DecisionWindow{Limit: 5})
-	if err != nil || len(recs) != 1 || recs[0].Record.TunedOut != "chat:group:club" {
+	if err != nil || len(recs) != 1 || recs[0].Record.TunedOut != "group:club" {
 		t.Fatalf("expected tunedOut decision recorded, got recs=%+v err=%v", recs, err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/f1yingbanana/kazusa-go/internal/clock"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 )
 
@@ -107,6 +108,7 @@ type DecisionResult struct {
 
 // PerceptionHooks holds optional runtime callbacks matching `PerceptionDeps` in `perception.ts`.
 type PerceptionHooks struct {
+	ModelsReady      func() bool
 	Played           func(agentID string) bool
 	Onstage          func(agentID string) bool
 	IsSystemAgent    func(agentID string) bool
@@ -122,8 +124,16 @@ type PerceptionHooks struct {
 	OnDecision       func(agentID string, d AttentionDecision, trace DecisionTrace, rec *DecisionRecord)
 	GuidanceText     func(agentID, skillName string) string
 	IdleCheckInText  func(agentID string) string
+	Simulation       func() SimulationSettings
 	Random           func() float64
 	Logger           func(format string, args ...any)
+}
+
+// SetModelsReady installs the startup model-readiness gate (`models/ready.ts`, #291).
+func (p *PerceptionEngine) SetModelsReady(fn func() bool) {
+	p.mu.Lock()
+	p.hooks.ModelsReady = fn
+	p.mu.Unlock()
 }
 
 func (p *PerceptionEngine) SetHooks(h PerceptionHooks) {
@@ -249,10 +259,22 @@ func WeighDecision(
 ) (AttentionDecision, DecisionTrace, bool) {
 	scores := make(map[string]string, len(answers))
 	noteMap := map[string]any{
-		"chat":  FormatSessionHeader(item.SessionKey),
-		"habit": facts.Habit,
-		"texts": facts.Counts.Texts,
-		"live":  facts.Counts.Live,
+		"chat":     FormatSessionHeader(item.SessionKey),
+		"habit":    facts.Habit,
+		"texts":    facts.Counts.Texts,
+		"live":     facts.Counts.Live,
+		"asleep":   facts.Counts.Asleep,
+		"player":   facts.Counts.Player,
+		"outsider": facts.Counts.Outsider,
+	}
+	if facts.Counts.HasAgo {
+		noteMap["ago"] = facts.Counts.Ago
+	}
+	if facts.Counts.HasMinLeft {
+		noteMap["minutesLeft"] = facts.Counts.MinutesLeft
+	}
+	if facts.Counts.Group != nil {
+		noteMap["group"] = facts.Counts.Group
 	}
 	for k, a := range answers {
 		if a.Type == "choice" {
@@ -608,33 +630,42 @@ func (p *PerceptionEngine) ArmReadiness(agentID string, items []PendingItem, at 
 func (p *PerceptionEngine) HoldBackAt(agentID, sessionKey string, spokeAt *int64) bool {
 	chat := FormatSessionHeader(sessionKey)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	ps := LoadPerceptionState(p.store, agentID)
 	left, ok := ps.LetGo[chat]
-	foundKey := chat
-	if !ok {
-		left, ok = ps.LetGo[sessionKey]
-		foundKey = sessionKey
-	}
 	if !ok || left.Until <= p.simNowMS() || left.Holds <= 0 {
+		p.mu.Unlock()
 		return false
 	}
 	if ps.Owed != nil {
 		if owed, hasOwed := ps.Owed[chat]; hasOwed && (spokeAt == nil || *spokeAt < owed) {
+			p.mu.Unlock()
 			return false
 		}
 	}
 	left.Holds--
-	ps.LetGo[foundKey] = left
+	ps.LetGo[chat] = left
 	_ = SavePerceptionState(p.store, agentID, ps)
+	logFn := p.hooks.Logger
+	p.mu.Unlock()
+	if logFn != nil {
+		logFn("perception: held back a send from %s to %s (%d left)", agentID, chat, left.Holds)
+	}
 	return true
 }
 
 // StopFollowing removes the character from a tuned-out conversation and drops unheard non-custody lines.
 func (p *PerceptionEngine) StopFollowing(agentID string, ps *PerceptionState, bundle []PendingItem, conversation string) []PendingItem {
-	if p.convs == nil || !p.convs.TuneOut(agentID, conversation) {
+	convs := p.convs
+	if convs == nil {
 		return bundle
 	}
+	p.mu.Unlock()
+	tunedOK := convs.TuneOut(agentID, conversation)
+	p.mu.Lock()
+	if !tunedOK {
+		return bundle
+	}
+	*ps = LoadPerceptionState(p.store, agentID)
 	now := p.simNowMS()
 	tuned := make([]TunedOutEntry, 0, len(ps.TunedOut)+1)
 	for _, e := range ps.TunedOut {
@@ -706,28 +737,59 @@ func (p *PerceptionEngine) Recover() {
 			}
 			ps.Pending = kept
 		}
-		if len(ps.Deliveries) > 0 && p.hooks.Adopted != nil {
-			var remain []Delivery
-			for _, d := range ps.Deliveries {
-				done, err := p.hooks.Adopted(d)
+		deliveriesCopy := append([]Delivery(nil), ps.Deliveries...)
+		adoptedFn := p.hooks.Adopted
+		p.mu.Unlock()
+
+		var doneIDs map[string]bool
+		var remainIDs map[string]bool
+		if len(deliveriesCopy) > 0 && adoptedFn != nil {
+			doneIDs = make(map[string]bool)
+			remainIDs = make(map[string]bool)
+			for _, d := range deliveriesCopy {
+				done, err := adoptedFn(d)
 				if err != nil {
-					remain = append(remain, d)
+					remainIDs[d.ID] = true
 					continue
 				}
 				if done {
+					doneIDs[d.ID] = true
 					read = append(read, d)
-					keySet := make(map[string]bool, len(d.Keys))
+				}
+			}
+		}
+
+		p.mu.Lock()
+		ps = LoadPerceptionState(p.store, agentID)
+		if p.hooks.Onstage != nil && !p.hooks.Onstage(agentID) {
+			kept := make([]PendingItem, 0, len(ps.Pending))
+			for _, it := range ps.Pending {
+				if !it.Foreseen {
+					kept = append(kept, it)
+				}
+			}
+			ps.Pending = kept
+		}
+		if adoptedFn != nil && (len(doneIDs) > 0 || len(remainIDs) > 0) {
+			var remain []Delivery
+			keySet := make(map[string]bool)
+			for _, d := range ps.Deliveries {
+				if remainIDs[d.ID] {
+					remain = append(remain, d)
+				} else if doneIDs[d.ID] {
 					for _, k := range d.Keys {
 						keySet[k] = true
 					}
-					kept := make([]PendingItem, 0, len(ps.Pending))
-					for _, it := range ps.Pending {
-						if !keySet[StimulusKeySHA256(it.SessionKey, it.ID)] {
-							kept = append(kept, it)
-						}
-					}
-					ps.Pending = kept
 				}
+			}
+			if len(keySet) > 0 {
+				kept := make([]PendingItem, 0, len(ps.Pending))
+				for _, it := range ps.Pending {
+					if !keySet[StimulusKeySHA256(it.SessionKey, it.ID)] {
+						kept = append(kept, it)
+					}
+				}
+				ps.Pending = kept
 			}
 			ps.Deliveries = remain
 			if len(ps.Deliveries) == 0 {
@@ -755,8 +817,11 @@ func (p *PerceptionEngine) Recover() {
 // Resume drains every non-stopped agent that still has pending items (called when clock unpauses).
 func (p *PerceptionEngine) Resume() {
 	for _, agentID := range p.store.ListAgentIDs("perception") {
+		p.mu.Lock()
 		ps := LoadPerceptionState(p.store, agentID)
-		if len(ps.Pending) > 0 && !ps.Stopped {
+		should := len(ps.Pending) > 0 && !ps.Stopped
+		p.mu.Unlock()
+		if should {
 			_ = p.Drain(agentID)
 		}
 	}
@@ -767,7 +832,6 @@ func (p *PerceptionEngine) Settle(failed Delivery) {
 	if p.hooks.Adopted == nil {
 		return
 	}
-	var read *Delivery
 	p.mu.Lock()
 	ps := LoadPerceptionState(p.store, failed.AgentID)
 	idx := -1
@@ -777,13 +841,42 @@ func (p *PerceptionEngine) Settle(failed Delivery) {
 			break
 		}
 	}
+	if idx < 0 {
+		p.mu.Unlock()
+		return
+	}
+	target := ps.Deliveries[idx]
+	adoptedFn := p.hooks.Adopted
+	turnOver := p.hooks.TurnOver
+	retryMS := p.cfg.HandoffRetryMS
+	if retryMS <= 0 {
+		retryMS = 30_000
+	}
+	p.mu.Unlock()
+
+	done, err := adoptedFn(target)
+	if err != nil {
+		if p.hooks.Logger != nil {
+			p.hooks.Logger("perception settle adopted error for %s: %v", failed.AgentID, err)
+		}
+		time.AfterFunc(time.Duration(retryMS)*time.Millisecond, func() {
+			p.Settle(failed)
+		})
+		return
+	}
+
+	var read *Delivery
+	p.mu.Lock()
+	ps = LoadPerceptionState(p.store, failed.AgentID)
+	idx = -1
+	for i, d := range ps.Deliveries {
+		if d.ID == failed.ID && d.Mode == failed.Mode && d.Message == failed.Message {
+			idx = i
+			break
+		}
+	}
 	if idx >= 0 {
 		d := ps.Deliveries[idx]
-		done, err := p.hooks.Adopted(d)
-		if err != nil {
-			p.mu.Unlock()
-			return
-		}
 		if done {
 			cp := d
 			read = &cp
@@ -798,8 +891,6 @@ func (p *PerceptionEngine) Settle(failed Delivery) {
 				}
 			}
 			ps.Pending = kept
-		} else if d.Mode == "followup" && p.hooks.TurnOver != nil {
-			p.hooks.TurnOver(failed.AgentID)
 		}
 		ps.Deliveries = append(ps.Deliveries[:idx], ps.Deliveries[idx+1:]...)
 		if len(ps.Deliveries) == 0 {
@@ -808,10 +899,14 @@ func (p *PerceptionEngine) Settle(failed Delivery) {
 		_ = SavePerceptionState(p.store, failed.AgentID, ps)
 	}
 	p.mu.Unlock()
+
+	if !done && target.Mode == "followup" && turnOver != nil {
+		turnOver(failed.AgentID)
+	}
 	if read != nil {
 		p.notifyRead(read.AgentID, read.Keys, read.SessionKeys)
 	}
-	p.DrainState(failed.AgentID)
+	_ = p.Drain(failed.AgentID)
 }
 
 func (p *PerceptionEngine) notifyRead(agentID string, keys, sessionKeys []string) {
@@ -878,6 +973,19 @@ func (p *PerceptionEngine) Carry(agentID string, ps *PerceptionState, bundle []P
 		return false
 	}
 	ps.Carried = append(ps.Carried, d)
+	return true
+}
+
+// CarryOne acquires p.mu, loads state, carries a single steer stimulus into ps.Carried, and persists.
+func (p *PerceptionEngine) CarryOne(agentID string, item PendingItem) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ps := LoadPerceptionState(p.store, agentID)
+	guidance := p.ChooseGuidance(agentID, ps, "steer")
+	if !p.Carry(agentID, &ps, []PendingItem{item}, guidance) {
+		return false
+	}
+	_ = SavePerceptionState(p.store, agentID, ps)
 	return true
 }
 
@@ -948,6 +1056,9 @@ func (p *PerceptionEngine) Adopt(ps *PerceptionState, d Delivery) {
 		ps.CurrentRunID = "external"
 	}
 	steer := d.Mode == "steer"
+	if !steer {
+		ps.TurnAt = p.simNowMS()
+	}
 	gSet := make(map[string]bool)
 	var guidance []string
 	if steer {
@@ -1004,13 +1115,25 @@ func (p *PerceptionEngine) Reserve(agentID string, ps *PerceptionState, bundle [
 	simNow := p.simNowMS()
 	d := DeliveryOf(agentID, bundle, mode, simNow, p.wallNowMS(), guidance)
 	if mode == "followup" {
-		if p.hooks.Warm != nil {
-			p.hooks.Warm(agentID, d.Message)
+		warmFn := p.hooks.Warm
+		if warmFn != nil {
+			go warmFn(agentID, d.Message)
 		}
 		if p.hooks.Prepare != nil {
-			go func() { _ = p.hooks.Prepare(context.Background(), d) }()
+			lctx := p.lifetimeCtx
+			if lctx == nil {
+				lctx = context.Background()
+			}
+			go func() { _ = p.hooks.Prepare(lctx, d) }()
 		}
 		p.slots.Dispatch(agentID)
+	} else if mode == "steer" {
+		baseCtx := p.lifetimeCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		_, cancel := context.WithCancel(baseCtx)
+		p.steerCancels[d.ID] = cancel
 	}
 	ps.Deliveries = append(ps.Deliveries, d)
 	for _, it := range bundle {
@@ -1087,10 +1210,16 @@ func (p *PerceptionEngine) Classify(
 	for _, it := range bundle {
 		bundleKeys[StimulusKeySHA256(it.SessionKey, it.ID)] = true
 	}
-	cust := InCustody(ps)
+	// Match perception/perception.ts:2228-2231: only items with Action != "" or present in Deliveries.
+	delKeys := make(map[string]bool)
+	for _, d := range ps.Deliveries {
+		for _, k := range d.Keys {
+			delKeys[k] = true
+		}
+	}
 	for _, it := range ps.Pending {
 		k := StimulusKeySHA256(it.SessionKey, it.ID)
-		if !bundleKeys[k] && (it.Action != "" || cust[k]) {
+		if !bundleKeys[k] && (it.Action != "" || delKeys[k]) {
 			queue = append(queue, it)
 		}
 	}
@@ -1219,6 +1348,10 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 			}
 			return nil
 		}
+		// Match #291 (`perception/perception.ts:1544`): wait until model catalog is read (console included).
+		if p.hooks.ModelsReady != nil && !p.hooks.ModelsReady() {
+			return nil
+		}
 		sys := p.isSystemAgent(agentID)
 		if p.clockSpeed() <= 0 && !sys {
 			return nil
@@ -1282,6 +1415,7 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 		happened := batchCap(unjudged, p.cfg.MaxBatchSize, p.cfg.MaxBatchChars)
 
 		if p.hooks.Confirm != nil {
+			confirmFn := p.hooks.Confirm
 			unconfirmed := make(map[string]bool)
 			checkConfirm := func(items []PendingItem) {
 				for i := range items {
@@ -1289,13 +1423,29 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 					if !it.Foreseen && it.Silence == nil {
 						continue
 					}
-					if text, ok := p.hooks.Confirm(agentID, it); ok {
+					p.mu.Unlock()
+					text, ok := confirmFn(agentID, it)
+					p.mu.Lock()
+					if ok {
 						items[i].Text = text
 						items[i].Foreseen = false
+						ik := StimulusKeySHA256(it.SessionKey, it.ID)
 						for j := range ps.Pending {
-							if StimulusKeySHA256(ps.Pending[j].SessionKey, ps.Pending[j].ID) == StimulusKeySHA256(it.SessionKey, it.ID) {
+							if StimulusKeySHA256(ps.Pending[j].SessionKey, ps.Pending[j].ID) == ik {
 								ps.Pending[j].Text = text
 								ps.Pending[j].Foreseen = false
+							}
+						}
+						for j := range unjudged {
+							if StimulusKeySHA256(unjudged[j].SessionKey, unjudged[j].ID) == ik {
+								unjudged[j].Text = text
+								unjudged[j].Foreseen = false
+							}
+						}
+						for j := range available {
+							if StimulusKeySHA256(available[j].SessionKey, available[j].ID) == ik {
+								available[j].Text = text
+								available[j].Foreseen = false
 							}
 						}
 					} else {
@@ -1316,6 +1466,12 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 				_ = SavePerceptionState(p.store, agentID, ps)
 				continue
 			}
+		}
+
+		// Match perception/perception.ts:1600-1606 & 1990-2040: pace slowed characters before scoring.
+		if !sys && p.paceLocked(agentID, &ps, task, available, now) {
+			_ = SavePerceptionState(p.store, agentID, ps)
+			continue
 		}
 
 		scored := false
@@ -1553,13 +1709,22 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 		}
 		var dec AttentionDecision
 		var trace DecisionTrace
+		unfinishedBefore := !busy && p.Unfinished(agentID, fresh)
 		if allAuto {
 			dec = AttentionDecision{Action: AttentionSteer}
 			trace = DecisionTrace{Source: "automatic"}
 		} else {
+			lctx := p.lifetimeCtx
+			if lctx == nil {
+				lctx = context.Background()
+			}
 			p.mu.Unlock()
-			dec, trace = p.Classify(context.Background(), agentID, ps, task, fresh, busy, queuedReview)
+			dec, trace = p.Classify(lctx, agentID, ps, task, fresh, busy, queuedReview)
 			p.mu.Lock()
+			if p.disposed {
+				return nil
+			}
+			ps = LoadPerceptionState(p.store, agentID)
 		}
 
 		if trace.LookAt != nil {
@@ -1574,7 +1739,7 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 			continue
 		}
 
-		if trace.Rests && p.Unfinished(agentID, fresh) {
+		if trace.Rests && (unfinishedBefore || p.Unfinished(agentID, fresh)) {
 			canHold := true
 			for _, it := range fresh {
 				if it.HeldAt != 0 && now-it.HeldAt >= BurstWindowMS {
@@ -1631,6 +1796,7 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 		tunedOut := trace.TunedOut
 		heard := fresh
 		if tunedOut != "" {
+			_ = SavePerceptionState(p.store, agentID, ps)
 			heard = p.StopFollowing(agentID, &ps, fresh, tunedOut)
 		}
 		left := tunedOut != "" && len(heard) != len(fresh)
@@ -1680,9 +1846,7 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 			activeTask = curTask
 		}
 		var rec *DecisionRecord
-		if rec = WorthKeeping(agentID, string(dec.Action), trace.TunedOut, heard, activeTask.DecisionActivity(), curNow, p.wallNowMS(), func(_, sk string) string {
-			return FormatSessionHeader(sk)
-		}); rec != nil && p.decisionDB != nil {
+		if rec = WorthKeeping(agentID, string(dec.Action), trace.TunedOut, heard, activeTask.DecisionActivity(), curNow, p.wallNowMS(), conversationIDOf); rec != nil && p.decisionDB != nil {
 			_ = p.decisionDB.Record(agentID, *rec)
 		}
 		if p.hooks.OnDecision != nil {
@@ -1691,9 +1855,13 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 
 		answered := make(map[string]bool)
 		if dec.Action == AttentionSteer && p.hooks.Confirm != nil {
+			confirmFn := p.hooks.Confirm
 			for _, it := range append(append([]PendingItem(nil), current...), looking...) {
 				if it.Silence != nil {
-					if _, ok := p.hooks.Confirm(agentID, it); !ok {
+					p.mu.Unlock()
+					_, ok := confirmFn(agentID, it)
+					p.mu.Lock()
+					if !ok {
 						answered[StimulusKeySHA256(it.SessionKey, it.ID)] = true
 					}
 				}
@@ -1752,6 +1920,11 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 
 		if dec.Action == AttentionSteer && len(current) > 0 {
 			curKeys := itemKeySet(current)
+			for i := range ps.Pending {
+				if curKeys[StimulusKeySHA256(ps.Pending[i].SessionKey, ps.Pending[i].ID)] {
+					ps.Pending[i].ReviewAfterRun = false
+				}
+			}
 			var approvedSteer, approvedOther []PendingItem
 			for _, it := range available {
 				k := StimulusKeySHA256(it.SessionKey, it.ID)
@@ -1774,6 +1947,12 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 				}
 			}
 			if !sys && !p.takeSlotLocked(agentID, admitted) {
+				for i := range ps.Pending {
+					k := StimulusKeySHA256(ps.Pending[i].SessionKey, ps.Pending[i].ID)
+					if admKeys[k] && ps.Pending[i].Action == "" {
+						ps.Pending[i].Action = "QUEUE_NEXT"
+					}
+				}
 				_ = SavePerceptionState(p.store, agentID, ps)
 				return nil
 			}
@@ -1836,6 +2015,7 @@ func (p *PerceptionEngine) DrainState(agentID string) *Delivery {
 func (p *PerceptionEngine) Dispose() {
 	p.mu.Lock()
 	p.disposed = true
+	cancelLife := p.lifetimeCancel
 	p.onRead = nil
 	p.brainStateListeners = nil
 	for id, t := range p.readinessTimers {
@@ -1848,6 +2028,9 @@ func (p *PerceptionEngine) Dispose() {
 		delete(p.steerCancels, id)
 	}
 	p.mu.Unlock()
+	if cancelLife != nil {
+		cancelLife()
+	}
 	for _, fn := range cancels {
 		fn()
 	}
@@ -1864,8 +2047,8 @@ func (p *PerceptionEngine) takeSlotLocked(agentID string, admitted []PendingItem
 	}
 	limit := p.slots.Limit(p.cfg.MaxConcurrentBrains)
 	return p.slots.Acquire(agentID, limit, func() {
-		d := p.DrainState(agentID)
-		if d == nil && !p.slots.IsDispatching(agentID) {
+		dispatched := p.Drain(agentID)
+		if !dispatched && !p.slots.IsDispatching(agentID) {
 			p.slots.Release(agentID, p.slots.Limit(p.cfg.MaxConcurrentBrains))
 		}
 	}, hs)
@@ -1874,11 +2057,15 @@ func (p *PerceptionEngine) takeSlotLocked(agentID string, admitted []PendingItem
 func batchCap(items []PendingItem, maxCount, maxChars int) []PendingItem {
 	var out []PendingItem
 	chars := 0
+	count := 0
 	for _, it := range items {
-		if (maxCount > 0 && len(out) >= maxCount) || (maxChars > 0 && len(out) > 0 && chars+len(it.Text) > maxChars) {
+		if (maxCount > 0 && count >= maxCount) || (maxChars > 0 && chars+len(it.Text) > maxChars) {
 			break
 		}
 		out = append(out, it)
+		if !it.Paced {
+			count++
+		}
 		chars += len(it.Text)
 	}
 	return out
@@ -1900,6 +2087,121 @@ func itemKeySet(items []PendingItem) map[string]bool {
 		set[StimulusKeySHA256(it.SessionKey, it.ID)] = true
 	}
 	return set
+}
+
+// paceLocked mirrors `pace()` in kazusa-ref `perception/perception.ts:1990-2040`.
+func (p *PerceptionEngine) paceLocked(agentID string, ps *PerceptionState, task *ActiveTaskRef, available []PendingItem, now int64) bool {
+	if p.hooks.Simulation == nil {
+		return false
+	}
+	cfg := p.hooks.Simulation()
+	paceRec := PaceRecord{PlayerAt: ps.PlayerAt, TurnAt: ps.TurnAt}
+	if p.store != nil {
+		var stored PaceRecord
+		if p.store.GetAgentJSON(agentID, "pace", &stored) {
+			if stored.PlayerAt > paceRec.PlayerAt {
+				paceRec.PlayerAt = stored.PlayerAt
+			}
+			if stored.TurnAt > paceRec.TurnAt {
+				paceRec.TurnAt = stored.TurnAt
+			}
+		}
+	}
+	if paceRec.PlayerAt == 0 {
+		paceRec.PlayerAt = now
+		ps.PlayerAt = now
+	}
+	sleeping := false
+	var taskEndMS int64
+	if task != nil {
+		sleeping = task.Type == "sleeping"
+		taskEndMS, _ = task.EndAtMS()
+	}
+	notBefore, slowed := SlowedUntil(paceRec, cfg, sleeping, taskEndMS, now)
+	never := false
+	if s, ok := cfg.SlowAfterHours.(string); ok && s == "never" {
+		never = true
+	}
+	availKeys := itemKeySet(available)
+	changed := false
+	for i := range ps.Pending {
+		it := &ps.Pending[i]
+		if !availKeys[StimulusKeySHA256(it.SessionKey, it.ID)] {
+			continue
+		}
+		if it.Paced {
+			if !slowed {
+				if !never {
+					continue
+				}
+				it.Paced = false
+				it.Action = ""
+				it.Until = nil
+			} else if it.Until == nil || it.Until.NotBefore != notBefore {
+				it.Until = &PendingUntil{NotBefore: notBefore}
+			} else {
+				continue
+			}
+		} else if it.Action != "" || it.Foreseen || it.Timestamp > now {
+			continue
+		} else if it.Silence != nil {
+			look := int64(clock.NEVER)
+			if slowed {
+				look = notBefore
+			}
+			senderPS := LoadPerceptionState(p.store, it.Sender)
+			senderPace := PaceRecord{PlayerAt: senderPS.PlayerAt, TurnAt: senderPS.TurnAt}
+			if p.store != nil {
+				var sStored PaceRecord
+				if p.store.GetAgentJSON(it.Sender, "pace", &sStored) {
+					if sStored.PlayerAt > senderPace.PlayerAt {
+						senderPace.PlayerAt = sStored.PlayerAt
+					}
+					if sStored.TurnAt > senderPace.TurnAt {
+						senderPace.TurnAt = sStored.TurnAt
+					}
+				}
+			}
+			senderSleeping := false
+			var senderEndMS int64
+			if sTask := p.lookupTask(it.Sender); sTask != nil {
+				senderSleeping = sTask.Type == "sleeping"
+				senderEndMS, _ = sTask.EndAtMS()
+			}
+			if sNB, sSlow := SlowedUntil(senderPace, cfg, senderSleeping, senderEndMS, now); sSlow && sNB > now {
+				turnAt := senderPace.TurnAt
+				if turnAt == 0 {
+					turnAt = clock.NEVER
+				}
+				if turnAt < it.Silence.Since {
+					if cand := sNB + FirstSilenceMS; cand > look {
+						look = cand
+					}
+				}
+			}
+			if look <= now {
+				continue
+			}
+			it.Timestamp = look
+			it.Foreseen = true
+		} else if slowed && !it.Prompt && it.Deadline == nil && !it.Idle {
+			it.Paced = true
+			it.Action = "QUEUE_NEXT"
+			it.Until = &PendingUntil{NotBefore: notBefore}
+		} else {
+			continue
+		}
+		changed = true
+	}
+	return changed
+}
+
+// conversationIDOf mirrors `conversationId` in kazusa-ref `messaging/conversations.ts:687-697`.
+func conversationIDOf(_, sessionKey string) string {
+	if _, after, ok := strings.Cut(sessionKey, ":chat:"); ok && after != "" {
+		return after
+	}
+	return FormatSessionHeader(sessionKey)
 }
 
 func clearForLocked(ps *PerceptionState, now int64) []PendingItem {

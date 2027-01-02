@@ -1,11 +1,7 @@
 package perception
 
 import (
-	"context"
-	"strings"
 	"sync"
-
-	"github.com/f1yingbanana/kazusa-go/internal/providers"
 )
 
 const maxTraces = 50
@@ -75,31 +71,4 @@ func (r *TraceRing) List() []BrainTrace {
 	out := make([]BrainTrace, len(r.traces))
 	copy(out, r.traces)
 	return out
-}
-
-// ClassifyAttention asks a fast decision model (JEV) whether the agent should respond, wait, or stay silent.
-func ClassifyAttention(ctx context.Context, llm *providers.Client, baseURL, apiKey, model, agentName, summary string) (string, error) {
-	msgs := []providers.ChatMessage{
-		{
-			Role:    "system",
-			Content: "You are a fast attention classifier. Reply with one word ONLY: RESPOND, WAIT, or SILENT.",
-		},
-		{
-			Role:    "user",
-			Content: "Character: " + agentName + "\nContext:\n" + summary,
-		},
-	}
-	raw, err := llm.ChatCompletion(ctx, baseURL, apiKey, model, msgs, 16)
-	if err != nil {
-		return "RESPOND", err
-	}
-	up := strings.ToUpper(strings.TrimSpace(raw))
-	switch {
-	case strings.Contains(up, "WAIT"):
-		return "WAIT", nil
-	case strings.Contains(up, "SILENT"):
-		return "SILENT", nil
-	default:
-		return "RESPOND", nil
-	}
 }

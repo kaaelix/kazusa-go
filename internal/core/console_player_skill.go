@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"gopkg.in/yaml.v3"
 )
 
 // --- state-dir.ts ---
@@ -359,30 +361,53 @@ type cachedSkillEntry struct {
 }
 
 var (
-	skillFileCacheMu sync.RWMutex
-	skillFileCache   = map[string]cachedSkillEntry{}
+	skillFileCacheMu    sync.RWMutex
+	skillFileCache      = map[string]cachedSkillEntry{}
+	skillCacheClearers  []func()
+	reSkillFrontmatter  = regexp.MustCompile(`(?s)^\s*---[^\S\n]*\n(.*?)\n(?:---|\.\.\.)[^\S\n]*(?:\n|$)`)
 )
+
+// RegisterSkillCacheClearer hooks secondary skill caches (like contextengine.SkillLoader)
+// into ClearSkillCaches so watchers and RefreshSkills invalidate everything together.
+func RegisterSkillCacheClearer(fn func()) {
+	if fn == nil {
+		return
+	}
+	skillFileCacheMu.Lock()
+	skillCacheClearers = append(skillCacheClearers, fn)
+	skillFileCacheMu.Unlock()
+}
 
 // ClearSkillCaches drops all cached skill files (mirrors `clearSkillCaches` in `skill-loader.ts`).
 func ClearSkillCaches() {
 	skillFileCacheMu.Lock()
 	skillFileCache = map[string]cachedSkillEntry{}
+	clearers := append([]func(){}, skillCacheClearers...)
 	skillFileCacheMu.Unlock()
+	for _, fn := range clearers {
+		fn()
+	}
+}
+
+// IsSafeSkillName rejects empty strings, path separators, and traversal segments.
+func IsSafeSkillName(skill string) bool {
+	return skill != "" && !strings.Contains(skill, "..") && !strings.ContainsAny(skill, "/\\")
+}
+
+// SplitSkillFrontmatter splits SKILL.md frontmatter (`---` or `...` anchored to line end/EOF)
+// matching `context-engine/skill-loader.ts:35-36`.
+func SplitSkillFrontmatter(raw string) (fmYAML, body string, hasFM bool) {
+	norm := strings.TrimPrefix(raw, "\uFEFF")
+	norm = strings.ReplaceAll(norm, "\r\n", "\n")
+	idx := reSkillFrontmatter.FindStringSubmatchIndex(norm)
+	if idx == nil {
+		return "", norm, false
+	}
+	return norm[idx[2]:idx[3]], norm[idx[1]:], true
 }
 
 func stripSkillFrontmatter(raw string) string {
-	body := strings.TrimPrefix(raw, "\uFEFF")
-	norm := strings.ReplaceAll(body, "\r\n", "\n")
-	if strings.HasPrefix(norm, "---\n") {
-		rest := norm[4:]
-		end := strings.Index(rest, "\n---")
-		if dot := strings.Index(rest, "\n..."); dot >= 0 && (end < 0 || dot < end) {
-			end = dot
-		}
-		if end >= 0 {
-			body = strings.TrimPrefix(rest[end+4:], "\n")
-		}
-	}
+	_, body, _ := SplitSkillFrontmatter(raw)
 	return strings.TrimSpace(body)
 }
 
@@ -456,51 +481,76 @@ func (st SkillText) LoadRaw(skill string) (string, bool) {
 	return "", false
 }
 
-// RubricInstructions extracts the YAML frontmatter `rubric.instructions` block
-// from skills like `perception` and `location-judgment`.
-func (st SkillText) RubricInstructions(skill string) string {
+// SkillRubric holds the parsed YAML frontmatter rubric of skills like `perception` and `location-judgment`.
+type SkillRubric struct {
+	Version      string
+	Instructions string
+	Likelihood   map[string]string
+	Questions    map[string]string
+}
+
+// LoadRubric extracts `metadata.rubricVersion`, `rubric.instructions`, `rubric.likelihood`,
+// and `rubric.questions.<id>.description` from `<skill>/SKILL.md`.
+func (st SkillText) LoadRubric(skill string) (SkillRubric, bool) {
 	raw, ok := st.LoadRaw(skill)
-	if !ok || !strings.HasPrefix(raw, "---") {
+	if !ok {
+		return SkillRubric{}, false
+	}
+	fmYAML, _, hasFM := SplitSkillFrontmatter(raw)
+	if !hasFM {
+		return SkillRubric{}, false
+	}
+	var doc struct {
+		Metadata struct {
+			RubricVersion any `yaml:"rubricVersion"`
+		} `yaml:"metadata"`
+		Rubric struct {
+			Instructions string            `yaml:"instructions"`
+			Likelihood   map[string]string `yaml:"likelihood"`
+			Questions    map[string]struct {
+				Description string `yaml:"description"`
+			} `yaml:"questions"`
+		} `yaml:"rubric"`
+	}
+	if err := yaml.Unmarshal([]byte(fmYAML), &doc); err != nil {
+		return SkillRubric{}, false
+	}
+	out := SkillRubric{
+		Instructions: strings.TrimSpace(doc.Rubric.Instructions),
+		Likelihood:   make(map[string]string, len(doc.Rubric.Likelihood)),
+		Questions:    make(map[string]string, len(doc.Rubric.Questions)),
+	}
+	if doc.Metadata.RubricVersion != nil {
+		out.Version = strings.TrimSpace(fmt.Sprintf("%v", doc.Metadata.RubricVersion))
+	}
+	for k, v := range doc.Rubric.Likelihood {
+		out.Likelihood[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	for k, q := range doc.Rubric.Questions {
+		if d := strings.TrimSpace(q.Description); d != "" {
+			out.Questions[strings.TrimSpace(k)] = d
+		}
+	}
+	return out, true
+}
+
+// RubricInstructions extracts the YAML frontmatter `rubric.instructions` block
+// from skills like `perception` and `location-judgment` via proper YAML parsing.
+func (st SkillText) RubricInstructions(skill string) string {
+	r, ok := st.LoadRubric(skill)
+	if !ok {
 		return ""
 	}
-	end := strings.Index(raw[3:], "\n---")
-	if end < 0 {
-		return ""
-	}
-	fm := raw[3 : 3+end]
-	lines := strings.Split(fm, "\n")
-	var out []string
-	inInstr := false
-	baseIndent := -1
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !inInstr {
-			if strings.HasPrefix(trimmed, "instructions:") && strings.HasSuffix(trimmed, "|") {
-				inInstr = true
-				baseIndent = -1
-			}
-			continue
-		}
-		if trimmed == "" {
-			out = append(out, "")
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " "))
-		if baseIndent < 0 {
-			baseIndent = indent
-		}
-		if indent < baseIndent {
-			break
-		}
-		out = append(out, line[baseIndent:])
-	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
+	return r.Instructions
 }
 
 func (st SkillText) Maybe(ref string, values map[string]any) (string, bool, error) {
 	skill, section, ok := strings.Cut(ref, "#")
 	if !ok || skill == "" || section == "" {
 		return "", false, fmt.Errorf(`Skill text needs "skill#section": %s`, ref)
+	}
+	if !IsSafeSkillName(skill) {
+		return "", false, nil
 	}
 	for _, root := range st.CandidateRoots() {
 		e, foundFile := readCachedSkillFile(filepath.Join(root, skill, "SKILL.md"))
@@ -529,10 +579,15 @@ var validationOnlyKeys = map[string]bool{
 
 // DescribeTool mirrors `describeTool` in kazusa-ref `skill-text.ts`:
 // enriches tool description and parameter descriptions from `kazusa-tools#<name>` / `<name>.<field>`,
-// falling back gracefully to existing wording when no skill section overrides it.
+// recursing into `properties`, `items`, `anyOf`, and `oneOf`.
 func (st SkillText) DescribeTool(name, fallbackDesc string, params map[string]any, values map[string]any) (string, map[string]any) {
+	return st.DescribeToolWithAfter(name, fallbackDesc, params, values, nil)
+}
+
+// DescribeToolWithAfter adds `after` per-field suffix wording matching `skill-text.ts:218,243-247`.
+func (st SkillText) DescribeToolWithAfter(name, fallbackDesc string, params map[string]any, values map[string]any, after map[string]string) (string, map[string]any) {
 	desc := fallbackDesc
-	if d, ok, err := st.Maybe("kazusa-tools#"+name, values); err == nil && ok && d != "" {
+	if d, ok, err := st.Maybe("kazusa-tools#"+name, values); err == nil && ok {
 		desc = d
 	}
 	if params == nil {
@@ -546,6 +601,22 @@ func (st SkillText) DescribeTool(name, fallbackDesc string, params map[string]an
 				continue
 			}
 			out[k] = v
+		}
+		if items, ok := node["items"].(map[string]any); ok {
+			out["items"] = walk(items, at)
+		}
+		for _, unionKey := range []string{"anyOf", "oneOf"} {
+			if arr, ok := node[unionKey].([]any); ok {
+				next := make([]any, len(arr))
+				for i, el := range arr {
+					if em, ok := el.(map[string]any); ok {
+						next[i] = walk(em, at)
+					} else {
+						next[i] = el
+					}
+				}
+				out[unionKey] = next
+			}
 		}
 		if props, ok := node["properties"].(map[string]any); ok {
 			nextProps := make(map[string]any, len(props))
@@ -563,9 +634,17 @@ func (st SkillText) DescribeTool(name, fallbackDesc string, params map[string]an
 				}
 				if curDesc, ok := described["description"].(string); ok {
 					vmap["data"] = curDesc
+				} else {
+					vmap["data"] = ""
 				}
-				if own, found, err := st.Maybe("kazusa-tools#"+ref, vmap); err == nil && found && own != "" {
-					described["description"] = own
+				if own, found, err := st.Maybe("kazusa-tools#"+ref, vmap); err == nil && found {
+					suffix := ""
+					if after != nil {
+						suffix = after[fk]
+					}
+					described["description"] = own + suffix
+				} else {
+					delete(described, "description")
 				}
 				nextProps[fk] = described
 			}

@@ -18,7 +18,7 @@ type CharacterTaskInfo struct {
 	Type        string `json:"type"`
 	Description string `json:"description,omitempty"`
 	StartedAt   int64  `json:"startedAt"`
-	EndAt       int64  `json:"endAt,omitempty"`
+	EndAt       *int64 `json:"endAt,omitempty"`
 }
 
 // CharacterFailureInfo matches `CharacterStatus.failure` / `decisionFailure`.
@@ -36,7 +36,7 @@ type CharacterStatus struct {
 	ComposingIn     []string              `json:"composingIn"`
 	Queued          int                   `json:"queued"`
 	Onstage         bool                  `json:"onstage"`
-	OffstageSince   int64                 `json:"offstageSince,omitempty"`
+	OffstageSince   *int64                `json:"offstageSince,omitempty"`
 	PlayedBy        string                `json:"playedBy,omitempty"`
 	Failure         *CharacterFailureInfo `json:"failure,omitempty"`
 	DecisionFailure *CharacterFailureInfo `json:"decisionFailure,omitempty"`
@@ -275,7 +275,8 @@ func ResolveCharacterStatus(agentID string, deps CharactersHTTPDeps) CharacterSt
 		DecisionFailure: decFail,
 	}
 	if !onstage && hasStage {
-		status.OffstageSince = stage.Since
+		since := stage.Since
+		status.OffstageSince = &since
 	}
 	return status
 }
@@ -363,12 +364,23 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 	mux.HandleFunc("POST /kazusa/character/stage", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			IDs     []string `json:"ids"`
-			Onstage bool     `json:"onstage"`
+			Onstage *bool    `json:"onstage"`
 		}
 		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if len(body.IDs) == 0 || len(body.IDs) > 500 || body.Onstage == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "ids (1..500) and onstage are required."})
+			return
+		}
+		for _, id := range body.IDs {
+			if id == "" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "ids must be non-empty strings."})
+				return
+			}
+		}
+		onstage := *body.Onstage
 		roster := make(map[string]bool)
 		for _, id := range castIDs() {
 			roster[id] = true
@@ -392,7 +404,7 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 				continue
 			}
 			seen[id] = true
-			if !body.Onstage && deps.LookupStage != nil {
+			if !onstage && deps.LookupStage != nil {
 				if sr, ok := deps.LookupStage(id); ok && sr.PlayedBy != "" {
 					continue
 				}
@@ -402,8 +414,8 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 		statuses := make(map[string]CharacterStatus, len(group))
 		for _, id := range group {
 			if deps.SetOnstage != nil {
-				if err := deps.SetOnstage(id, body.Onstage, group); err != nil {
-					httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				if err := deps.SetOnstage(id, onstage, group); err != nil {
+					httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 					return
 				}
 			}
@@ -417,19 +429,31 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 	})
 
 	mux.HandleFunc("POST /kazusa/player", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			CharacterID *string `json:"characterId"`
-		}
-		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil {
+		var raw map[string]json.RawMessage
+		if err := httphelper.ReadJSONBody(r, &raw, 0); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		rawID, hasKey := raw["characterId"]
+		if !hasKey {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "characterId is required (string or null)."})
+			return
+		}
+		var charID *string
+		if err := json.Unmarshal(rawID, &charID); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "characterId must be a string or null."})
+			return
+		}
+		if charID != nil && *charID == "" {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "characterId must be non-empty."})
 			return
 		}
 		castMu.Lock()
 		defer castMu.Unlock()
 		viewer := viewerOf(r)
 		target := ""
-		if body.CharacterID != nil {
-			target = *body.CharacterID
+		if charID != nil {
+			target = *charID
 			if !containsString(castIDs(), target) {
 				httphelper.SendJSON(w, http.StatusNotFound, map[string]string{
 					"error": "Character not found: " + target,
@@ -477,14 +501,26 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 
 	// POST /kazusa/player/activity (#283): set or clear what the played character is doing.
 	mux.HandleFunc("POST /kazusa/player/activity", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Activity *struct {
-				Type        string `json:"type"`
-				Description string `json:"description"`
-			} `json:"activity"`
-		}
-		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil {
+		var raw map[string]json.RawMessage
+		if err := httphelper.ReadJSONBody(r, &raw, 256_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid JSON body"})
+			return
+		}
+		rawAct, hasAct := raw["activity"]
+		if !hasAct {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "activity is required (object or null)."})
+			return
+		}
+		var act *struct {
+			Type        *string `json:"type"`
+			Description string  `json:"description"`
+		}
+		if err := json.Unmarshal(rawAct, &act); err != nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid activity payload."})
+			return
+		}
+		if act != nil && act.Type == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "activity.type is required."})
 			return
 		}
 		castMu.Lock()
@@ -495,17 +531,17 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 			actor = deps.PlayingOf(viewer)
 		}
 		if actor == nil || actor.ID == "" {
-			httphelper.SendJSON(w, http.StatusConflict, map[string]string{"error": "You are watching right now. Pick a character to play first."})
+			httphelper.SendJSON(w, http.StatusConflict, map[string]string{"error": "You're watching. Play as someone to do that."})
 			return
 		}
-		if body.Activity != nil {
-			if len([]rune(body.Activity.Description)) > 200 {
+		if act != nil {
+			if len([]rune(act.Description)) > 200 {
 				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Activity description is at most 200 characters."})
 				return
 			}
-			desc := strings.Join(strings.Fields(body.Activity.Description), " ")
+			desc := strings.Join(strings.Fields(act.Description), " ")
 			if deps.SetPlayedActivity != nil {
-				if err := deps.SetPlayedActivity(actor.ID, strings.TrimSpace(body.Activity.Type), desc, false); err != nil {
+				if err := deps.SetPlayedActivity(actor.ID, strings.TrimSpace(*act.Type), desc, false); err != nil {
 					httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 					return
 				}
@@ -530,6 +566,8 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 			return
 		}
 		if deps.AllPlayers != nil && deps.Play != nil {
+			castMu.Lock()
+			defer castMu.Unlock()
 			for _, p := range deps.AllPlayers() {
 				if p.Character == body.CharacterID {
 					id := body.CharacterID
@@ -550,12 +588,15 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		}
-		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil || strings.TrimSpace(body.ID) == "" || strings.TrimSpace(body.Name) == "" {
+		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil || body.ID == "" || strings.TrimSpace(body.Name) == "" {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing id or name"})
 			return
 		}
-		body.ID = strings.TrimSpace(body.ID)
 		body.Name = strings.TrimSpace(body.Name)
+		if len([]rune(body.Name)) > 120 {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Character name is at most 120 characters."})
+			return
+		}
 		if !isValidCharacterSlug(body.ID) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Character id must be lowercase letters, numbers, hyphens, or underscores."})
 			return
@@ -590,10 +631,14 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 			return
 		}
 		if ws != "" {
-			_ = os.MkdirAll(filepath.Join(ws, "wiki"), 0o755)
+			if err := os.MkdirAll(filepath.Join(ws, "wiki"), 0o755); err != nil {
+				_ = os.Remove(pagePath)
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 			if err := writeExclusive(filepath.Join(ws, "MEMORY.md"), []byte("# "+body.Name+"\n")); err != nil {
 				_ = os.Remove(pagePath)
-				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}
@@ -606,14 +651,14 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 		if deps.SetOnstage != nil {
 			if err := deps.SetOnstage(body.ID, false, []string{body.ID}); err != nil {
 				cleanup()
-				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}
 		if deps.CreateCastEntry != nil {
 			if err := deps.CreateCastEntry(body.ID, ws); err != nil {
 				cleanup()
-				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}
@@ -622,8 +667,8 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 
 	mux.HandleFunc("GET /kazusa/character/past", func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("id")
-		if id == "" {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing required id query parameter."})
+		if id == "" || !isValidCharacterSlug(id) {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid or missing id query parameter."})
 			return
 		}
 		met := make(map[string]bool)
@@ -659,8 +704,8 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 		var body struct {
 			ID string `json:"id"`
 		}
-		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil || body.ID == "" {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing id"})
+		if err := httphelper.ReadJSONBody(r, &body, 0); err != nil || body.ID == "" || !isValidCharacterSlug(body.ID) {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid or missing id"})
 			return
 		}
 		castMu.Lock()
@@ -694,7 +739,10 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 			}
 		}
 		if deps.SetOnstage != nil {
-			_ = deps.SetOnstage(body.ID, false, []string{body.ID})
+			if err := deps.SetOnstage(body.ID, false, []string{body.ID}); err != nil {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		if deps.StopTurn != nil {
 			deps.StopTurn(body.ID)
@@ -704,7 +752,7 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 			var err error
 			settle, err = deps.LeaveGroups(body.ID)
 			if err != nil {
-				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}
@@ -717,7 +765,7 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 		}()
 		if deps.DeleteCastEntry != nil {
 			if err := deps.DeleteCastEntry(body.ID); err != nil {
-				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}
@@ -728,7 +776,7 @@ func RegisterCharactersHTTP(mux *http.ServeMux, deps CharactersHTTPDeps) {
 				if deps.RestoreCastEntry != nil {
 					_ = deps.RestoreCastEntry(body.ID)
 				}
-				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 		}
@@ -783,10 +831,14 @@ func writeExclusive(path string, content []byte) error {
 }
 
 func isValidCharacterSlug(id string) bool {
-	if id == "" || len(id) > 64 || strings.HasPrefix(id, ".") || strings.HasPrefix(id, "-") {
+	if id == "" || len(id) > 128 {
 		return false
 	}
-	for i := 0; i < len(id); i++ {
+	c0 := id[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
 		c := id[i]
 		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 		if !ok {

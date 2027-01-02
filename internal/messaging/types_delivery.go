@@ -33,6 +33,7 @@ type SendMessageParams struct {
 type MessageCopy struct {
 	AgentID    string `json:"agentId"`
 	SessionKey string `json:"sessionKey"`
+	SessionID  string `json:"sessionId,omitempty"`
 	Role       string `json:"role"` // "assistant" | "user"
 	MessageID  string `json:"messageId,omitempty"`
 	Published  bool   `json:"published,omitempty"`
@@ -80,10 +81,10 @@ func HeardAsParams(p SendMessageParams) string {
 	return HeardAs(p.Type, p.Text, stickerName, voiceSound, faceSeen)
 }
 
-// DeliveryLineCost estimates tokens for a rendered delivery line, matching chunks.ts `lineCost`.
+// DeliveryLineCost estimates tokens for a rendered delivery line using UTF-16 code units (`chunks.ts:39-42`).
 func DeliveryLineCost(d MessageDelivery) int {
 	heard := HeardAsParams(d.Params)
-	return int(math.Ceil(float64(len([]rune(d.SenderName))+len([]rune(heard))+9) / 4.0))
+	return int(math.Ceil(float64(utf16Len(d.Sender)+utf16Len(heard)+9) / 4.0))
 }
 
 // DeliveryChunkLine formats one line inside a chunk's text for embedding (`SenderName: heardAs`).

@@ -33,7 +33,7 @@ type GuardRefusal struct {
 	Path   string `json:"path"`
 }
 
-func realish(full string) string {
+func realish(full string) (string, error) {
 	var missing []string
 	at := full
 	for {
@@ -49,12 +49,12 @@ func realish(full string) string {
 	}
 	resolved, err := filepath.EvalSymlinks(at)
 	if err != nil {
-		resolved = at
+		return "", err
 	}
 	for _, m := range missing {
 		resolved = filepath.Join(resolved, m)
 	}
-	return resolved
+	return resolved, nil
 }
 
 func toolPaths(tool string, params map[string]any) []string {
@@ -91,21 +91,34 @@ func toolPaths(tool string, params map[string]any) []string {
 
 // Refusal mirrors `refusal` in kazusa-ref `repo-search/guard.ts`.
 func Refusal(tool string, params map[string]any, cwd, root string) *GuardRefusal {
+	paths := toolPaths(tool, params)
+	if len(paths) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(root) == "" {
+		return &GuardRefusal{Result: "outside-repository", Path: paths[0]}
+	}
 	repo, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		repo = filepath.Clean(root)
+		return &GuardRefusal{Result: "outside-repository", Path: paths[0]}
 	}
 	home, _ := os.UserHomeDir()
-	for _, raw := range toolPaths(tool, params) {
+	for _, raw := range paths {
 		expanded := raw
 		if raw == "~" || strings.HasPrefix(raw, "~/") {
+			if home == "" {
+				return &GuardRefusal{Result: "outside-repository", Path: raw}
+			}
 			expanded = filepath.Join(home, raw[1:])
 		}
 		abs := expanded
 		if !filepath.IsAbs(expanded) {
 			abs = filepath.Join(cwd, expanded)
 		}
-		full := realish(filepath.Clean(abs))
+		full, err := realish(filepath.Clean(abs))
+		if err != nil {
+			return &GuardRefusal{Result: "outside-repository", Path: raw}
+		}
 		rel, err := filepath.Rel(repo, full)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 			return &GuardRefusal{Result: "outside-repository", Path: raw}
@@ -164,12 +177,13 @@ type GrepResult struct {
 func globToRegexp(glob string) *regexp.Regexp {
 	var b strings.Builder
 	b.WriteByte('^')
-	for i := 0; i < len(glob); i++ {
-		c := glob[i]
-		if c == '*' && i+1 < len(glob) && glob[i+1] == '*' {
+	runes := []rune(glob)
+	for i := 0; i < len(runes); i++ {
+		c := runes[i]
+		if c == '*' && i+1 < len(runes) && runes[i+1] == '*' {
 			b.WriteString(".*")
 			i++
-			if i+1 < len(glob) && glob[i+1] == '/' {
+			if i+1 < len(runes) && runes[i+1] == '/' {
 				i++
 			}
 		} else if c == '*' {
@@ -217,8 +231,8 @@ func GrepRepo(root, from string, opts GrepOptions) (GrepResult, error) {
 		globRe = globToRegexp(opts.Glob)
 	}
 	limit := opts.MaxResults
-	if limit <= 0 {
-		limit = 100
+	if limit < 1 {
+		limit = 1
 	}
 	if limit > 500 {
 		limit = 500
@@ -289,8 +303,8 @@ func GrepRepo(root, from string, opts GrepOptions) (GrepResult, error) {
 		}
 		for i, line := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
 			sample := line
-			if len(sample) > 2000 {
-				sample = sample[:2000]
+			if r := []rune(sample); len(r) > 2000 {
+				sample = string(r[:2000])
 			}
 			if !re.MatchString(sample) {
 				continue

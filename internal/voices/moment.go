@@ -6,7 +6,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/f1yingbanana/kazusa-go/internal/markdown"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -117,10 +118,46 @@ type activeVoiceOffer struct {
 type MomentTracker struct {
 	mu     sync.Mutex
 	offers map[string]*activeVoiceOffer
+	gens   map[string]uint64
 }
 
 func NewMomentTracker() *MomentTracker {
-	return &MomentTracker{offers: make(map[string]*activeVoiceOffer)}
+	return &MomentTracker{
+		offers: make(map[string]*activeVoiceOffer),
+		gens:   make(map[string]uint64),
+	}
+}
+
+// BeginTurn invalidates any prior offer for `agentID` and returns a monotonic turn generation token.
+// Matches `turns.set(agentId, delivery)` check in `voices/moment.ts:306-325,500-544`.
+func (m *MomentTracker) BeginTurn(agentID string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gens == nil {
+		m.gens = make(map[string]uint64)
+	}
+	m.gens[agentID]++
+	delete(m.offers, agentID)
+	return m.gens[agentID]
+}
+
+// SetOfferIfGen stores an offer only if `agentID` is still on turn `gen`.
+func (m *MomentTracker) SetOfferIfGen(agentID string, gen uint64, to string, sessionKeys []string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gens[agentID] != gen {
+		return false
+	}
+	if to == "" || len(sessionKeys) == 0 {
+		delete(m.offers, agentID)
+		return false
+	}
+	chats := make(map[string]bool, len(sessionKeys))
+	for _, sk := range sessionKeys {
+		chats[normalizeChatAddress(sk)] = true
+	}
+	m.offers[agentID] = &activeVoiceOffer{to: to, chats: chats}
+	return true
 }
 
 func normalizeChatAddress(sessionKey string) string {
@@ -172,6 +209,10 @@ func (m *MomentTracker) Use(agentID, sessionKey string) bool {
 func (m *MomentTracker) Over(agentID string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.gens == nil {
+		m.gens = make(map[string]uint64)
+	}
+	m.gens[agentID]++
 	delete(m.offers, agentID)
 }
 
@@ -207,37 +248,60 @@ type voiceJudgmentFrontmatter struct {
 	} `yaml:"rubric"`
 }
 
-// ParseVoiceJudgmentRubric parses `voice-judgment/SKILL.md` frontmatter (`voices/moment.ts:110-189`).
+// ParseVoiceJudgmentRubric parses `voice-judgment/SKILL.md` frontmatter (`voices/moment.ts:103-189`).
 func ParseVoiceJudgmentRubric(raw string) (*VoiceJudgmentRubric, error) {
-	fm, _, err := markdown.ReadFrontmatter[voiceJudgmentFrontmatter](raw)
-	if err != nil {
-		return nil, err
+	fmYAML, _, hasFM := core.SplitSkillFrontmatter(raw)
+	if !hasFM {
+		return nil, fmt.Errorf("voice-judgment rubric missing frontmatter")
+	}
+	var fm voiceJudgmentFrontmatter
+	if err := yaml.Unmarshal([]byte(fmYAML), &fm); err != nil {
+		return nil, fmt.Errorf("voice-judgment rubric invalid yaml: %w", err)
 	}
 	if strings.TrimSpace(fm.Rubric.Instructions) == "" || len(fm.Rubric.Questions) == 0 {
 		return nil, fmt.Errorf("voice-judgment rubric missing instructions or questions")
 	}
-	w := DefaultMomentWeights()
-	if fm.Weights.Limit > 0 {
-		w.Limit = fm.Weights.Limit
+	if fm.Weights.Limit <= 0 || math.IsNaN(fm.Weights.Limit) || math.IsInf(fm.Weights.Limit, 0) {
+		return nil, fmt.Errorf("voice-judgment rubric invalid weights.limit")
 	}
-	if len(fm.Weights.Them) > 0 {
-		w.Them = fm.Weights.Them
+	checkWeights := func(name string, m map[string]float64, keys []string) error {
+		if len(m) == 0 {
+			return fmt.Errorf("voice-judgment rubric missing weights.%s", name)
+		}
+		for _, k := range keys {
+			v, ok := m[k]
+			if !ok || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+				return fmt.Errorf("voice-judgment rubric invalid weights.%s.%s", name, k)
+			}
+		}
+		return nil
 	}
-	if len(fm.Weights.News) > 0 {
-		w.News = fm.Weights.News
+	if err := checkWeights("them", fm.Weights.Them, []string{"ABOVE", "DISTANT", "JUNIOR", "CLOSE"}); err != nil {
+		return nil, err
 	}
-	if len(fm.Weights.Still) > 0 {
-		w.Still = fm.Weights.Still
+	if err := checkWeights("news", fm.Weights.News, []string{"ONE_LINE", "NOTHING", "LIVELY", "STORY"}); err != nil {
+		return nil, err
 	}
-	if len(fm.Weights.Moving) > 0 {
-		w.Moving = fm.Weights.Moving
+	if err := checkWeights("still", fm.Weights.Still, []string{"FREE", "AWKWARD", "HARD"}); err != nil {
+		return nil, err
 	}
-	if len(fm.Weights.Around) > 0 {
-		w.Around = fm.Weights.Around
+	if err := checkWeights("moving", fm.Weights.Moving, []string{"FREE", "AWKWARD", "HARD"}); err != nil {
+		return nil, err
+	}
+	if err := checkWeights("around", fm.Weights.Around, []string{"HUSH", "SOME", "FINE"}); err != nil {
+		return nil, err
+	}
+	w := MomentWeights{
+		Limit:  fm.Weights.Limit,
+		Them:   fm.Weights.Them,
+		News:   fm.Weights.News,
+		Still:  fm.Weights.Still,
+		Moving: fm.Weights.Moving,
+		Around: fm.Weights.Around,
 	}
 	ver := strings.TrimSpace(fm.Metadata.RubricVersion)
 	if ver == "" {
-		ver = "7"
+		return nil, fmt.Errorf("voice-judgment rubric requires metadata.rubricVersion")
 	}
 	return &VoiceJudgmentRubric{
 		Version:      ver,

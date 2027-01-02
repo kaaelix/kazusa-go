@@ -2,6 +2,7 @@ package decisions
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -17,9 +18,10 @@ const (
 )
 
 type Question struct {
-	Type         string            `json:"type"` // "choice" | "score" | "boolean"
-	Instructions any               `json:"instructions,omitempty"`
-	Criteria     any               `json:"criteria,omitempty"`
+	Type         string         `json:"type"` // "choice" | "score" | "boolean"
+	Instructions any            `json:"instructions,omitempty"`
+	Criteria     any            `json:"criteria,omitempty"`
+	Extra        map[string]any `json:"-"`
 }
 
 type Batch struct {
@@ -197,7 +199,12 @@ func RequestBody(format DecisionFormat, model string, batch Batch, plain bool) m
 				}
 				crit = out
 			}
-			entry := map[string]any{"type": typ, "instructions": inst}
+			entry := make(map[string]any, len(q.Extra)+3)
+			for ek, ev := range q.Extra {
+				entry[ek] = ev
+			}
+			entry["type"] = typ
+			entry["instructions"] = inst
 			if crit != nil {
 				entry["criteria"] = crit
 			}
@@ -215,10 +222,18 @@ func SystemOneUsage(format DecisionFormat, body map[string]any) *Usage {
 	}
 	if format == FormatGoogle {
 		u := &Usage{}
-		if v, ok := raw["total_input_tokens"].(float64); ok {
+		if rawVal, exists := raw["total_input_tokens"]; exists && rawVal != nil {
+			v, ok := rawVal.(float64)
+			if !ok {
+				return nil
+			}
 			u.InputTokens = int(v)
 		}
-		if v, ok := raw["total_output_tokens"].(float64); ok {
+		if rawVal, exists := raw["total_output_tokens"]; exists && rawVal != nil {
+			v, ok := rawVal.(float64)
+			if !ok {
+				return nil
+			}
 			u.OutputTokens = int(v)
 		}
 		return u
@@ -260,106 +275,157 @@ func Billed(u *Usage) (float64, bool) {
 }
 
 // ToSystemOne normalizes Google/OpenAI/System One responses, filtering out `refusal` answers.
+// Always returns parsed `usage` even when answer validation fails (`decisions/jev.ts:485-488`).
 func ToSystemOne(format DecisionFormat, model string, body map[string]any) (outModel string, answers map[string]Answer, usage *Usage, ok bool) {
-	outModel = model
-	if m, exists := body["model"].(string); exists && m != "" {
-		outModel = m
-	}
 	usage = SystemOneUsage(format, body)
 	answers = make(map[string]Answer)
 
 	if format == FormatOpenAI {
+		m, exists := body["model"].(string)
+		if !exists || m == "" {
+			return "", nil, usage, false
+		}
+		outModel = m
 		arr, isArr := body["answers"].([]any)
 		if !isArr {
-			return "", nil, nil, false
+			return "", nil, usage, false
 		}
 		for _, item := range arr {
 			m, isMap := item.(map[string]any)
 			if !isMap {
-				continue
+				return "", nil, usage, false
 			}
-			typ, _ := m["type"].(string)
+			typ, hasType := m["type"].(string)
+			if !hasType || typ == "" {
+				return "", nil, usage, false
+			}
 			name, _ := m["name"].(string)
 			if typ == "refusal" || name == "" {
 				continue
 			}
 			if typ == "predicate" {
-				prob, _ := m["probability"].(float64)
+				prob, okProb := m["probability"].(float64)
+				if !okProb {
+					return "", nil, usage, false
+				}
 				answers[name] = Answer{Type: "noul", Noul: prob}
 				continue
 			}
+			if typ != "choice" && typ != "score" {
+				return "", nil, usage, false
+			}
 			ans := Answer{Type: typ, Probabilities: make(map[string]float64)}
-			if c, ok := m["choice"].(string); ok {
+			if typ == "choice" {
+				c, okC := m["choice"].(string)
+				if !okC || c == "" {
+					return "", nil, usage, false
+				}
 				ans.Choice = c
 			}
-			if s, ok := m["score"].(float64); ok {
+			if typ == "score" {
+				s, okS := m["score"].(float64)
+				if !okS {
+					return "", nil, usage, false
+				}
 				ans.Score = s
 			}
-			if cf, ok := m["confidence"].(float64); ok {
+			if cf, okCF := m["confidence"].(float64); okCF {
 				ans.Confidence = &cf
 			}
-			if probs, ok := m["probabilities"].([]any); ok {
-				for _, p := range probs {
-					if pm, ok := p.(map[string]any); ok {
-						if pv, ok := pm["probability"].(float64); ok {
-							ans.Probabilities[AsText(pm["value"])] = pv
-						}
-					}
+			rawProbs, hasProbs := m["probabilities"]
+			if hasProbs && rawProbs != nil {
+				probs, okP := rawProbs.([]any)
+				if !okP {
+					return "", nil, usage, false
 				}
+				for _, p := range probs {
+					pm, okPM := p.(map[string]any)
+					if !okPM {
+						return "", nil, usage, false
+					}
+					pv, okPV := pm["probability"].(float64)
+					if !okPV {
+						return "", nil, usage, false
+					}
+					var key string
+					switch kv := pm["value"].(type) {
+					case string:
+						key = kv
+					case float64:
+						key = fmt.Sprint(kv)
+					case bool:
+						key = fmt.Sprint(kv)
+					default:
+						return "", nil, usage, false
+					}
+					ans.Probabilities[key] = pv
+				}
+			} else {
+				return "", nil, usage, false
 			}
 			answers[name] = ans
 		}
 		return outModel, answers, usage, true
 	}
 
+	outModel = model
+	if m, exists := body["model"].(string); exists && m != "" {
+		outModel = m
+	}
 	rawAns, isMap := body["answers"].(map[string]any)
 	if !isMap {
-		if res, ok := body["result"].(map[string]any); ok {
-			rawAns, isMap = res["answers"].(map[string]any)
-		}
-	}
-	if !isMap {
-		return "", nil, nil, false
+		return "", nil, usage, false
 	}
 	for id, item := range rawAns {
-		m, ok := item.(map[string]any)
-		if !ok {
-			if s, okStr := item.(string); okStr && s != "" {
-				answers[id] = Answer{Type: "choice", Choice: s}
-			}
-			continue
+		m, okItem := item.(map[string]any)
+		if !okItem {
+			return "", nil, usage, false
 		}
-		typ, _ := m["type"].(string)
+		typ, hasType := m["type"].(string)
+		if !hasType || typ == "" {
+			return "", nil, usage, false
+		}
 		if typ == "refusal" {
 			continue
-		}
-		if typ == "" {
-			if _, ok := m["choice"].(string); ok {
-				typ = "choice"
-			} else if _, ok := m["score"].(float64); ok {
-				typ = "score"
-			} else if _, ok := m["noul"].(float64); ok {
-				typ = "noul"
-			}
 		}
 		ans := Answer{Type: typ}
 		switch typ {
 		case "noul":
-			ans.Noul, _ = m["noul"].(float64)
+			n, okN := m["noul"].(float64)
+			if !okN {
+				return "", nil, usage, false
+			}
+			ans.Noul = n
 		case "choice":
-			ans.Choice, _ = m["choice"].(string)
+			c, okC := m["choice"].(string)
+			if !okC {
+				return "", nil, usage, false
+			}
+			ans.Choice = c
 		case "score":
-			ans.Score, _ = m["score"].(float64)
+			s, okS := m["score"].(float64)
+			if !okS {
+				return "", nil, usage, false
+			}
+			ans.Score = s
+		default:
+			return "", nil, usage, false
 		}
-		if c, ok := m["confidence"].(float64); ok {
+		if c, okCF := m["confidence"].(float64); okCF {
 			ans.Confidence = &c
 		}
-		if pm, ok := m["probabilities"].(map[string]any); ok {
+		if typ == "choice" || typ == "score" {
+			pm, okPM := m["probabilities"].(map[string]any)
+			if !okPM {
+				return "", nil, usage, false
+			}
 			ans.Probabilities = make(map[string]float64, len(pm))
 			for k, v := range pm {
-				if f, ok := v.(float64); ok {
-					ans.Probabilities[k] = f
+				f, okF := v.(float64)
+				if !okF {
+					return "", nil, usage, false
 				}
+				ans.Probabilities[k] = f
 			}
 		}
 		answers[id] = ans

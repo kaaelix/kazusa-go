@@ -23,6 +23,8 @@ func ClearFailures(s ProfileStats) ProfileStats {
 	s.DisabledReason = ""
 	s.CooldownUntil = 0
 	s.CooldownReason = ""
+	s.ErrorCount = 0
+	s.FailureCounts = nil
 	return s
 }
 
@@ -171,6 +173,10 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 		if ok {
 			ksrc = "profile"
 		}
+		mods := p.Models
+		if mods == nil {
+			mods = []CustomModel{}
+		}
 		return map[string]any{
 			"id":      p.ID,
 			"label":   p.Label,
@@ -178,7 +184,7 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			"key":     ksrc,
 			"address": p.Address,
 			"custom": map[string]any{
-				"models": p.Models,
+				"models": mods,
 				"keyed":  ok && key != LocalKey,
 			},
 		}
@@ -200,7 +206,7 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 	}
 
 	mux.HandleFunc("GET /kazusa/providers", func(w http.ResponseWriter, _ *http.Request) {
-		var list []map[string]any
+		list := make([]map[string]any, 0, len(deps.Entries))
 		if deps.ListCustom != nil {
 			for _, p := range deps.ListCustom() {
 				list = append(list, customSummary(p))
@@ -218,19 +224,19 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 
 	mux.HandleFunc("POST /kazusa/providers/pause", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Enabled bool `json:"enabled"`
+			Enabled *bool `json:"enabled"`
 		}
-		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil {
-			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		if err := httphelper.ReadJSONBody(r, &body, 16_000); err != nil || body.Enabled == nil {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "enabled boolean is required."})
 			return
 		}
 		if deps.SetPause != nil {
-			if err := deps.SetPause(body.Enabled); err != nil {
+			if err := deps.SetPause(*body.Enabled); err != nil {
 				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
 			}
 		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"pauseOnProblem": body.Enabled})
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"pauseOnProblem": *body.Enabled})
 	})
 
 	mux.HandleFunc("POST /kazusa/providers/key", func(w http.ResponseWriter, r *http.Request) {
@@ -243,13 +249,27 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		body.Provider = strings.TrimSpace(body.Provider)
+		body.Key = strings.TrimSpace(body.Key)
+		if body.Provider == "" {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "provider is required."})
+			return
+		}
+		if body.Address != nil {
+			trimmedAddr := strings.TrimSpace(*body.Address)
+			if len([]rune(trimmedAddr)) > 500 {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "address is too long."})
+				return
+			}
+			body.Address = &trimmedAddr
+		}
 		entry, ok := findEntry(body.Provider)
 		if !ok {
 			httphelper.SendJSON(w, http.StatusNotFound, map[string]any{"error": "Unknown provider: " + body.Provider + "."})
 			return
 		}
 		if deps.HasConfigKey != nil && deps.HasConfigKey(entry.ID) {
-			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": entry.Label + " reads its key from config; change it there."})
+			httphelper.SendJSON(w, http.StatusConflict, map[string]any{"error": entry.Label + " reads its key from openclaw.json; change it there."})
 			return
 		}
 		key := body.Key
@@ -289,7 +309,11 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			prevAddr = deps.ReadAddress(entry)
 		}
 		if deps.WriteAddress != nil && entry.Address != "" {
-			_ = deps.WriteAddress(entry, addr)
+			if err := deps.WriteAddress(entry, addr); err != nil {
+				writeMu.Unlock()
+				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+				return
+			}
 		}
 		if deps.SaveKey != nil {
 			if err := deps.SaveKey(entry.ID, key); err != nil {
@@ -318,6 +342,12 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		body.Address = strings.TrimSpace(body.Address)
+		body.Key = strings.TrimSpace(body.Key)
+		if body.Address == "" || len([]rune(body.Address)) > 500 {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "address must be 1..500 characters."})
+			return
+		}
 		var own *CustomProvider
 		if body.Provider != "" {
 			p, ok := findCustom(body.Provider)
@@ -332,7 +362,11 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			httphelper.SendJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": res.Problem})
 			return
 		}
-		httphelper.SendJSON(w, http.StatusOK, map[string]any{"address": res.Address, "models": res.Models})
+		mods := res.Models
+		if mods == nil {
+			mods = []CustomModel{}
+		}
+		httphelper.SendJSON(w, http.StatusOK, map[string]any{"address": res.Address, "models": mods})
 	})
 
 	mux.HandleFunc("POST /kazusa/providers/custom", func(w http.ResponseWriter, r *http.Request) {
@@ -346,6 +380,42 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 		if err := httphelper.ReadJSONBody(r, &body, 128_000); err != nil {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
+		}
+		body.Label = strings.TrimSpace(body.Label)
+		body.Address = strings.TrimSpace(body.Address)
+		body.Key = strings.TrimSpace(body.Key)
+		if body.Label == "" || len([]rune(body.Label)) > 60 {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "label must be 1..60 characters."})
+			return
+		}
+		if body.Address == "" || len([]rune(body.Address)) > 500 {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "address must be 1..500 characters."})
+			return
+		}
+		if len(body.Models) < 1 || len(body.Models) > 500 {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "models must have 1..500 entries."})
+			return
+		}
+		for i := range body.Models {
+			m := &body.Models[i]
+			m.ID = strings.TrimSpace(m.ID)
+			m.Name = strings.TrimSpace(m.Name)
+			if m.ID == "" || strings.ContainsAny(m.ID, " \t\r\n") || len([]rune(m.ID)) > 200 {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "A model id has no spaces."})
+				return
+			}
+			if m.Name == "" || len([]rune(m.Name)) > 100 {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "model name must be 1..100 characters."})
+				return
+			}
+			if m.Use != "chat" && m.Use != "memory" && m.Use != "decision" {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "model use must be chat, memory, or decision."})
+				return
+			}
+			if m.ContextWindow < 0 {
+				httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "contextWindow must be positive."})
+				return
+			}
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -409,15 +479,25 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 			return
 		}
+		body.Provider = strings.TrimSpace(body.Provider)
+		if body.Provider == "" {
+			httphelper.SendJSON(w, http.StatusBadRequest, map[string]any{"error": "provider is required."})
+			return
+		}
 		if own, ok := findCustom(body.Provider); ok {
 			writeMu.Lock()
+			var rerr error
 			if deps.RemoveKey != nil {
-				_ = deps.RemoveKey(own.ID)
+				rerr = deps.RemoveKey(own.ID)
 			}
-			if deps.DeleteCustom != nil {
-				_ = deps.DeleteCustom(own.ID)
+			if rerr == nil && deps.DeleteCustom != nil {
+				rerr = deps.DeleteCustom(own.ID)
 			}
 			writeMu.Unlock()
+			if rerr != nil {
+				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": rerr.Error()})
+				return
+			}
 			httphelper.SendJSON(w, http.StatusOK, customSummary(own))
 			return
 		}
@@ -427,10 +507,15 @@ func RegisterHTTP(mux *http.ServeMux, deps HTTPDeps) {
 			return
 		}
 		writeMu.Lock()
+		var rerr error
 		if deps.RemoveKey != nil {
-			_ = deps.RemoveKey(entry.ID)
+			rerr = deps.RemoveKey(entry.ID)
 		}
 		writeMu.Unlock()
+		if rerr != nil {
+			httphelper.SendJSON(w, http.StatusInternalServerError, map[string]any{"error": rerr.Error()})
+			return
+		}
 		httphelper.SendJSON(w, http.StatusOK, summaryOf(entry))
 	})
 }

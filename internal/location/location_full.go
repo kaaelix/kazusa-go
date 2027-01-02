@@ -57,7 +57,7 @@ type Relocation struct {
 }
 
 func formatSimClock(ms int64) string {
-	return time.UnixMilli(ms).UTC().Format("Mon 15:04")
+	return time.UnixMilli(ms).UTC().Format("Mon 2006-01-02 15:04")
 }
 
 // Arrive mirrors `arrive` in kazusa-ref `location/location.ts`.
@@ -88,7 +88,7 @@ func makeTripTo(wm *FullWorldMap, taskID, from, to string, departAt int64, arriv
 	if err != nil {
 		return Trip{}, err
 	}
-	arr := departAt + int64(route.Minutes*60_000)
+	arr := departAt + int64(math.Round(route.Minutes*60_000))
 	if arriveAt != nil {
 		arr = *arriveAt
 	}
@@ -320,7 +320,7 @@ func RenderWhereabouts(
 	for _, id := range familiar {
 		addCand(id)
 	}
-	if limit > 0 && len(candidates) > limit {
+	if limit >= 0 && len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
 	plain := func(s string) string {
@@ -362,7 +362,10 @@ func RenderWhereabouts(
 					notes = append(notes, "talking")
 				}
 			}
-			label := fmt.Sprintf("%s `%s`", c.Name, c.ID)
+			label := "`" + c.ID + "`"
+			if c.Name != "" && c.Name != c.ID {
+				label = c.Name + " `" + c.ID + "`"
+			}
 			if len(notes) > 0 {
 				label += fmt.Sprintf(" (%s)", strings.Join(notes, "; "))
 			}
@@ -374,7 +377,7 @@ func RenderWhereabouts(
 		lines = append(lines, "Around you: "+wm.RenderTravelTimes(place.ID, around, limit))
 	}
 	if len(candidates) > 0 {
-		lines = append(lines, "Places you know: "+wm.RenderTravelTimes(place.ID, candidates, 0))
+		lines = append(lines, "Places you know: "+wm.RenderTravelTimes(place.ID, candidates, -1))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -420,7 +423,7 @@ func ComputeRelocation(rec LocationRecord, at int64, before, after *FullWorldMap
 		}
 		return id
 	}
-	var legs []Leg
+	legs := make([]Leg, 0)
 	if rec.Trip != nil {
 		for _, l := range rec.Trip.Legs {
 			lid := carry(l.PlaceID)

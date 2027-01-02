@@ -45,17 +45,27 @@ var (
 	activeWch *watchCell
 )
 
-func snapshotRoots(roots []SkillRoot) map[string]string {
+func snapshotRoots(roots []SkillRoot, warn func(string)) map[string]string {
 	snap := make(map[string]string)
+	charPat := CharacterSkillsRe.String()
 	for _, r := range roots {
 		if r.Dir == "" {
 			continue
 		}
-		if fi, err := os.Stat(r.Dir); err != nil || !fi.IsDir() {
+		if fi, err := os.Stat(r.Dir); err != nil {
+			if warn != nil && !os.IsNotExist(err) {
+				warn(fmt.Sprintf("skills watch stat %s: %v", r.Dir, err))
+			}
+			continue
+		} else if !fi.IsDir() {
 			continue
 		}
-		_ = filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
+		isCharRoot := r.Skills != nil && r.Skills.String() == charPat
+		if err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
+				if warn != nil {
+					warn(fmt.Sprintf("skills watch walk %s: %v", p, err))
+				}
 				return nil
 			}
 			if p == r.Dir {
@@ -75,7 +85,7 @@ func snapshotRoots(roots []SkillRoot) map[string]string {
 				// Allow descending into character workspace root (depth 1) or `.agents` (depth 2) or matching skill dirs.
 				depth := strings.Count(slash, "/")
 				if r.Skills != nil && !r.Skills.MatchString(slash) {
-					if r.Skills == CharacterSkillsRe && (depth == 0 || (depth == 1 && base == ".agents")) {
+					if isCharRoot && (depth == 0 || (depth == 1 && base == ".agents")) {
 						return nil
 					}
 					return filepath.SkipDir
@@ -87,9 +97,13 @@ func snapshotRoots(roots []SkillRoot) map[string]string {
 			}
 			if info, ierr := d.Info(); ierr == nil {
 				snap[r.Dir+"\x00"+slash] = fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+			} else if warn != nil {
+				warn(fmt.Sprintf("skills watch info %s: %v", p, ierr))
 			}
 			return nil
-		})
+		}); err != nil && warn != nil {
+			warn(fmt.Sprintf("skills watch walkdir %s: %v", r.Dir, err))
+		}
 	}
 	return snap
 }
@@ -162,8 +176,8 @@ func WatchSkills(roots []SkillRoot, onChange func(), warn func(string), settle t
 	activeWch = cell
 	watchMu.Unlock()
 
-	pollInterval := 5 * time.Second
-	if settle < DefaultSettleMS {
+	pollInterval := 500 * time.Millisecond
+	if settle < pollInterval {
 		pollInterval = settle
 		if pollInterval < 50*time.Millisecond {
 			pollInterval = 50 * time.Millisecond
@@ -172,7 +186,7 @@ func WatchSkills(roots []SkillRoot, onChange func(), warn func(string), settle t
 
 	go func() {
 		defer close(cell.doneCh)
-		prev := snapshotRoots(deduped)
+		prev := snapshotRoots(deduped, warn)
 		var settleTimer *time.Timer
 		var settleC <-chan time.Time
 		ticker := time.NewTicker(pollInterval)
@@ -187,7 +201,7 @@ func WatchSkills(roots []SkillRoot, onChange func(), warn func(string), settle t
 			case <-cell.stopCh:
 				return
 			case <-ticker.C:
-				cur := snapshotRoots(deduped)
+				cur := snapshotRoots(deduped, warn)
 				if !snapshotsEqual(prev, cur) {
 					prev = cur
 					if settleTimer == nil {
@@ -214,7 +228,6 @@ func WatchSkills(roots []SkillRoot, onChange func(), warn func(string), settle t
 			}
 		}
 	}()
-	_ = warn
 }
 
 // StopWatchingSkills mirrors `stopWatchingSkills` in kazusa-ref `skills/watch.ts:87-94`.

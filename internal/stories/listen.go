@@ -83,11 +83,7 @@ type listenerLine struct {
 func heardTextOf(p messaging.SendMessageParams) string {
 	stickerName := ""
 	if p.Sticker != nil {
-		if p.Sticker.Seen != "" {
-			stickerName = p.Sticker.Seen
-		} else {
-			stickerName = p.Sticker.Name
-		}
+		stickerName = p.Sticker.Name
 	}
 	voiceSound := ""
 	if p.Voice != nil {

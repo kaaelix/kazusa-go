@@ -4,19 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/clock"
+	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
 	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/desires"
 	"github.com/f1yingbanana/kazusa-go/internal/location"
+	"github.com/f1yingbanana/kazusa-go/internal/machine"
 	"github.com/f1yingbanana/kazusa-go/internal/markdown"
 	"github.com/f1yingbanana/kazusa-go/internal/memory"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
@@ -74,7 +76,16 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return p
 	}
 	rt.Bus.On(runtime.HookBeforeAgentRun, func(_ context.Context, ev *runtime.HookEvent) error {
-		if sk, ok := ev.Meta["sessionKey"].(string); ok && sk != "" && !strings.HasSuffix(sk, ":brain") {
+		// Match perception/register.ts:336-349: exempt cron jobs; enforce exact agent:<id>:brain matching ev.AgentID.
+		if trig, _ := ev.Meta["trigger"].(string); trig == "cron" {
+			return nil
+		}
+		if jid, _ := ev.Meta["jobId"].(string); jid != "" {
+			return nil
+		}
+		sk, _ := ev.Meta["sessionKey"].(string)
+		parts := strings.SplitN(sk, ":", 3)
+		if len(parts) != 3 || parts[0] != "agent" || parts[2] != "brain" || (ev.AgentID != "" && parts[1] != ev.AgentID) {
 			ev.Cancel = true
 			ev.Reason = "Kazusa character turns require agent:<id>:brain"
 			return nil
@@ -97,13 +108,23 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 	rt.Bus.On(runtime.HookBeforeModelResolve, func(ctx context.Context, ev *runtime.HookEvent) error {
 		// Matches models/register.ts:79-130 + own-catalog.ts + starting.ts:
 		// resolve override -> fallback world/console/starting model + ensure in own catalog.
-		if prov, mdl := s.resolveCharacterModel(ctx, ev.AgentID); prov != "" || mdl != "" {
-			if prov != "" {
-				ev.Provider = prov
+		if sk, _ := ev.Meta["sessionKey"].(string); sk != "" {
+			parts := strings.SplitN(sk, ":", 3)
+			if len(parts) != 3 || parts[0] != "agent" || parts[2] != "brain" {
+				return nil
 			}
-			if mdl != "" {
-				ev.Model = mdl
-			}
+		}
+		prov, mdl, err := s.resolveCharacterModel(ctx, ev.AgentID)
+		if err != nil {
+			ev.Cancel = true
+			ev.Reason = err.Error()
+			return err
+		}
+		if prov != "" {
+			ev.Provider = prov
+		}
+		if mdl != "" {
+			ev.Model = mdl
 		}
 		return nil
 	})
@@ -155,9 +176,14 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			"read": true, "write": true, "edit": true, "ls": true, "view_image": true, "apply_patch": true,
 			"grep": true, "grep_wiki": true, "read_wiki": true,
 		}
-		if fileTools[ev.ToolName] {
-			var parsedArgs map[string]any
+		var parsedArgs map[string]any
+		if ev.ToolArgs != "" {
 			_ = json.Unmarshal([]byte(ev.ToolArgs), &parsedArgs)
+		}
+		if parsedArgs == nil {
+			parsedArgs = map[string]any{}
+		}
+		if fileTools[ev.ToolName] {
 			root := s.worldRootDir()
 			if root == "" {
 				root = s.wikiDir
@@ -166,20 +192,13 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if cwd == "" {
 				cwd = root
 			}
-			if root != "" && len(parsedArgs) > 0 {
-				if ref := reposearch.Refusal(ev.ToolName, parsedArgs, cwd, root); ref != nil {
-					reason := ref.Result
-					if txt, ok, err := s.skillTextLoader(ev.AgentID).Maybe("kazusa-results#"+ref.Result, nil); err == nil && ok && strings.TrimSpace(txt) != "" {
-						reason = strings.TrimSpace(txt)
-					}
-					ev.Cancel = true
-					ev.Reason = reason
-					return nil
+			if ref := reposearch.Refusal(ev.ToolName, parsedArgs, cwd, root); ref != nil {
+				reason := ref.Result
+				if txt, ok, err := s.skillTextLoader(ev.AgentID).Maybe("kazusa-results#"+ref.Result, map[string]any{"path": ref.Path}); err == nil && ok && strings.TrimSpace(txt) != "" {
+					reason = strings.TrimSpace(txt)
 				}
-			}
-			if strings.Contains(ev.ToolArgs, "..") {
 				ev.Cancel = true
-				ev.Reason = "path outside wiki sandbox is not allowed"
+				ev.Reason = reason
 				return nil
 			}
 		}
@@ -187,35 +206,45 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if v, ok := ev.Meta["toolCallId"].(string); ok {
 			callID = v
 		}
-		// Matches perception/run-limits.ts + core/turn.ts: lookup-limit (MaxLookups=2) & one activity choice per turn,
-		// resolving prose from `kazusa-results#<key>` instead of emitting raw keys.
-		resolveResultProse := func(key string) string {
-			if txt, ok, err := s.skillTextLoader(ev.AgentID).Maybe("kazusa-results#"+key, nil); err == nil && ok && strings.TrimSpace(txt) != "" {
+		// Matches perception/run-limits.ts + core/turn.ts: check context-full FIRST before consuming
+		// lookup or activity budgets, then lookup-limit (MaxLookups=2) & one activity choice per turn.
+		resolveResultProse := func(key string, vars map[string]any) string {
+			if txt, ok, err := s.skillTextLoader(ev.AgentID).Maybe("kazusa-results#"+key, vars); err == nil && ok && strings.TrimSpace(txt) != "" {
 				return strings.TrimSpace(txt)
 			}
 			return key
 		}
+		if s.limiter != nil && ev.RunID != "" && s.limiter.CheckContextFull(ev.RunID, ev.ToolName) {
+			ev.Cancel = true
+			ev.Reason = resolveResultProse("context-full", nil)
+			return nil
+		}
+		sk, _ := ev.Meta["sessionKey"].(string)
+		isBrainSession := sk == "" || sk == "agent:"+ev.AgentID+":brain"
 		if s.turns != nil && ev.AgentID != "" {
 			if core.LookupNames[ev.ToolName] {
 				turn := s.turns.TurnOf(ev.AgentID)
 				if turn.Lookups[ev.ToolName] >= core.MaxLookups {
 					ev.Cancel = true
-					ev.Reason = resolveResultProse("lookup-limit")
+					ev.Reason = resolveResultProse("lookup-limit", nil)
 					return nil
 				}
 				turn.Lookups[ev.ToolName]++
 			}
-			if activityToolNames[ev.ToolName] && !s.turns.ChooseActivity(ev.AgentID, callID) {
+			if isBrainSession && activityToolNames[ev.ToolName] && !s.turns.ChooseActivity(ev.AgentID, callID) {
 				ev.Cancel = true
-				ev.Reason = resolveResultProse("second-activity")
+				ev.Reason = resolveResultProse("second-activity", map[string]any{
+					"now": contextengine.FormatClock(ev.SimTimeMS, ev.SimTimeMS),
+				})
 				return nil
 			}
 		}
 		if s.limiter != nil && ev.RunID != "" {
-			isLeave := ev.ToolName == "manage_chat" && strings.Contains(ev.ToolArgs, `"leave"`)
+			actStr, _ := parsedArgs["action"].(string)
+			isLeave := ev.ToolName == "manage_chat" && actStr == "leave"
 			if ok, why := s.limiter.CheckToolCall(ev.RunID, ev.ToolName, callID, isLeave); !ok {
 				ev.Cancel = true
-				ev.Reason = resolveResultProse(why)
+				ev.Reason = resolveResultProse(why, nil)
 			}
 		}
 		return nil
@@ -229,20 +258,54 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			s.turns.RejectActivityChoice(ev.AgentID, callID)
 		}
-		// Matches recorder/register.ts:248-284: only speech deliveries (`speak`/`send_message`) go to replies.jsonl.
+		// Matches recorder/register.ts:240-280 & messaging.ts:3020-3050:
+		// only speech deliveries with messageIds go to replies.jsonl, with replyTo=heard & optional lastRead.
 		if s.rec != nil && s.rec.Enabled() && ev.Err == nil && (ev.ToolName == "speak" || ev.ToolName == "send_message") {
-			replyEntry := map[string]any{
-				"simTime":    ev.SimTimeMS,
-				"agentId":    ev.AgentID,
-				"runId":      ev.RunID,
-				"sessionKey": ev.ChatID,
-				"tool":       ev.ToolName,
+			replySK, _ := ev.Meta["replySessionKey"].(string)
+			msgIDs, _ := ev.Meta["messageIds"].([]string)
+			if len(msgIDs) > 0 && replySK != "" {
+				var keys []string
+				seenKey := map[string]bool{}
+				addKey := func(k string) {
+					if k != "" && !seenKey[k] {
+						seenKey[k] = true
+						keys = append(keys, k)
+					}
+				}
+				if s.perception != nil && ev.AgentID != "" {
+					runKeys, _ := s.perception.RunInput(ev.AgentID)
+					for _, k := range runKeys {
+						addKey(k)
+					}
+				}
+				if extraKeys, ok := ev.Meta["turnKeys"].([]string); ok {
+					for _, k := range extraKeys {
+						addKey(k)
+					}
+				}
+				heard := []string{}
+				lastRead := ""
+				if s.msgSvc != nil && ev.AgentID != "" {
+					if h, lr := s.msgSvc.Answering(ev.AgentID, replySK, keys); len(h) > 0 || lr != "" {
+						if h != nil {
+							heard = h
+						}
+						lastRead = lr
+					}
+				}
+				replyEntry := map[string]any{
+					"simTime":    ev.SimTimeMS,
+					"agentId":    ev.AgentID,
+					"runId":      ev.RunID,
+					"sessionKey": replySK,
+					"messageIds": msgIDs,
+					"replyTo":    heard,
+				}
+				if lastRead != "" {
+					replyEntry["lastRead"] = lastRead
+				}
+				s.rec.RecordReply(replyEntry)
 			}
-			if s.perception != nil && ev.AgentID != "" {
-				keys, _ := s.perception.RunInput(ev.AgentID)
-				replyEntry["replyTo"] = keys
-			}
-			s.rec.RecordReply(replyEntry)
 		}
 		if s.traces != nil {
 			s.traces.Add(perception.BrainTrace{
@@ -348,15 +411,8 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if s.limiter != nil && ev.RunID != "" {
 			s.limiter.OnModelEnd(ev.RunID, callID, durMS)
 		}
-		if s.perception != nil {
-			if ev.Err == nil && ev.AgentID != "" {
-				s.perception.Thought(ev.AgentID)
-			}
-			errMsg := ""
-			if ev.Err != nil {
-				errMsg = ev.Err.Error()
-			}
-			s.perception.NoteRunOutcomeWithProfiles(ev.AgentID, ev.RunID, ev.Err == nil, errMsg, ev.Provider, s.providerPause().Snapshot(), time.Now().UnixMilli())
+		if s.perception != nil && ev.Err == nil && ev.AgentID != "" {
+			s.perception.Thought(ev.AgentID)
 		}
 		// Match providers/pause.ts + ClockHoldSchema (`packages/client/src/index.ts:534-540`):
 		// auto-pause the world when credit is exhausted or key is rejected, respecting `provider_pause_on_problem`.
@@ -385,7 +441,21 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return nil
 	})
 	rt.Bus.On(runtime.HookBeforeAgentReply, func(_ context.Context, ev *runtime.HookEvent) error {
-		// Matches perception/register.ts:562: reset turn tracker & record attended thought.
+		// Match perception/register.ts:552-563: claim cron runs silently; enforce exact agent:<id>:brain.
+		if trig, _ := ev.Meta["trigger"].(string); trig == "cron" {
+			ev.Cancel = true
+			return nil
+		}
+		if jid, _ := ev.Meta["jobId"].(string); jid != "" {
+			ev.Cancel = true
+			return nil
+		}
+		sk, _ := ev.Meta["sessionKey"].(string)
+		parts := strings.SplitN(sk, ":", 3)
+		if len(parts) != 3 || parts[0] != "agent" || parts[2] != "brain" || (ev.AgentID != "" && parts[1] != ev.AgentID) {
+			ev.Cancel = true
+			return nil
+		}
 		if s.turns != nil && ev.AgentID != "" {
 			s.turns.BeginTurn(ev.AgentID)
 		}
@@ -395,31 +465,87 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return nil
 	})
 	rt.Bus.On(runtime.HookBeforeDispatch, func(_ context.Context, ev *runtime.HookEvent) error {
-		// Matches perception/register.ts:271: reject empty self-loops on dispatch.
+		// Match perception/register.ts:270-322: reject empty self-loops on chat: sessions only, and route into perception.Receive.
+		sk, _ := ev.Meta["sessionKey"].(string)
 		if strings.TrimSpace(ev.Prompt) == "" {
-			ev.Cancel = true
-			ev.Reason = "empty dispatch input"
+			if sk == "" || strings.Contains(sk, ":chat:") {
+				ev.Cancel = true
+				ev.Reason = "empty dispatch input"
+			}
+			return nil
+		}
+		if sk != "" && s.perception != nil {
+			parts := strings.SplitN(sk, ":", 3)
+			if len(parts) == 3 && parts[0] == "agent" && strings.HasPrefix(parts[2], "chat:") {
+				agentID := parts[1]
+				sender, _ := ev.Meta["senderId"].(string)
+				if sender == "" || sender == "unknown" || sender == "user" {
+					if strings.HasPrefix(parts[2], "chat:direct:") {
+						if peer := strings.TrimPrefix(parts[2], "chat:direct:"); peer != "" {
+							sender = peer
+						}
+					} else if meta := s.loadWorldMeta(); meta.UserID != "" {
+						sender = meta.UserID
+					}
+				}
+				if sender == "" {
+					sender = "unknown"
+				}
+				if sender == agentID {
+					ev.Cancel = true
+					return nil
+				}
+				srcID, _ := ev.Meta["messageId"].(string)
+				if srcID == "" {
+					srcID = ev.RunID
+				}
+				s.perception.Receive(agentID, perception.PendingItem{
+					ID:         srcID,
+					SessionKey: sk,
+					Sender:     sender,
+					Text:       ev.Prompt,
+					Timestamp:  ev.SimTimeMS,
+				})
+				ev.Cancel = true
+			}
 		}
 		return nil
 	})
 	rt.Bus.On(runtime.HookAgentEnd, func(_ context.Context, ev *runtime.HookEvent) error {
+		if ev.RunID != "" {
+			recPurposeMu.Lock()
+			delete(recPurposes, ev.RunID)
+			recPurposeMu.Unlock()
+		}
+		stoppedOnPurpose := ev.Cancel
+		failed := ev.Err != nil && !stoppedOnPurpose
+		sk, _ := ev.Meta["sessionKey"].(string)
+		isBrainSession := sk == "" || sk == "agent:"+ev.AgentID+":brain"
 		if s.perception != nil {
-			// Match perception/register.ts: failed/errored turns must NOT mark stimuli as read.
+			// Match perception/register.ts:472-516: end run & record outcome ONCE per run (never per model call).
 			s.perception.Ended(ev.AgentID, ev.RunID, ev.Cancel || ev.Err != nil)
+			errMsg := ""
+			if failed {
+				errMsg = ev.Err.Error()
+			}
+			s.perception.NoteRunOutcomeWithProfiles(ev.AgentID, ev.RunID, !failed, errMsg, ev.Provider, s.providerPause().Snapshot(), time.Now().UnixMilli())
 		}
 		steps, _ := ev.Meta["brainSteps"].([]perception.BrainStep)
 		thinking, _ := ev.Meta["thinking"].(string)
 		if ev.AgentID != "" {
 			// Persist or clear closing call with real toolResult rows so `acted` matches (`perception/closings.ts`).
 			if ev.RunID != "" {
-				if ev.Err == nil && (strings.TrimSpace(ev.Reply) != "" || len(steps) > 0) {
+				if !ev.Cancel && ev.Err == nil && (strings.TrimSpace(ev.Reply) != "" || len(steps) > 0) {
 					nowWall := time.Now().UnixMilli()
 					rows := make([]perception.TranscriptRow, 0, 2+len(steps)*2)
 					rows = append(rows, perception.TranscriptRow{
 						EntryID: ev.RunID + ":u", Role: "user", Content: ev.Prompt, TS: ev.SimTimeMS, RunID: ev.RunID,
 					})
 					if len(steps) > 0 {
-						blocks := make([]map[string]any, 0, len(steps))
+						blocks := make([]map[string]any, 0, len(steps)+1)
+						if strings.TrimSpace(thinking) != "" {
+							blocks = append(blocks, map[string]any{"type": "thinking", "thinking": thinking})
+						}
 						for _, stp := range steps {
 							blocks = append(blocks, map[string]any{"type": "toolCall", "id": stp.ID, "name": stp.Name, "arguments": stp.Input})
 						}
@@ -433,18 +559,25 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						}
 					}
 					if strings.TrimSpace(ev.Reply) != "" {
+						var content any = ev.Reply
+						if len(steps) == 0 && strings.TrimSpace(thinking) != "" {
+							content = []map[string]any{
+								{"type": "thinking", "thinking": thinking},
+								{"type": "text", "text": ev.Reply},
+							}
+						}
 						rows = append(rows, perception.TranscriptRow{
-							EntryID: ev.RunID + ":a", Role: "assistant", Content: ev.Reply, TS: nowWall, RunID: ev.RunID, Prov: ev.Provider, Model: ev.Model,
+							EntryID: ev.RunID + ":a", Role: "assistant", Content: content, TS: nowWall, RunID: ev.RunID, Prov: ev.Provider, Model: ev.Model,
 						})
 					}
 					s.closingsStore().Record(ev.AgentID, ev.RunID, perception.ClosingCall(ev.RunID, rows))
-				} else if ev.Err != nil {
+				} else {
 					s.closingsStore().Record(ev.AgentID, ev.RunID, nil)
 				}
 			}
 			s.world.Broadcast("status", []string{ev.AgentID}, map[string]any{"id": ev.AgentID})
 		}
-		if ev.Err == nil && strings.TrimSpace(ev.Reply) != "" {
+		if isBrainSession && ev.Err == nil && !stoppedOnPurpose {
 			ms.Reach("firstTurn")
 		}
 		if s.traces != nil {
@@ -475,10 +608,11 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 		}
 		// Match taskman/register.ts agent_end: persist closing line via taskman.KeepNote/DropNote.
-		if ev.Err == nil && ev.AgentID != "" {
+		skEnd, _ := ev.Meta["sessionKey"].(string)
+		if ev.Err == nil && ev.AgentID != "" && (skEnd == "" || strings.HasSuffix(skEnd, ":brain")) {
 			if noteText, ok := taskman.NoteFromClosingText(ev.Reply); ok && !taskman.EndedOnUnsaidSpeech(ev.Reply) {
 				var curTask taskman.ActiveTask
-				if s.store.GetAgentJSON(ev.AgentID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(ev.SimTimeMS) {
+				if s.store.GetAgentJSON(ev.AgentID, "task", &curTask) && curTask.ID != "" {
 					_ = taskman.KeepNote(s.store, ev.AgentID, curTask.ID, taskman.TurnNote{
 						RunID: ev.RunID,
 						AtMS:  ev.SimTimeMS,
@@ -489,29 +623,28 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				_ = taskman.DropNote(s.store, ev.AgentID, ev.RunID)
 			}
 		}
-		// Match perception/register.ts continue_work execution after a clean agent_end.
-		if s.cont != nil && ev.Err == nil {
-			if note, ok := s.cont.Take(ev.AgentID); ok && strings.TrimSpace(note) != "" {
-				bURL, key, mdl := s.loadLLMConfig("")
-				if bURL != "" && mdl != "" {
-					agentID := ev.AgentID
-					chatID := ev.ChatID
-					simMS := ev.SimTimeMS
-					go func() {
-						prompt := "Carry on with your work: " + note
-						if s.perception != nil {
-							s.perception.Receive(agentID, perception.PendingItem{
-								ID:         fmt.Sprintf("continue:%s:%d", agentID, time.Now().UnixNano()),
-								SessionKey: "agent:" + agentID + ":tasks",
-								Sender:     "kazusa:taskman",
-								Text:       prompt,
-								Timestamp:  simMS,
-								Idle:       true,
-							})
-						}
-						s.runCharacterTurn(chatID, agentID, fmt.Sprintf("cont-%d", time.Now().UnixNano()), prompt, bURL, key, mdl, simMS, false, false)
-					}()
-				}
+		// Match perception/register.ts:487,518-532: ALWAYS consume continue_work on agent_end,
+		// and only re-queue when the run finished cleanly (never leave stale continuation armed).
+		if s.cont != nil {
+			note, ok := s.cont.Take(ev.AgentID)
+			if ok && !failed && !stoppedOnPurpose && strings.TrimSpace(note) != "" {
+				agentID := ev.AgentID
+				simMS := ev.SimTimeMS
+				go func() {
+					prompt := "Carry on with your work: " + note
+					if s.perception != nil {
+						s.perception.Receive(agentID, perception.PendingItem{
+							ID:         fmt.Sprintf("continue:%s:%d", agentID, time.Now().UnixNano()),
+							SessionKey: "agent:" + agentID + ":tasks",
+							Sender:     "kazusa:taskman",
+							Text:       prompt,
+							Timestamp:  simMS,
+							Idle:       true,
+							Resume:     true,
+						})
+						_ = s.perception.Drain(agentID)
+					}
+				}()
 			}
 		}
 		return nil
@@ -562,16 +695,10 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		if s.clk != nil {
 			_ = s.clk.Close()
 		}
-		s.machStopMu.Lock()
-		if s.machStop != nil {
-			close(s.machStop)
-			s.machStop = nil
-		}
-		s.machStopMu.Unlock()
 		return nil
 	})
 
-	// --- Wire all 5 background services ---
+	// --- Wire all 6 background services ---
 	rt.RegisterService("kazusa-first-play", func(ctx context.Context) error {
 		if ms.Read()["firstPlay"] == "" && s.clk != nil && s.clk.HasRun() {
 			ms.Reach("firstPlay")
@@ -580,13 +707,68 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return nil
 	})
 	rt.RegisterService("kazusa-welcome", func(ctx context.Context) error {
-		if ms.Read()["welcome"] == "" {
-			ms.Reach("welcome")
+		// Match messaging/welcome.ts:20-72: send welcome messages once only when the operator
+		// has no chats yet, and reach the "welcome" milestone ONLY if actually delivered.
+		if ms.Read()["welcome"] == "" && s.store != nil && s.msgSvc != nil {
+			meta := s.loadWorldMeta()
+			var nonEmpty []string
+			for _, line := range meta.Welcome {
+				if t := strings.TrimSpace(line); t != "" {
+					nonEmpty = append(nonEmpty, t)
+				}
+			}
+			var welcomed bool
+			if len(nonEmpty) > 0 && (!s.store.GetWorldJSON("welcome_sent", &welcomed) || !welcomed) {
+				sysID := meta.SystemAgent
+				if sysID == "" {
+					sysID = s.consoleIDs().Member
+				}
+				userID := meta.UserID
+				if userID == "" {
+					userID = "user:sensei"
+				}
+				if sysID != "" && len(s.msgSvc.ListChats(userID, "")) == 0 {
+					bubbles := make([]messaging.SpeechBubble, len(nonEmpty))
+					for i, line := range nonEmpty {
+						bubbles[i] = messaging.SpeechBubble{Text: line}
+					}
+					sk := fmt.Sprintf("agent:%s:chat:direct:%s", sysID, userID)
+					roster := s.castRosterMap()
+					// Match messaging/welcome.ts:65: roster includes the console/system agent.
+					roster[sysID] = true
+					if _, err := s.msgSvc.Speak(ctx, sysID, s.actorName(sysID), messaging.SpeechParams{
+						RequestID:  "welcome",
+						SessionKey: sk,
+						Aloud:      false,
+						Messages:   bubbles,
+					}, roster, true); err == nil {
+						_ = s.store.SetWorldJSON("welcome_sent", true)
+						ms.Reach("welcome")
+					} else {
+						log.Printf("[kazusa-welcome] welcome message failed: %v", err)
+					}
+				}
+			}
 		}
 		<-ctx.Done()
 		return nil
 	})
 	rt.RegisterService("kazusa-machine", func(ctx context.Context) error {
+		// Match machine/register.ts:24-38: sample container CPU/memory/storage every 30s.
+		mw := s.machineWatch()
+		mw.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+				mw.Add(time.Now().UnixMilli(), machine.ReadMachine(s.cfg.DataDir, ""))
+			}
+		}
+	})
+	rt.RegisterService("kazusa-supervisor", func(ctx context.Context) error {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		// Match `taskman/supervisor.ts:125-130`: initial supervisor tick after 2s settle, then configured interval.
@@ -685,6 +867,15 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 								entries = append(entries, messaging.ChunkVectorEntry{Hash: it.Hash, Vector: vecs[i]})
 							}
 							if !allValid {
+								if backoff == 0 {
+									backoff = 15 * time.Second
+								} else if backoff < 10*time.Minute {
+									backoff *= 2
+									if backoff > 10*time.Minute {
+										backoff = 10 * time.Minute
+									}
+								}
+								nextEmbedAt = time.Now().Add(backoff)
 								break
 							}
 							backoff = 0
@@ -741,22 +932,24 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		return map[string]any{"time": s.currentSimMS()}, nil
 	})
 	rt.RegisterRPC("clock.setSpeed", func(_ context.Context, params map[string]any) (any, error) {
-		sp, _ := params["speed"].(float64)
+		sp, ok := params["speed"].(float64)
+		if !ok || math.IsNaN(sp) || math.IsInf(sp, 0) || sp < 0 {
+			return nil, fmt.Errorf("INVALID_ARGUMENT: speed must be a non-negative finite number")
+		}
 		if s.clk == nil {
 			return nil, fmt.Errorf("clock not initialized")
 		}
 		return s.clk.SetSpeed(sp)
 	})
-	rt.RegisterRPC("clock.advance", func(ctx context.Context, params map[string]any) (any, error) {
-		mins, _ := params["minutes"].(float64)
+	rt.RegisterRPC("clock.advance", func(_ context.Context, params map[string]any) (any, error) {
+		mins, ok := params["minutes"].(float64)
+		if !ok || math.IsNaN(mins) || math.IsInf(mins, 0) || mins <= 0 {
+			return nil, fmt.Errorf("INVALID_ARGUMENT: minutes must be a positive finite number")
+		}
 		if s.clk == nil {
 			return nil, fmt.Errorf("clock not initialized")
 		}
-		snap, err := s.clk.Advance(mins)
-		if err == nil {
-			rt.Bus.Emit(ctx, runtime.HookCronReconciled, &runtime.HookEvent{SimTimeMS: snap.SimTime})
-		}
-		return snap, err
+		return s.clk.Advance(mins)
 	})
 	describeDesires := func(cfg desires.Config, id string, rec *desires.DesireRecord, at int64) map[string]any {
 		lvls := desires.LevelsAt(cfg, rec, at)
@@ -792,12 +985,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		id, _ := params["agentId"].(string)
 		id = strings.TrimSpace(id)
 		if !isCastCharacter(id) {
-			return nil, fmt.Errorf("agentId must name a configured character")
+			return nil, fmt.Errorf("INVALID_ARGUMENT: agentId must name a configured character")
 		}
-		cfg := s.pluginDesiresConfig()
-		if s.desiresSvc != nil {
-			cfg = s.desiresSvc.Config
-		}
+		cfg := s.activeDesiresConfig()
 		var rec desires.DesireRecord
 		var ptr *desires.DesireRecord
 		if s.store.GetAgentJSON(id, "desires", &rec) {
@@ -809,12 +999,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		id, _ := params["agentId"].(string)
 		id = strings.TrimSpace(id)
 		if !isCastCharacter(id) {
-			return nil, fmt.Errorf("agentId must name a configured character")
+			return nil, fmt.Errorf("INVALID_ARGUMENT: agentId must name a configured character")
 		}
-		cfg := s.pluginDesiresConfig()
-		if s.desiresSvc != nil {
-			cfg = s.desiresSvc.Config
-		}
+		cfg := s.activeDesiresConfig()
 		validDesire := make(map[string]bool, len(cfg.Catalog))
 		for _, d := range cfg.Catalog {
 			validDesire[d.Name] = true
@@ -830,14 +1017,14 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		for k, v := range anchored.Drain {
 			nextDrain[k] = v
 		}
-		if rawDrainVal, hasDrain := params["drain"]; hasDrain && rawDrainVal != nil {
+		if rawDrainVal, hasDrain := params["drain"]; hasDrain {
 			rawDrain, ok := rawDrainVal.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("drain must be an object")
+				return nil, fmt.Errorf("INVALID_ARGUMENT: drain must be an object")
 			}
 			for name, rawVal := range rawDrain {
 				if !validDesire[name] {
-					return nil, fmt.Errorf("unknown desire %q", name)
+					return nil, fmt.Errorf("INVALID_ARGUMENT: unknown desire %q", name)
 				}
 				if rawVal == nil {
 					delete(nextDrain, name)
@@ -845,7 +1032,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				}
 				rate, ok := rawVal.(float64)
 				if !ok || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
-					return nil, fmt.Errorf("invalid drain rate for %q", name)
+					return nil, fmt.Errorf("INVALID_ARGUMENT: invalid drain rate for %q", name)
 				}
 				nextDrain[name] = rate
 			}
@@ -854,32 +1041,32 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 		for k, v := range anchored.Levels {
 			nextLevels[k] = v
 		}
-		if rawLevelsVal, hasLevels := params["levels"]; hasLevels && rawLevelsVal != nil {
+		if rawLevelsVal, hasLevels := params["levels"]; hasLevels {
 			rawLevels, ok := rawLevelsVal.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("levels must be an object")
+				return nil, fmt.Errorf("INVALID_ARGUMENT: levels must be an object")
 			}
 			for name, rawVal := range rawLevels {
 				if !validDesire[name] {
-					return nil, fmt.Errorf("unknown desire %q", name)
+					return nil, fmt.Errorf("INVALID_ARGUMENT: unknown desire %q", name)
 				}
 				if rawVal == nil {
-					return nil, fmt.Errorf("invalid level for %q: null is not allowed", name)
+					return nil, fmt.Errorf("INVALID_ARGUMENT: invalid level for %q: null is not allowed", name)
 				}
 				switch v := rawVal.(type) {
 				case float64:
 					if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
-						return nil, fmt.Errorf("invalid level for %q: must be 0..100", name)
+						return nil, fmt.Errorf("INVALID_ARGUMENT: invalid level for %q: must be 0..100", name)
 					}
 					nextLevels[name] = v
 				case string:
 					lvl, ok := desires.LevelOf(cfg, v)
 					if !ok {
-						return nil, fmt.Errorf("invalid state %q for %q", v, name)
+						return nil, fmt.Errorf("INVALID_ARGUMENT: invalid state %q for %q", v, name)
 					}
 					nextLevels[name] = lvl
 				default:
-					return nil, fmt.Errorf("invalid level type for %q", name)
+					return nil, fmt.Errorf("INVALID_ARGUMENT: invalid level type for %q", name)
 				}
 			}
 		}
@@ -889,11 +1076,8 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			Effects:  anchored.Effects,
 			Drain:    nextDrain,
 		}
-		if err := s.store.SetAgentJSON(id, "desires", rec); err != nil {
+		if err := s.writeDesireRecord(id, rec); err != nil {
 			return nil, err
-		}
-		if s.world != nil {
-			s.world.Broadcast("desires", []string{id}, map[string]any{"characterId": id, "record": rec})
 		}
 		return describeDesires(cfg, id, &rec, nowMS), nil
 	})
@@ -935,8 +1119,10 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 	})
 
 	// --- Wire all 21 original Kazusa plugin tools ---
+	activeDesCfg := s.activeDesiresConfig()
 	runtime.RegisterAllPluginTools(rt.Tools(), runtime.ToolDeps{
-		ChangeState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
+		DesiresConfig: &activeDesCfg,
+		ChangeState:   func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
 			// Match stats/register.ts:559-592: only allow character's own catalog states (e.g. outfits), never desires.
 			name, _ := args["name"].(string)
 			name = strings.TrimSpace(name)
@@ -960,10 +1146,24 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				return "", fmt.Errorf("unknown state %q (changeable states: %s)", name, strings.Join(allowedNames, ", "))
 			}
 			val := args["value"]
+			s.statsMu.Lock()
 			var rec stats.FullRecord
 			_ = s.store.GetAgentJSON(tc.AgentID, "stats", &rec)
+			var ep *stats.StatEntry
+			if e, found := stats.EntryOf(&rec, stats.StatTarget{Name: name}); found {
+				ep = &e
+			}
+			cur := stats.StatValue(*targetDef, ep)
+			if _, ok := stats.StatMoved(*targetDef, cur, val); !ok {
+				s.statsMu.Unlock()
+				if targetDef.Kind == "number" && len(targetDef.Bands) > 0 {
+					return "", fmt.Errorf(`%s moves a step at a time: give "up" or "down".`, name)
+				}
+				return "", fmt.Errorf("invalid value %v for %s", val, name)
+			}
 			applied := stats.OwnChanges(cat, &rec, map[string]any{name: val})
 			if len(applied) == 0 {
+				s.statsMu.Unlock()
 				return fmt.Sprintf("state %s unchanged", name), nil
 			}
 			for _, ch := range applied {
@@ -971,11 +1171,13 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					Value: ch.Value, At: tc.SimTimeMS, By: "character",
 				})
 			}
-			if err := s.store.SetAgentJSON(tc.AgentID, "stats", rec); err != nil {
+			err := s.store.SetAgentJSON(tc.AgentID, "stats", rec)
+			s.statsMu.Unlock()
+			if err != nil {
 				return "", err
 			}
 			s.world.Broadcast("stats", []string{tc.AgentID}, map[string]any{"characterId": tc.AgentID, "record": rec})
-			return fmt.Sprintf("state %s updated to %v", name, applied[0].Value), nil
+			return fmt.Sprintf("state %s updated to %s", name, stats.StatStanding(*targetDef, applied[0].Value)), nil
 		},
 		CharacterVoice: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
 			// Match kazusa-ref `voices/register.ts:1205-1272` (`character_voice` tool: show/search/pick/describe/style/remove).
@@ -1013,6 +1215,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			case "", "show":
 				// fall through to show profile
 			case "search":
+				if provider != voices.ElevenLabsID {
+					return "", fmt.Errorf("Voice library search requires ElevenLabs as the active voice model.")
+				}
 				key, _, _, ok := s.store.GetProviderKey(voices.ElevenLabsID)
 				if !ok || strings.TrimSpace(key) == "" {
 					key = strings.TrimSpace(os.Getenv("ELEVENLABS_API_KEY"))
@@ -1075,7 +1280,30 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 					return "", err
 				}
 			case "remove":
-				if err := voices.RemoveVoice(ws, keptForModel(), true); err != nil {
+				cloneCap := false
+				switch provider {
+				case "speechcpp", "speech-cpp":
+					cloneCap = true
+					vBase, vKey := s.voiceProviderConfig("speechcpp")
+					if vBase != "" {
+						if cats, held, rerr := voices.ReadSpeechCpp(ctx, vBase, vKey, nil); rerr == nil {
+							for _, m := range cats {
+								if m.Name == modelName {
+									cloneCap = m.Clone
+									if held != nil && held.Name == m.Name {
+										cloneCap = held.Clone
+									}
+									break
+								}
+							}
+						}
+					}
+				case voices.OpenRPID:
+					cloneCap = true
+				case voices.ElevenLabsID, "openai", "google":
+					cloneCap = false
+				}
+				if err := voices.RemoveVoice(ws, keptForModel(), cloneCap); err != nil {
 					return "", err
 				}
 			default:
@@ -1240,8 +1468,8 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			return "No more runs without the user. Tell them where things stand and that they can say continue.", nil
 		},
 		DelayTask: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			// Match taskman/register.ts: block while clock is paused until running or ctx cancelled.
-			if s.clk != nil && s.clk.Now().Speed <= 0 {
+			// Match taskman/register.ts: block while clock is paused until running (exempt system agent).
+			if s.clk != nil && s.clk.Now().Speed <= 0 && !s.isConsoleAgentID(tc.AgentID) {
 				if err := clock.UntilRunning(ctx, s.clk, 0); err != nil {
 					return "", err
 				}
@@ -1284,7 +1512,9 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 						})
 						if mv.Record != nil {
 							recCopy := *mv.Record
+							rep := taskman.TaskCommitReport{Note: mv.Note, Payload: mv.Payload}
 							commits = append(commits, taskman.PreparedTaskCommit{
+								Report: rep,
 								Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
 									_ = s.store.SetAgentJSON(tc.AgentID, "location", recCopy)
 									if recCopy.Trip != nil {
@@ -1293,7 +1523,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 									} else {
 										s.scheduleTripArrival(tc.AgentID, nil)
 									}
-									return nil, nil
+									return &rep, nil
 								},
 							})
 						}
@@ -1315,6 +1545,16 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			payload["seq"] = journalSeq(res.SimTime, "task.delayed", []string{tc.AgentID}, payload)
 			s.world.Broadcast("task.delayed", []string{tc.AgentID}, payload)
+			s.world.Broadcast("journal", []string{tc.AgentID}, map[string]any{
+				"event": map[string]any{
+					"id":      core.JournalKey(core.JournalIdentity{SimTime: float64(res.SimTime), Kind: "task.delayed", Actors: []string{tc.AgentID}, Payload: payload}),
+					"seq":     payload["seq"],
+					"simTime": res.SimTime,
+					"kind":    "task.delayed",
+					"actors":  []string{tc.AgentID},
+					"payload": payload,
+				},
+			})
 			s.world.Broadcast("status", []string{tc.AgentID}, map[string]any{"id": tc.AgentID, "task": active})
 			return res.Message, nil
 		},
@@ -1352,16 +1592,17 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			if err != nil {
 				return "", err
 			}
-			// Match repo-search/register.ts: compact `file:line: text` output with truncation summary.
+			// Match repo-search/register.ts:89-99: header count + compact `file:line: text` + truncation hint.
 			if len(res.Matches) == 0 {
-				return "No matches.", nil
+				return fmt.Sprintf("0 matching lines in %d files searched.", res.Files), nil
 			}
-			lines := make([]string, 0, len(res.Matches)+1)
+			lines := make([]string, 0, len(res.Matches)+2)
+			lines = append(lines, fmt.Sprintf("%d matching lines in %d files searched.", res.Total, res.Files))
 			for _, m := range res.Matches {
 				lines = append(lines, fmt.Sprintf("%s:%d: %s", m.File, m.Line, m.Text))
 			}
 			if res.Total > len(res.Matches) {
-				lines = append(lines, fmt.Sprintf("…and %d more", res.Total-len(res.Matches)))
+				lines = append(lines, fmt.Sprintf("…and %d more; narrow with path or glob.", res.Total-len(res.Matches)))
 			}
 			return strings.Join(lines, "\n"), nil
 		},
@@ -1432,43 +1673,27 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			wsDirs := s.allWorkspaceDirs()
 			for _, remID := range out.Remove {
-				if _, remChanged, rerr := location.RemovePlacePages(s.wikiDir, wsDirs, remID, "", s.wikiDir, nil); rerr == nil {
+				if _, remChanged, rerr := location.RemovePlacePages(s.wikiDir, wsDirs, remID, "", s.wikiDir, nil); rerr != nil {
+					fmt.Fprintf(os.Stderr, "[location] MapRemovePlace RemovePlacePages failed for %s: %v\n", remID, rerr)
+					out.Skipped = append(out.Skipped, remID)
+				} else {
 					out.Changed = append(out.Changed, remChanged...)
 				}
+			}
+			if out.Changed == nil {
+				out.Changed = []string{}
 			}
 			s.invalidateFullMap()
 			invalidatePlacesCache()
 			s.invalidateFullMemoryIndex()
 			// Relocate any characters & update trips off removed places (`location/register.ts:1132-1232`).
-			afterMap := s.ensureFullMap()
+			afterWorld, _ := location.LoadWorld(s.wikiDir, nil)
 			relocated := []map[string]any{}
-			if beforeMap != nil && afterMap != nil && s.store != nil {
-				simMS := s.currentSimMS()
-				chars, _ := s.store.ListCharacters()
-				for _, c := range chars {
-					var locRec location.LocationRecord
-					if !s.store.GetAgentJSON(c.ID, "location", &locRec) || (locRec.PlaceID == "" && locRec.Trip == nil) {
-						continue
-					}
-					next := location.ComputeRelocation(locRec, simMS, beforeMap, afterMap, nil, "")
-					if next == nil {
-						continue
-					}
-					if next.Kind == "updated" && next.Record != nil {
-						_ = s.store.SetAgentJSON(c.ID, "location", *next.Record)
-					} else if next.Kind == "moved" && next.PlaceID != "" {
-						from := locRec.PlaceID
-						_ = s.store.MoveCharacter(c.ID, next.PlaceID)
-						_ = s.store.SetAgentJSON(c.ID, "location", location.LocationRecord{PlaceID: next.PlaceID, Since: simMS})
-						if s.msgSvc != nil && from != "" {
-							s.msgSvc.LeavePlace(c.ID, from, "", simMS)
-						}
-						if s.world != nil {
-							s.world.Broadcast("move", []string{c.ID}, map[string]any{"location": next.PlaceID})
-						}
-						relocated = append(relocated, map[string]any{"id": c.ID, "from": from, "to": next.PlaceID})
-					}
-				}
+			if wf != nil && afterWorld != nil {
+				relocated = s.relocateCharactersForWorldChange(location.WorldChange{
+					Before: wf,
+					After:  afterWorld,
+				})
 			}
 			if s.world != nil {
 				s.world.Broadcast("places", nil, nil)
@@ -1483,9 +1708,19 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				from, _ = args["id"].(string)
 			}
 			if strings.TrimSpace(to) != "" {
+				var cancelRename func()
+				if s.sharedWorld != nil {
+					cancelRename = s.sharedWorld.ExpectRename(from, to)
+				}
 				changed, err := location.RenamePlacePages(s.wikiDir, s.allWorkspaceDirs(), from, to, s.wikiDir)
 				if err != nil {
+					if cancelRename != nil {
+						cancelRename()
+					}
 					return "", err
+				}
+				if s.msgSvc != nil {
+					s.msgSvc.RenamePlace(from, to)
 				}
 				// Update character locations and in-flight trips pointing at `from` -> `to`.
 				if s.store != nil {
@@ -1557,12 +1792,20 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			from, _ := args["from"].(string)
 			to, _ := args["to"].(string)
 			if fm := s.ensureFullMap(); fm != nil && from != "" && to != "" {
-				route, rerr := fm.RouteBetweenFull(from, to)
+				fromID := from
+				if res, ok := fm.ResolvePlaceFull(from); ok {
+					fromID = res.ID
+				}
+				toID := to
+				if res, ok := fm.ResolvePlaceFull(to); ok {
+					toID = res.ID
+				}
+				route, rerr := fm.RouteBetweenFull(fromID, toID)
 				if rerr != nil {
-					b, _ := json.Marshal(map[string]any{"from": from, "to": to, "reachable": false, "error": rerr.Error()})
+					b, _ := json.Marshal(map[string]any{"from": fromID, "to": toID, "reachable": false, "error": rerr.Error()})
 					return string(b), nil
 				}
-				b, _ := json.Marshal(map[string]any{"from": from, "to": to, "reachable": true, "route": route, "summary": location.DescribeTravelRoute(route)})
+				b, _ := json.Marshal(map[string]any{"from": fromID, "to": toID, "reachable": true, "route": route, "summary": location.DescribeTravelRoute(route)})
 				return string(b), nil
 			}
 			if s.worldMap == nil {
@@ -1613,60 +1856,7 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			return string(b), nil
 		},
 		RefreshSkills: func(_ context.Context, _ runtime.ToolContext, _ map[string]any) (string, error) {
-			core.ClearSkillCaches()
-			var extra []string
-			if s.wikiDir != "" {
-				ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")
-				if fi, err := os.Stat(ws); err == nil && fi.IsDir() {
-					extra = append(extra, ws)
-				}
-			}
-			chars, _ := s.store.ListCharacters()
-			agentIDs := make([]string, 0, len(chars))
-			for _, c := range chars {
-				agentIDs = append(agentIDs, c.ID)
-			}
-			found := skills.CharacterSkills(extra, agentIDs, skills.EngineSkills(), s.safeWorkspaceDir)
-			sharedNames := []string{}
-			ownNames := map[string][]string{}
-			allNames := make([]string, 0, len(found))
-			var prevRevs map[string]string
-			_ = s.store.GetWorldJSON("skills_revisions", &prevRevs)
-			if prevRevs == nil {
-				prevRevs = map[string]string{}
-			}
-			nextRevs := make(map[string]string, len(found))
-			changedNames := []string{}
-			wr := s.worldRootDir()
-			for name, copies := range found {
-				allNames = append(allNames, name)
-				for _, cp := range copies {
-					if cp.Owner == "world" {
-						sharedNames = append(sharedNames, name)
-					} else {
-						ownNames[cp.Owner] = append(ownNames[cp.Owner], name)
-					}
-				}
-				rev := skills.SkillRevision(name, copies, wr)
-				nextRevs[name] = rev
-				if prevRevs[name] != rev {
-					changedNames = append(changedNames, name)
-				}
-			}
-			goneNames := []string{}
-			for oldName := range prevRevs {
-				if _, still := nextRevs[oldName]; !still {
-					goneNames = append(goneNames, oldName)
-				}
-			}
-			_ = s.store.SetWorldJSON("skills_revisions", nextRevs)
-			sort.Strings(allNames)
-			sort.Strings(sharedNames)
-			sort.Strings(changedNames)
-			sort.Strings(goneNames)
-			b, _ := json.Marshal(map[string]any{
-				"shared": sharedNames, "own": ownNames, "changed": changedNames, "gone": goneNames, "skills": allNames,
-			})
+			b, _ := json.Marshal(s.syncCharacterSkills())
 			return string(b), nil
 		},
 		SetState: func(_ context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
@@ -1676,43 +1866,52 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				return "", fmt.Errorf("stat name is required")
 			}
 			targetID, _ := args["characterId"].(string)
-			if strings.TrimSpace(targetID) == "" {
-				targetID = tc.AgentID
-			}
+			targetID = strings.TrimSpace(targetID)
 			toward, _ := args["toward"].(string)
-			val := args["value"]
-			var rec stats.FullRecord
-			_ = s.store.GetAgentJSON(targetID, "stats", &rec)
-			var ep *stats.StatEntry
-			if val != nil {
-				ep = &stats.StatEntry{Value: val, At: tc.SimTimeMS, By: "system"}
+			toward = strings.TrimSpace(toward)
+			if targetID == "" && toward == "" {
+				targetID = stats.WorldKey
+			} else if targetID == "" {
+				return "", fmt.Errorf("%s needs who it is on.", name)
 			}
-			updated := stats.WithEntry(&rec, stats.StatTarget{Name: name, Toward: toward}, ep)
-			if err := s.store.SetAgentJSON(targetID, "stats", updated); err != nil {
+			rec, err := s.setStatValueRec(targetID, name, toward, args["value"], "system")
+			if err != nil {
 				return "", err
 			}
-			s.world.Broadcast("stats", []string{targetID}, map[string]any{"characterId": targetID, "record": updated})
-			return fmt.Sprintf("stat %s set for %s", name, targetID), nil
+			b, _ := json.Marshal(rec)
+			return string(b), nil
 		},
 		StartTask: func(ctx context.Context, tc runtime.ToolContext, args map[string]any) (string, error) {
-			if s.clk != nil && s.clk.Now().Speed <= 0 {
+			if s.clk != nil && s.clk.Now().Speed <= 0 && !s.isConsoleAgentID(tc.AgentID) {
 				if err := clock.UntilRunning(ctx, s.clk, 0); err != nil {
 					return "", err
 				}
 			}
 			rawKind, _ := args["type"].(string)
-			if strings.TrimSpace(rawKind) == "" {
+			rawKindTrim := strings.TrimSpace(rawKind)
+			if rawKindTrim == "" {
 				return "", fmt.Errorf("missing required parameter \"type\"")
 			}
-			cat := normalizeTaskCategory(rawKind)
+			allowedCats := s.worldActivityCategories()
+			validCat := false
+			for _, ac := range allowedCats {
+				if ac == rawKindTrim {
+					validCat = true
+					break
+				}
+			}
+			if !validCat {
+				return "", fmt.Errorf("invalid task type %q (expected one of: %s)", rawKindTrim, strings.Join(allowedCats, ", "))
+			}
+			cat := taskman.TaskCategory(rawKindTrim)
 			desc, _ := args["description"].(string)
 			if strings.TrimSpace(desc) == "" {
 				return "", fmt.Errorf("missing required parameter \"description\"")
 			}
-			mins := 20.0
-			if mv, ok := args["duration"].(float64); ok && mv >= 1 {
+			var mins float64
+			if mv, ok := args["duration"].(float64); ok {
 				mins = mv
-			} else if mv, ok := args["minutes"].(float64); ok && mv >= 1 {
+			} else if mv, ok := args["minutes"].(float64); ok {
 				mins = mv
 			}
 			prevSum, _ := args["summary"].(string)
@@ -1727,62 +1926,95 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				Extra:       args,
 			}, s.taskExecContext(tc.AgentID, tc.SimTimeMS, func(tr taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error) {
 				var commits []taskman.PreparedTaskCommit
-				// Extension 1: Location (`location.PlanStart` + `LeavePlace` + `checkEncounters` + SSE broadcast).
-				if where, _ := args["where"].(string); strings.TrimSpace(where) != "" {
-					if fm := s.ensureFullMap(); fm != nil {
-						var locRec location.LocationRecord
-						var locPtr *location.LocationRecord
-						oldPlace := ""
-						if s.store.GetAgentJSON(tc.AgentID, "location", &locRec) && locRec.PlaceID != "" {
-							locPtr = &locRec
-							if pos := location.PositionAt(locRec, tr.AtMS); pos.Kind == "at" {
-								oldPlace = pos.PlaceID
-							}
+				// Extension 1: Location (`location.placeMeant` + `location.PlanStart` + `rememberVisitedPlace` + `recordFamiliarityUse`).
+				if fm := s.ensureFullMap(); fm != nil && len(fm.Places) > 0 {
+					where, _ := args["where"].(string)
+					if strings.TrimSpace(where) == "" {
+						return nil, fmt.Errorf("`where` names where this activity happens.")
+					}
+					var locRec location.LocationRecord
+					var locPtr *location.LocationRecord
+					oldPlace := ""
+					locCfg := s.pluginLocationConfig()
+					isTravel := false
+					for _, tcName := range locCfg.TravelCategories {
+						if tcName == string(cat) {
+							isTravel = true
+							break
 						}
-						mv, err := location.PlanStart(fm, locPtr, tr.AtMS, location.ActiveTaskInput{
-							ID: tr.Task.ID, Type: string(tr.Task.Type), Description: tr.Task.Description, EndAtMS: tr.Task.EndAtMS(),
-						}, where, cat == taskman.CatTraveling)
-						if err != nil {
-							return nil, err
+					}
+					resolvedWhere, err := s.placeMeant(fm, tc.AgentID, where, tr.AtMS, isTravel)
+					if err != nil {
+						return nil, err
+					}
+					if s.store.GetAgentJSON(tc.AgentID, "location", &locRec) && (locRec.PlaceID != "" || locRec.Trip != nil) {
+						locPtr = &locRec
+						if pos := location.PositionAt(locRec, tr.AtMS); pos.Kind == "at" {
+							oldPlace = pos.PlaceID
 						}
-						rep := taskman.TaskCommitReport{Note: mv.Note}
-						if mv.Record != nil && mv.Record.Trip != nil && cat == taskman.CatTraveling && mv.Record.Trip.ArriveAt > tr.AtMS {
-							rep.EndAtMS = mv.Record.Trip.ArriveAt
-						}
-						commits = append(commits, taskman.PreparedTaskCommit{
-							Report: rep,
-							Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
-								if mv.Record != nil {
-									if mv.Record.Trip != nil {
-										_ = s.store.SetAgentJSON(tc.AgentID, "location", *mv.Record)
+					} else if c, ok := s.store.GetCharacter(tc.AgentID); ok && c.Location != "" {
+						locRec = location.LocationRecord{PlaceID: c.Location, Since: tr.AtMS}
+						locPtr = &locRec
+						oldPlace = c.Location
+					}
+					mv, err := location.PlanStart(fm, locPtr, tr.AtMS, location.ActiveTaskInput{
+						ID: tr.Task.ID, Type: string(tr.Task.Type), Description: tr.Task.Description, EndAtMS: tr.Task.EndAtMS(),
+					}, resolvedWhere, isTravel)
+					if err != nil {
+						return nil, err
+					}
+					rep := taskman.TaskCommitReport{Note: mv.Note, Payload: mv.Payload}
+					if mv.Record != nil && mv.Record.Trip != nil && isTravel && mv.Record.Trip.ArriveAt > tr.AtMS {
+						rep.EndAtMS = mv.Record.Trip.ArriveAt
+					}
+					commits = append(commits, taskman.PreparedTaskCommit{
+						Report: rep,
+						Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+							if mv.Record != nil {
+								if mv.Record.Trip != nil {
+									_ = s.store.SetAgentJSON(tc.AgentID, "location", *mv.Record)
+									if mv.Record.Trip.Purpose != nil {
 										arrAt := mv.Record.Trip.ArriveAt
 										s.scheduleTripArrival(tc.AgentID, &arrAt)
-										s.onLocationMoved(tc.AgentID, *mv.Record, oldPlace, tr.AtMS)
-										s.world.Broadcast("travel", []string{tc.AgentID}, map[string]any{
-											"from": oldPlace, "to": mv.Record.Trip.To, "arriveAt": mv.Record.Trip.ArriveAt,
-										})
-									} else if mv.Record.PlaceID != "" {
-										savedRec := *mv.Record
-										// Match location/register.ts:1032-1036: preserve Noticed when staying at the same place.
-										if oldPlace != "" && oldPlace == savedRec.PlaceID && len(locRec.Noticed) > 0 {
-											savedRec.Noticed = append([]string(nil), locRec.Noticed...)
-										}
-										_ = s.store.SetAgentJSON(tc.AgentID, "location", savedRec)
-										s.scheduleTripArrival(tc.AgentID, nil)
-										_ = s.store.MoveCharacter(tc.AgentID, savedRec.PlaceID)
-										if oldPlace != savedRec.PlaceID {
-											s.onLocationMoved(tc.AgentID, savedRec, oldPlace, tr.AtMS)
-											s.world.Broadcast("move", []string{tc.AgentID}, map[string]any{"location": savedRec.PlaceID})
-										}
+									}
+									if oldPlace != "" {
+										s.rememberVisitedPlace(tc.AgentID, oldPlace, tr.AtMS)
+									}
+									s.onLocationMoved(tc.AgentID, *mv.Record, oldPlace, tr.AtMS)
+									s.world.Broadcast("travel", []string{tc.AgentID}, map[string]any{
+										"from": oldPlace, "to": mv.Record.Trip.To, "arriveAt": mv.Record.Trip.ArriveAt,
+									})
+								} else if mv.Record.PlaceID != "" {
+									savedRec := *mv.Record
+									// Match location/register.ts:1032-1036: preserve Noticed when staying at the same place.
+									if oldPlace != "" && oldPlace == savedRec.PlaceID && len(locRec.Noticed) > 0 {
+										savedRec.Noticed = append([]string(nil), locRec.Noticed...)
+									}
+									_ = s.store.SetAgentJSON(tc.AgentID, "location", savedRec)
+									s.scheduleTripArrival(tc.AgentID, nil)
+									_ = s.store.MoveCharacter(tc.AgentID, savedRec.PlaceID)
+									if oldPlace != "" {
+										s.rememberVisitedPlace(tc.AgentID, oldPlace, tr.AtMS)
+									}
+									if oldPlace != savedRec.PlaceID {
+										s.onLocationMoved(tc.AgentID, savedRec, oldPlace, tr.AtMS)
+										s.world.Broadcast("move", []string{tc.AgentID}, map[string]any{"location": savedRec.PlaceID})
 									}
 								}
-								return &rep, nil
-							},
-						})
-					}
+								if target, ok := mv.Payload["where"].(string); ok && target != "" && mv.Payload["unknown"] == nil {
+									s.recordFamiliarityUse(tc.AgentID, []string{target}, tr.AtMS)
+								}
+							}
+							return &rep, nil
+						},
+					})
 				}
 				// Extension 2: Desires (`ParseAfterwards` validation in prepare + `AnchorAt`/`StartEffects` commit).
-				desireTargets, err := desires.ParseAfterwards(s.pluginDesiresConfig(), args["afterwards"])
+				dCfg := s.pluginDesiresConfig()
+				if s.desiresSvc != nil {
+					dCfg = s.desiresSvc.Config
+				}
+				desireTargets, err := desires.ParseAfterwards(dCfg, args["afterwards"])
 				if err != nil {
 					return nil, err
 				}
@@ -1796,10 +2028,12 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 				if chRaw, ok := args["changes"].(map[string]any); ok && len(chRaw) > 0 {
 					commits = append(commits, taskman.PreparedTaskCommit{
 						Commit: func(_ taskman.TaskLease) (*taskman.TaskCommitReport, error) {
+							s.statsMu.Lock()
 							var stRec stats.FullRecord
 							_ = s.store.GetAgentJSON(tc.AgentID, "stats", &stRec)
 							applied := stats.OwnChanges(s.statsCatalogFor(tc.AgentID), &stRec, chRaw)
 							if len(applied) == 0 {
+								s.statsMu.Unlock()
 								return nil, nil
 							}
 							for _, ch := range applied {
@@ -1807,9 +2041,23 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 									Value: ch.Value, At: tr.AtMS, By: "character",
 								})
 							}
-							_ = s.store.SetAgentJSON(tc.AgentID, "stats", stRec)
+							err := s.store.SetAgentJSON(tc.AgentID, "stats", stRec)
+							s.statsMu.Unlock()
+							if err != nil {
+								return nil, err
+							}
 							s.world.Broadcast("stats", []string{tc.AgentID}, map[string]any{"characterId": tc.AgentID, "record": stRec})
-							return nil, nil
+							notes := make([]string, 0, len(applied))
+							statesMap := make(map[string]any, len(applied))
+							for _, ch := range applied {
+								stWord := stats.StatStanding(ch.Stat, ch.Value)
+								notes = append(notes, fmt.Sprintf("%s: %s", ch.Stat.Name, stWord))
+								statesMap[ch.Stat.Name] = stWord
+							}
+							return &taskman.TaskCommitReport{
+								Note:    strings.Join(notes, ", ") + ".",
+								Payload: map[string]any{"states": statesMap},
+							}, nil
 						},
 					})
 				}
@@ -1829,6 +2077,16 @@ func (s *Server) initRuntime(mux *http.ServeMux) {
 			}
 			payload["seq"] = journalSeq(res.SimTime, "task.started", []string{tc.AgentID}, payload)
 			s.world.Broadcast("task.started", []string{tc.AgentID}, payload)
+			s.world.Broadcast("journal", []string{tc.AgentID}, map[string]any{
+				"event": map[string]any{
+					"id":      core.JournalKey(core.JournalIdentity{SimTime: float64(res.SimTime), Kind: "task.started", Actors: []string{tc.AgentID}, Payload: payload}),
+					"seq":     payload["seq"],
+					"simTime": res.SimTime,
+					"kind":    "task.started",
+					"actors":  []string{tc.AgentID},
+					"payload": payload,
+				},
+			})
 			s.world.Broadcast("status", []string{tc.AgentID}, map[string]any{"id": tc.AgentID, "task": active})
 			return res.Message, nil
 		},
@@ -2035,23 +2293,17 @@ func (s *Server) applyTaskDesireTargets(agentID, taskID string, endAtMS, simMS i
 	if s.store == nil || agentID == "" {
 		return
 	}
-	cfg := s.pluginDesiresConfig()
+	cfg := s.activeDesiresConfig()
 	var existing desires.DesireRecord
 	var ptr *desires.DesireRecord
-	if s.store.GetAgentJSON(agentID, "desires", &existing) && existing.AnchorAt > 0 {
+	if s.store.GetAgentJSON(agentID, "desires", &existing) {
 		ptr = &existing
 	}
 	anchored := desires.AnchorAt(cfg, ptr, simMS)
 	updated := desires.StartEffects(cfg, anchored, desires.TaskRef{
 		ID: taskID, Until: endAtMS,
 	}, targets)
-	_ = s.store.SetAgentJSON(agentID, "desires", updated)
-	if s.world != nil {
-		s.world.Broadcast("desires", []string{agentID}, map[string]any{
-			"characterId": agentID,
-			"record":      updated,
-		})
-	}
+	_ = s.writeDesireRecord(agentID, updated)
 }
 
 func (s *Server) taskExecContext(agentID string, simMS int64, prepare func(taskman.TaskTransition) ([]taskman.PreparedTaskCommit, error)) taskman.ToolExecContext {

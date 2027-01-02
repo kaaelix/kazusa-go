@@ -48,7 +48,13 @@ func DeadlineContext(parent context.Context, d time.Duration) *Deadline {
 		dl.timedOut.Store(true)
 		cancel(context.DeadlineExceeded)
 	})
-	dl.stop = timer.Stop
+	stopParent := context.AfterFunc(parent, func() {
+		timer.Stop()
+	})
+	dl.stop = func() bool {
+		stopParent()
+		return timer.Stop()
+	}
 	return dl
 }
 

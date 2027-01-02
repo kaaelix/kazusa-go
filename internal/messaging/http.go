@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const ObservedPageSize = 50
@@ -116,18 +117,20 @@ func ObservedPage(listed []ObservedConversation, before string, limit int) Obser
 	}
 	start := 0
 	if before != "" {
-		if seqStr, id, ok := strings.Cut(before, ":"); ok {
-			seq, _ := strconv.ParseInt(seqStr, 10, 64)
-			start = len(listed)
-			for i, item := range listed {
-				var at int64
-				if item.Latest != nil {
-					at = item.Latest.Sequence
-				}
-				if at < seq || (at == seq && item.Chat.ID > id) {
-					start = i
-					break
-				}
+		seqStr, id, ok := strings.Cut(before, ":")
+		seq, perr := strconv.ParseInt(seqStr, 10, 64)
+		if !ok || perr != nil || seq < 0 {
+			return ObservedChatsResponse{Chats: []ObservedChatView{}, HasMore: false}
+		}
+		start = len(listed)
+		for i, item := range listed {
+			var at int64
+			if item.Latest != nil {
+				at = item.Latest.Sequence
+			}
+			if at < seq || (at == seq && item.Chat.ID > id) {
+				start = i
+				break
 			}
 		}
 	}
@@ -239,6 +242,13 @@ type HTTPOptions struct {
 	Player        func(ViewerContext) any
 }
 
+func nonNilTyping(in []TypingEvent) []TypingEvent {
+	if in == nil {
+		return []TypingEvent{}
+	}
+	return in
+}
+
 // WithGone fills Gone[memberId] = LastName(memberId) for any non-outsider member missing from roster.
 func (m *Service) WithGone(members []string, active map[string]bool) map[string]string {
 	if active == nil {
@@ -268,22 +278,29 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 		opt = opts[0]
 	}
 	refuseConsole := func(v ViewerContext, members []string, sessionKey string) error {
-		if v.Role == "owner" || opt.ConsoleMember == nil {
+		if v.Role == "owner" {
 			return nil
 		}
-		cm := opt.ConsoleMember()
-		if cm == "" {
-			return nil
+		cm := ""
+		if opt.ConsoleMember != nil {
+			cm = opt.ConsoleMember()
 		}
 		for _, id := range members {
-			if id == cm || isUser(id) {
+			if (cm != "" && id == cm) || isUser(id) {
 				return fmt.Errorf("Only the world's owner talks with the system agent.")
 			}
 		}
 		if sessionKey != "" {
 			if p, err := ParseChatSession(sessionKey); err == nil {
-				if p.PeerOrGroupID == cm || isUser(p.PeerOrGroupID) {
+				if (cm != "" && p.PeerOrGroupID == cm) || isUser(p.PeerOrGroupID) {
 					return fmt.Errorf("Only the world's owner talks with the system agent.")
+				}
+			}
+			if cid, err := CanonicalConversationID(v.ActorID, sessionKey); err == nil {
+				for _, id := range m.MembersOf(cid) {
+					if (cm != "" && id == cm) || isUser(id) {
+						return fmt.Errorf("Only the world's owner talks with the system agent.")
+					}
 				}
 			}
 		}
@@ -291,11 +308,27 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 	}
 	mux.HandleFunc("GET /kazusa/chats", func(w http.ResponseWriter, r *http.Request) {
 		v := viewerOf(r)
+		op := map[string]string{"id": v.PersonID, "name": v.Name}
+		if opt.Operator != nil {
+			if o := opt.Operator(v); o != nil {
+				op = o
+			}
+		}
+		if op["id"] == "" {
+			op["id"] = "owner"
+		}
+		if op["name"] == "" {
+			op["name"] = "Owner"
+		}
 		if v.ActorID == "" && v.Role == "visitor" {
-			writeJSON(w, 200, map[string]any{"chats": []ClientChatView{}})
+			writeJSON(w, 200, map[string]any{"operator": op, "player": nil, "chats": []ClientChatView{}})
 			return
 		}
-		q := r.URL.Query().Get("query")
+		q := strings.TrimSpace(r.URL.Query().Get("query"))
+		if utf16Len(q) > 256 {
+			writeJSON(w, 400, map[string]any{"error": "query must be at most 256 characters."})
+			return
+		}
 		actor := v.ActorID
 		if actor == "" {
 			actor = v.PersonID
@@ -324,18 +357,6 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 			}
 			chats = append(chats, cc)
 		}
-		op := map[string]string{"id": v.PersonID, "name": v.Name}
-		if opt.Operator != nil {
-			if o := opt.Operator(v); o != nil {
-				op = o
-			}
-		}
-		if op["id"] == "" {
-			op["id"] = "owner"
-		}
-		if op["name"] == "" {
-			op["name"] = "Owner"
-		}
 		var pl any
 		if opt.Player != nil {
 			pl = opt.Player(v)
@@ -352,29 +373,31 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 		}
 		var before *int64
 		if b := r.URL.Query().Get("before"); b != "" {
-			if n, err := strconv.ParseInt(b, 10, 64); err == nil && n > 0 {
-				before = &n
+			n, err := strconv.ParseInt(b, 10, 64)
+			if err != nil || n <= 0 {
+				writeJSON(w, 400, map[string]any{"error": "before must be a positive integer."})
+				return
 			}
+			before = &n
 		}
 		limit := 30
 		if l := r.URL.Query().Get("limit"); l != "" {
-			if n, err := strconv.Atoi(l); err == nil {
-				limit = n
-			}
-		}
-		if v.Role == "visitor" || (v.Role != "owner" && slices.ContainsFunc(m.MembersOf(chatID), isUser)) {
-			if v.Role != "owner" && slices.ContainsFunc(m.MembersOf(chatID), isUser) {
-				writeJSON(w, 404, map[string]any{"error": "No chat called " + chatID + "."})
+			n, err := strconv.Atoi(l)
+			if err != nil || n < 1 || n > 100 {
+				writeJSON(w, 400, map[string]any{"error": "limit must be between 1 and 100."})
 				return
 			}
+			limit = n
+		}
+		if v.Role != "owner" && slices.ContainsFunc(m.MembersOf(chatID), isUser) {
+			writeJSON(w, 400, map[string]any{"error": "No chat called " + chatID + "."})
+			return
+		}
+		if v.Role == "visitor" || v.ActorID == "" {
 			writeJSON(w, 200, m.ObserveChatHistory(chatID, before, limit))
 			return
 		}
-		actor := v.ActorID
-		if actor == "" {
-			actor = v.PersonID
-		}
-		writeJSON(w, 200, m.GetChatHistory(chatID, actor, before, limit))
+		writeJSON(w, 200, m.GetChatHistory(chatID, v.ActorID, before, limit))
 	})
 
 	mux.HandleFunc("GET /kazusa/observe/chats", func(w http.ResponseWriter, r *http.Request) {
@@ -390,10 +413,21 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 			Named:  splitCSV(qs.Get("named")),
 			Before: qs.Get("before"),
 		}
+		if q.Type != "" && q.Type != "text" && q.Type != "huddle" {
+			writeJSON(w, 400, map[string]any{"error": "type must be text or huddle."})
+			return
+		}
+		if q.Kind != "" && q.Kind != "direct" && q.Kind != "group" {
+			writeJSON(w, 400, map[string]any{"error": "kind must be direct or group."})
+			return
+		}
 		if l := qs.Get("limit"); l != "" {
-			if n, err := strconv.Atoi(l); err == nil && n >= 1 && n <= 200 {
-				q.Limit = n
+			n, err := strconv.Atoi(l)
+			if err != nil || n < 1 || n > 200 {
+				writeJSON(w, 400, map[string]any{"error": "limit must be between 1 and 200."})
+				return
 			}
+			q.Limit = n
 		}
 		var viewers []string
 		if v.Role != "visitor" && v.ActorID != "" {
@@ -408,7 +442,7 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 		}
 		var filtered []ObservedConversation
 		for _, item := range m.ObserveChats(viewers, sel) {
-			if v.Role != "owner" && slices.ContainsFunc(item.Members, isUser) {
+			if slices.ContainsFunc(item.Members, isUser) {
 				continue
 			}
 			if MatchesObserved(item, q) {
@@ -445,20 +479,26 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 			return
 		}
 		if v.Role != "owner" && slices.ContainsFunc(m.MembersOf(chatID), isUser) {
-			writeJSON(w, 404, map[string]any{"error": "No chat called " + chatID + "."})
+			writeJSON(w, 400, map[string]any{"error": "No chat called " + chatID + "."})
 			return
 		}
 		var before *int64
 		if b := r.URL.Query().Get("before"); b != "" {
-			if n, err := strconv.ParseInt(b, 10, 64); err == nil && n > 0 {
-				before = &n
+			n, err := strconv.ParseInt(b, 10, 64)
+			if err != nil || n <= 0 {
+				writeJSON(w, 400, map[string]any{"error": "before must be a positive integer."})
+				return
 			}
+			before = &n
 		}
 		limit := 30
 		if l := r.URL.Query().Get("limit"); l != "" {
-			if n, err := strconv.Atoi(l); err == nil {
-				limit = n
+			n, err := strconv.Atoi(l)
+			if err != nil || n < 1 || n > 100 {
+				writeJSON(w, 400, map[string]any{"error": "limit must be between 1 and 100."})
+				return
 			}
+			limit = n
 		}
 		writeJSON(w, 200, m.ObserveChatHistory(chatID, before, limit))
 	})
@@ -466,13 +506,51 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 	mux.HandleFunc("POST /kazusa/send", func(w http.ResponseWriter, r *http.Request) {
 		v := viewerOf(r)
 		if v.ActorID == "" {
-			writeJSON(w, 403, map[string]any{"error": "watching only"})
+			writeJSON(w, 409, map[string]any{"error": "watching only"})
 			return
 		}
-		var req SendRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		// Match DELIVERY_REQUEST in kazusa-ref `messaging/conversations.ts:44-512` & `http.ts:505-510`:
+		// disallow privileged media/face fields and unknown keys; require requestId.
+		var body struct {
+			RequestID  string   `json:"requestId"`
+			SessionKey string   `json:"sessionKey"`
+			Members    []string `json:"members"`
+			Title      string   `json:"title"`
+			Aloud      bool     `json:"aloud"`
+			Text       string   `json:"text"`
+			Type       string   `json:"type"`
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
+		}
+		body.RequestID = strings.TrimSpace(body.RequestID)
+		if body.RequestID == "" || len(body.RequestID) > 128 {
+			writeJSON(w, 400, map[string]any{"error": "requestId is required (1..128 chars)."})
+			return
+		}
+		if body.Type != "" && body.Type != "speech" && body.Type != "action" {
+			writeJSON(w, 400, map[string]any{"error": "Invalid message type."})
+			return
+		}
+		if len(body.Text) > 32000 {
+			writeJSON(w, 400, map[string]any{"error": "Message text exceeds 32000 characters."})
+			return
+		}
+		if body.SessionKey == "" && len(body.Members) == 0 && !body.Aloud {
+			writeJSON(w, 400, map[string]any{"error": "A chat target is required."})
+			return
+		}
+		req := SendRequest{
+			RequestID:  body.RequestID,
+			SessionKey: body.SessionKey,
+			Members:    body.Members,
+			Title:      body.Title,
+			Aloud:      body.Aloud,
+			Text:       body.Text,
+			Type:       body.Type,
 		}
 		if err := refuseConsole(v, req.Members, req.SessionKey); err != nil {
 			writeJSON(w, 403, map[string]any{"error": err.Error()})
@@ -491,14 +569,19 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, res)
+		writeJSON(w, 200, map[string]any{
+			"chatId":     res.ChatID,
+			"sessionKey": res.SessionKey,
+			"message":    res.Message,
+			"status":     res.Status,
+		})
 	})
 
 	if opt.Pictures != nil {
 		mux.HandleFunc("POST /kazusa/sent-picture/send", func(w http.ResponseWriter, r *http.Request) {
 			v := viewerOf(r)
 			if v.ActorID == "" {
-				writeJSON(w, 403, map[string]any{"error": "watching only"})
+				writeJSON(w, 409, map[string]any{"error": "watching only"})
 				return
 			}
 			var body struct {
@@ -508,13 +591,29 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 				SessionKey string   `json:"sessionKey"`
 				Members    []string `json:"members"`
 				Title      string   `json:"title"`
+				Aloud      bool     `json:"aloud"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			dec := json.NewDecoder(r.Body)
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&body); err != nil {
 				writeJSON(w, 400, map[string]any{"error": err.Error()})
 				return
 			}
-			if body.Picture == "" || strings.Contains(body.Picture, "/") || strings.Contains(body.Picture, "..") {
+			body.RequestID = strings.TrimSpace(body.RequestID)
+			if body.RequestID == "" || len(body.RequestID) > 100 {
+				writeJSON(w, 400, map[string]any{"error": "requestId is required (1..100 chars)."})
+				return
+			}
+			if body.Picture == "" || strings.Contains(body.Picture, "/") || strings.Contains(body.Picture, "\\") || strings.Contains(body.Picture, "..") {
 				writeJSON(w, 400, map[string]any{"error": "No such picture."})
+				return
+			}
+			if len(body.Caption) > 4000 {
+				writeJSON(w, 400, map[string]any{"error": "Caption exceeds 4000 characters."})
+				return
+			}
+			if body.SessionKey == "" && len(body.Members) == 0 && !body.Aloud {
+				writeJSON(w, 400, map[string]any{"error": "A chat target is required."})
 				return
 			}
 			if err := refuseConsole(v, body.Members, body.SessionKey); err != nil {
@@ -528,7 +627,7 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 				var err error
 				text, err = opt.Pictures.Describe(body.Picture, body.Caption)
 				if err != nil {
-					writeJSON(w, 500, map[string]any{"error": err.Error()})
+					writeJSON(w, 400, map[string]any{"error": err.Error()})
 					return
 				}
 			}
@@ -545,6 +644,7 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 				SessionKey: body.SessionKey,
 				Members:    body.Members,
 				Title:      body.Title,
+				Aloud:      body.Aloud,
 				RequestID:  body.RequestID,
 				Type:       "picture",
 				Picture:    body.Picture,
@@ -561,13 +661,16 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 				"status":     res.Status,
 			}
 			if words := strings.TrimSpace(body.Caption); words != "" {
-				if capRes, err := m.Send(v.ActorID, name, SendRequest{
+				capRes, cerr := m.Send(v.ActorID, name, SendRequest{
 					SessionKey: res.SessionKey,
 					RequestID:  body.RequestID + ":caption",
 					Text:       words,
-				}, rmap, byPlayer); err == nil {
-					resp["caption"] = capRes.Message
+				}, rmap, byPlayer)
+				if cerr != nil {
+					writeJSON(w, 400, map[string]any{"error": cerr.Error()})
+					return
 				}
+				resp["caption"] = capRes.Message
 			}
 			writeJSON(w, 200, resp)
 		})
@@ -576,12 +679,30 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 	mux.HandleFunc("POST /kazusa/chats/manage", func(w http.ResponseWriter, r *http.Request) {
 		v := viewerOf(r)
 		if v.ActorID == "" {
-			writeJSON(w, 403, map[string]any{"error": "watching only"})
+			writeJSON(w, 409, map[string]any{"error": "watching only"})
 			return
 		}
 		var params ManageChatParams
-		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&params); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		switch params.Action {
+		case "join", "add_members", "remove_members", "leave":
+		case "rename":
+			t := strings.TrimSpace(params.Title)
+			if t == "" || utf16Len(t) > 160 {
+				writeJSON(w, 400, map[string]any{"error": "title must be 1..160 characters."})
+				return
+			}
+		default:
+			writeJSON(w, 400, map[string]any{"error": "Invalid manage action."})
+			return
+		}
+		if err := refuseConsole(v, params.Members, params.SessionKey); err != nil {
+			writeJSON(w, 403, map[string]any{"error": err.Error()})
 			return
 		}
 		var rmap map[string]bool
@@ -600,8 +721,14 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 		var body struct {
 			Title string `json:"title"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if utf16Len(strings.TrimSpace(body.Title)) > 160 {
+			writeJSON(w, 400, map[string]any{"error": "title must be at most 160 characters."})
 			return
 		}
 		id, err := m.CreateOpenGroup(body.Title)
@@ -617,8 +744,14 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 			ChatID   string `json:"chatId"`
 			Joinable bool   `json:"joinable"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
+			return
+		}
+		if strings.TrimSpace(body.ChatID) == "" {
+			writeJSON(w, 400, map[string]any{"error": "chatId required"})
 			return
 		}
 		if err := m.SetJoinable(body.ChatID, body.Joinable); err != nil {
@@ -641,7 +774,7 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 			}
 		}
 		if m.deps.Friends == nil {
-			writeJSON(w, 200, FriendList{Friends: others})
+			writeJSON(w, 200, FriendList{Friends: nonNilStrings(others), Incoming: []string{}, Outgoing: []string{}})
 			return
 		}
 		writeJSON(w, 200, m.deps.Friends.ListOf(character, others))
@@ -650,28 +783,31 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 	mux.HandleFunc("POST /kazusa/friends/manage", func(w http.ResponseWriter, r *http.Request) {
 		v := viewerOf(r)
 		if v.ActorID == "" {
-			writeJSON(w, 403, map[string]any{"error": "watching only"})
+			writeJSON(w, 409, map[string]any{"error": "watching only"})
 			return
 		}
 		var body struct {
-			Action string `json:"action"` // "add" | "remove"
-			Who    string `json:"who"`
+			Action  string `json:"action"` // "add" | "delete"
+			Who     string `json:"who"`
+			Message string `json:"message,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		if m.deps.Friends == nil {
-			writeJSON(w, 400, map[string]any{"error": "This world has no friend lists."})
+		if body.Action != "add" && body.Action != "delete" {
+			writeJSON(w, 400, map[string]any{"error": "Invalid friend action."})
 			return
 		}
-		var change FriendChange
-		var err error
-		if body.Action == "add" {
-			change, err = m.deps.Friends.Add(v.ActorID, body.Who)
-		} else {
-			change, err = m.deps.Friends.Remove(v.ActorID, body.Who)
+		if strings.TrimSpace(body.Who) == "" {
+			writeJSON(w, 400, map[string]any{"error": "who required"})
+			return
 		}
+		change, err := m.ManageFriend(v.ActorID, ManageFriendInput{
+			Action:  body.Action,
+			Who:     body.Who,
+			Message: body.Message,
+		}, roster(v))
 		if err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
@@ -697,19 +833,20 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 	mux.HandleFunc("POST /kazusa/typing", func(w http.ResponseWriter, r *http.Request) {
 		v := viewerOf(r)
 		if v.ActorID == "" {
-			writeJSON(w, 403, map[string]any{"error": "watching only"})
+			writeJSON(w, 409, map[string]any{"error": "watching only"})
 			return
 		}
 		var body struct {
 			SessionKey string `json:"sessionKey"`
 			IsTyping   bool   `json:"isTyping"`
-			Mode       string `json:"mode"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
-		if err := m.SetTyping(v.ActorID, v.Name, body.SessionKey, body.IsTyping, body.Mode); err != nil {
+		if err := m.SetTyping(v.ActorID, v.Name, body.SessionKey, body.IsTyping, "typing"); err != nil {
 			writeJSON(w, 400, map[string]any{"error": err.Error()})
 			return
 		}
@@ -737,21 +874,46 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 		})
 		defer unsub()
 
-		initPayload, _ := json.Marshal(map[string]any{"type": "connected", "typing": m.GetTyping(v.ActorID)})
+		initPayload, _ := json.Marshal(map[string]any{
+			"type":     "connected",
+			"typing":   nonNilTyping(m.GetTyping(v.ActorID)),
+			"statuses": []any{},
+		})
 		_, _ = fmt.Fprintf(w, "event: connected\ndata: %s\n\n", initPayload)
 		flusher.Flush()
 
+		keepalive := time.NewTicker(25 * time.Second)
+		defer keepalive.Stop()
 		for {
 			select {
 			case <-r.Context().Done():
 				return
+			case <-keepalive.C:
+				_, _ = fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
 			case ev := <-ch:
 				aud := ev.Audience
 				if ev.Type == "message" && ev.Delivery != nil {
 					aud = ev.Delivery.Audience
 				}
-				own := v.ActorID != "" && slices.Contains(aud, v.ActorID) && (v.Role == "owner" || !slices.ContainsFunc(aud, isUser))
-				if !own && slices.ContainsFunc(aud, isUser) {
+				owns := (v.ActorID != "" && slices.Contains(aud, v.ActorID)) || (v.PersonID != "" && slices.Contains(aud, v.PersonID))
+				own := owns && (v.Role == "owner" || !slices.ContainsFunc(aud, isUser))
+				hasUserNow := slices.ContainsFunc(aud, isUser)
+				hadUserPrev := len(ev.Previous) > 0 && slices.ContainsFunc(ev.Previous, isUser)
+				if ev.Type == "chats" {
+					msg := map[string]any{"type": "chats", "chatId": ev.ChatID}
+					if own {
+						b, _ := json.Marshal(msg)
+						_, _ = fmt.Fprintf(w, "event: chats\ndata: %s\n\n", b)
+						flusher.Flush()
+					} else if !hasUserNow || (len(ev.Previous) > 0 && !hadUserPrev) {
+						b, _ := json.Marshal(map[string]any{"type": "observed", "event": msg})
+						_, _ = fmt.Fprintf(w, "event: observed\ndata: %s\n\n", b)
+						flusher.Flush()
+					}
+					continue
+				}
+				if !own && hasUserNow {
 					continue
 				}
 				var payload any
@@ -775,14 +937,6 @@ func (m *Service) RegisterHTTPRoutes(mux *http.ServeMux, viewerOf func(*http.Req
 					} else {
 						evType = "observed"
 						payload = map[string]any{"type": "observed", "event": ev.Typing}
-					}
-				} else if ev.Type == "chats" {
-					msg := map[string]any{"type": "chats", "chatId": ev.ChatID}
-					if own {
-						payload = msg
-					} else {
-						evType = "observed"
-						payload = map[string]any{"type": "observed", "event": msg}
 					}
 				}
 				if payload == nil {

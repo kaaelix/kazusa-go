@@ -44,12 +44,13 @@ type StageConfig struct {
 }
 
 func DefaultStageConfig() StageConfig {
-	return StageConfig{DefaultOnstage: true}
+	return StageConfig{DefaultOnstage: true, Cast: []string{}}
 }
 
 // Manager tracks onstage/offstage presence and player takeover ("play as character").
 type Manager struct {
 	mu       sync.RWMutex
+	writeMu  sync.Mutex
 	store    *store.Store
 	cache    map[string]StageRecord
 	byPerson map[string]string
@@ -77,11 +78,14 @@ func (m *Manager) Get(agentID string) StageRecord {
 		m.mu.Unlock()
 		return rec
 	}
+	m.mu.RLock()
+	hasCfg, cfg := m.hasCfg, m.cfg
+	m.mu.RUnlock()
 	defOn := true
-	if m.hasCfg {
-		defOn = m.cfg.DefaultOnstage
+	if hasCfg {
+		defOn = cfg.DefaultOnstage
 		if !defOn {
-			for _, id := range m.cfg.Cast {
+			for _, id := range cfg.Cast {
 				if id == agentID {
 					defOn = true
 					break
@@ -93,17 +97,8 @@ func (m *Manager) Get(agentID string) StageRecord {
 }
 
 func (m *Manager) SetOnstage(agentID string, onstage bool, simTimeMS int64) error {
-	rec := m.Get(agentID)
-	// Match stage/stage.ts:183-184: refuse taking a character offstage while played by a person.
-	if !onstage && rec.PlayedBy != "" {
-		return fmt.Errorf("Cannot take %s offstage while someone is playing them.", agentID)
-	}
-	rec.Onstage = onstage
-	rec.SinceMS = simTimeMS
-	m.mu.Lock()
-	m.cache[agentID] = rec
-	m.mu.Unlock()
-	return m.store.SetAgentJSON(agentID, "stage", rec)
+	_, _, err := m.Set(agentID, onstage, simTimeMS, nil)
+	return err
 }
 
 func (m *Manager) PlayAs(agentID, playerID string, simTimeMS int64) error {
@@ -111,52 +106,29 @@ func (m *Manager) PlayAs(agentID, playerID string, simTimeMS int64) error {
 }
 
 func (m *Manager) PlayAsPlayer(agentID, playerID, playerName string, simTimeMS int64, broughtOn bool) error {
-	rec := m.Get(agentID)
-	if rec.PlayedBy != "" && rec.PlayedBy != playerID {
-		return fmt.Errorf("%s is already being played.", agentID)
+	name := playerName
+	if name == "" {
+		name = playerID
 	}
-	rec.Onstage = true
-	if rec.SinceMS == 0 {
-		rec.SinceMS = simTimeMS
-	}
-	rec.PlayedBy = playerID
-	rec.PlayerName = playerName
-	rec.PlayedSince = simTimeMS
+	p := &Person{ID: playerID, Name: name}
 	if broughtOn {
-		rec.BroughtOn = true
+		_, _, err := m.Set(agentID, true, simTimeMS, p)
+		return err
 	}
-	m.mu.Lock()
-	m.cache[agentID] = rec
-	if m.byPerson == nil {
-		m.byPerson = make(map[string]string)
-	}
-	if playerID != "" {
-		m.byPerson[playerID] = agentID
-	}
-	m.mu.Unlock()
-	return m.store.SetAgentJSON(agentID, "stage", rec)
+	_, _, err := m.SetPlayer(agentID, p, simTimeMS)
+	return err
 }
 
 func (m *Manager) ReleasePlayer(agentID string, simTimeMS int64) error {
-	rec := m.Get(agentID)
-	prevPlayer := rec.PlayedBy
-	rec.PlayedBy = ""
-	rec.PlayerName = ""
-	rec.PlayedSince = 0
-	rec.BroughtOn = false
-	rec.Activity = nil
-	m.mu.Lock()
-	m.cache[agentID] = rec
-	if prevPlayer != "" && m.byPerson != nil && m.byPerson[prevPlayer] == agentID {
-		delete(m.byPerson, prevPlayer)
-	}
-	m.mu.Unlock()
-	return m.store.SetAgentJSON(agentID, "stage", rec)
+	_, _, err := m.SetPlayer(agentID, nil, simTimeMS)
+	return err
 }
 
 // SetActivity sets or clears a played character's current activity (`stage/stage.ts` #283).
 // Returns the previous StageRecord.
 func (m *Manager) SetActivity(agentID string, activity *PlayedActivity) (StageRecord, error) {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	prev := m.Get(agentID)
 	if activity == nil && prev.Activity == nil {
 		return prev, nil
@@ -171,12 +143,12 @@ func (m *Manager) SetActivity(agentID string, activity *PlayedActivity) (StageRe
 	} else {
 		next.Activity = nil
 	}
-	m.mu.Lock()
-	m.cache[agentID] = next
-	m.mu.Unlock()
 	if err := m.store.SetAgentJSON(agentID, "stage", next); err != nil {
 		return prev, err
 	}
+	m.mu.Lock()
+	m.cache[agentID] = next
+	m.mu.Unlock()
 	return prev, nil
 }
 

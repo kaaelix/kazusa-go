@@ -147,8 +147,9 @@ type EmbeddingModelsDeps struct {
 	Progress        func() EmbeddingProgress
 	FillIn          func()
 	KeyConfigured   func(provider string) bool
-	Custom          func() []CustomEmbeddingModel
-	CustomProviders map[string]bool
+	Custom           func() []CustomEmbeddingModel
+	CustomProviders  map[string]bool
+	IsCustomProvider func(provider string) bool
 }
 
 // EmbeddingModelsService mirrors `registerEmbeddingModels` in `memory/embedding-models.ts`.
@@ -224,7 +225,7 @@ func (s *EmbeddingModelsService) unpicked() EmbeddingChoice {
 		}
 	}
 	for _, c := range ready {
-		if s.deps.CustomProviders[c.Provider] {
+		if s.deps.CustomProviders[c.Provider] || (s.deps.IsCustomProvider != nil && s.deps.IsCustomProvider(c.Provider)) {
 			return c
 		}
 	}
@@ -313,7 +314,10 @@ func (s *EmbeddingModelsService) RegisterHTTP(mux *http.ServeMux) {
 		}
 		if body.Ref == embeddingModelOff {
 			if s.deps.UpdateSelection != nil {
-				_ = s.deps.UpdateSelection(embeddingModelOff)
+				if err := s.deps.UpdateSelection(embeddingModelOff); err != nil {
+					httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+					return
+				}
 			}
 			if s.deps.UseVectors != nil {
 				s.deps.UseVectors("")
@@ -351,7 +355,10 @@ func (s *EmbeddingModelsService) RegisterHTTP(mux *http.ServeMux) {
 			if body.Ref != "" {
 				sel = choice.Ref()
 			}
-			_ = s.deps.UpdateSelection(sel)
+			if err := s.deps.UpdateSelection(sel); err != nil {
+				httphelper.SendJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 		if s.deps.UseVectors != nil {
 			s.deps.UseVectors(choice.Vectors)

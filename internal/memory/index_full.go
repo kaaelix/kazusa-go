@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -153,10 +154,25 @@ func ChunksOf(p markdown.Page) []PageChunk {
 	return out
 }
 
+func isFiniteVec(v []float32) bool {
+	if len(v) == 0 {
+		return false
+	}
+	for _, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return false
+		}
+	}
+	return true
+}
+
 // Unit normalizes `v` to unit length (`unit` in `memory/index.ts`).
 func Unit(v []float32, copyVec bool) []float32 {
 	var sumSq float64
 	for _, x := range v {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return v
+		}
 		sumSq += float64(x) * float64(x)
 	}
 	if sumSq == 0 || math.Abs(sumSq-1) < 1e-6 {
@@ -351,6 +367,8 @@ func NewMemoryIndex(opts MemoryIndexOptions) (*MemoryIndex, error) {
 }
 
 func (mi *MemoryIndex) Close() error {
+	mi.mu.Lock()
+	defer mi.mu.Unlock()
 	e1 := mi.db.Close()
 	e2 := mi.vectorsDB.Close()
 	if e1 != nil {
@@ -433,7 +451,7 @@ func (mi *MemoryIndex) syncLocked(scope, root string) bool {
 			}
 			return nil
 		}
-		if d.IsDir() || !isWikiPageFile(d.Name()) {
+		if !d.Type().IsRegular() || !isWikiPageFile(d.Name()) {
 			return nil
 		}
 		rel, rErr := filepath.Rel(root, p)
@@ -552,7 +570,8 @@ func (mi *MemoryIndex) SearchStories(agentID, text string, limit int, stories bo
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
 	pScope := PersonalScope(agentID)
-	memoKey := fmt.Sprintf("S:%d:%d:%s:%d:%t:%s", mi.scopeGen[WorldScope], mi.scopeGen[pScope], agentID, limit, stories, text)
+	// Match index.ts:235-239: key memo by global generation because BM25 stats/vocab span all scopes.
+	memoKey := fmt.Sprintf("S\x00%d\x00%s\x00%d\x00%t\x00%s", mi.generation, agentID, limit, stories, text)
 	if hit, ok := mi.memo[memoKey].([]SearchHit); ok {
 		return append([]SearchHit(nil), hit...)
 	}
@@ -629,10 +648,9 @@ func (mi *MemoryIndex) WordsMatched(agentID, text string, pageIDs []string) map[
 	}
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
-	pScope := PersonalScope(agentID)
 	sortedIDs := append([]string(nil), pageIDs...)
 	sort.Strings(sortedIDs)
-	memoKey := fmt.Sprintf("W:%d:%d:%s:%s:%s", mi.scopeGen[WorldScope], mi.scopeGen[pScope], agentID, text, strings.Join(sortedIDs, ","))
+	memoKey := fmt.Sprintf("W\x00%d\x00%s\x00%s\x00%s", mi.generation, agentID, text, strings.Join(sortedIDs, "\x01"))
 	if cached, ok := mi.memo[memoKey].(map[string]int); ok {
 		for k, v := range cached {
 			counts[k] = v
@@ -717,24 +735,37 @@ func (mi *MemoryIndex) UseVectors(model string) {
 		for rows.Next() {
 			var h string
 			var blob []byte
-			if err := rows.Scan(&h, &blob); err == nil {
-				if v, ok := decodeFloat32s(blob); ok && len(v) > 0 {
-					if dim == 0 {
-						dim = len(v)
-					} else if strictUniform && len(v) != dim {
-						// Uniform-dimension all-or-none validation for shared shipped vector DBs (`memory/index.ts`).
-						return
-					}
-					tmp[h] = Unit(v, false)
+			if err := rows.Scan(&h, &blob); err != nil {
+				if strictUniform {
+					return
 				}
+				continue
 			}
+			v, ok := decodeFloat32s(blob)
+			if !ok || !isFiniteVec(v) {
+				if strictUniform {
+					return
+				}
+				continue
+			}
+			if dim == 0 {
+				dim = len(v)
+			} else if strictUniform && len(v) != dim {
+				// Uniform-dimension all-or-none validation for shared shipped vector DBs (`memory/index.ts`).
+				return
+			}
+			tmp[h] = Unit(v, false)
+		}
+		if err := rows.Err(); err != nil && strictUniform {
+			return
 		}
 		for h, v := range tmp {
 			mi.vectorByHash[h] = v
 		}
 	}
 	if mi.opts.SharedVectorsPath != "" {
-		if sdb, err := sql.Open("sqlite", "file:"+mi.opts.SharedVectorsPath+"?mode=ro"); err == nil {
+		u := url.URL{Scheme: "file", Path: mi.opts.SharedVectorsPath, RawQuery: "mode=ro"}
+		if sdb, err := sql.Open("sqlite", u.String()); err == nil {
 			load(sdb, true)
 			_ = sdb.Close()
 		}
@@ -809,20 +840,20 @@ func (mi *MemoryIndex) UnembeddedLimit(scopes []string, limit int) []string {
 }
 
 // AddVectors persists a batch of `(text, []float32)` pairs under `model` in one transaction.
-func (mi *MemoryIndex) AddVectors(pairs [][2]any, model string) {
+func (mi *MemoryIndex) AddVectors(pairs [][2]any, model string) error {
 	if len(pairs) == 0 {
-		return
+		return nil
 	}
 	mi.mu.Lock()
 	defer mi.mu.Unlock()
 	tx, err := mi.vectorsDB.Begin()
 	if err != nil {
-		return
+		return err
 	}
 	stmt, err := tx.Prepare(`INSERT OR REPLACE INTO vectors (hash, model, vector) VALUES (?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
-		return
+		return err
 	}
 	defer stmt.Close()
 	type entry struct {
@@ -833,19 +864,20 @@ func (mi *MemoryIndex) AddVectors(pairs [][2]any, model string) {
 	for _, p := range pairs {
 		txt, ok1 := p[0].(string)
 		vec, ok2 := p[1].([]float32)
-		if !ok1 || !ok2 {
-			continue
+		if !ok1 || !ok2 || !isFiniteVec(vec) {
+			_ = tx.Rollback()
+			return fmt.Errorf("invalid or non-finite vector entry for model %q", model)
 		}
 		h := textHashHex(txt)
 		if _, err := stmt.Exec(h, model, encodeFloat32s(vec)); err != nil {
 			_ = tx.Rollback()
-			return
+			return err
 		}
 		added = append(added, entry{h: h, v: vec})
 	}
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()
-		return
+		return err
 	}
 	if model == mi.model {
 		mi.vectorGen++
@@ -853,6 +885,7 @@ func (mi *MemoryIndex) AddVectors(pairs [][2]any, model string) {
 			mi.vectorByHash[e.h] = Unit(e.v, true)
 		}
 	}
+	return nil
 }
 
 // Passages returns all passages for a single page across world and personal scope.

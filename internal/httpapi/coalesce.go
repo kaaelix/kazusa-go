@@ -3,12 +3,14 @@ package httpapi
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/f1yingbanana/kazusa-go/internal/contextengine"
+	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/messaging"
 	"github.com/f1yingbanana/kazusa-go/internal/perception"
 	"github.com/f1yingbanana/kazusa-go/internal/taskman"
@@ -30,6 +32,7 @@ type queuedStimulus struct {
 	apiKey      string
 	model       string
 	floorIdx    int
+	judged      bool
 }
 
 // persistedDeferredStimulus mirrors kazusa-ref `perception/perception.ts:1881-1891`
@@ -47,11 +50,13 @@ type persistedDeferredStimulus struct {
 	TaskID      string   `json:"taskId,omitempty"`
 	IsGroup     bool     `json:"isGroup,omitempty"`
 	ByPlayer    bool     `json:"byPlayer,omitempty"`
+	Judged      bool     `json:"judged,omitempty"`
 }
 
 type coalesceBucket struct {
-	items []queuedStimulus
-	timer *time.Timer
+	items   []queuedStimulus
+	timer   *time.Timer
+	readyAt time.Time
 }
 
 // turnScheduler implements real coalesceWindowMs + midTurnGatherMs batching
@@ -59,7 +64,7 @@ type coalesceBucket struct {
 type turnScheduler struct {
 	mu            sync.Mutex
 	pending       map[string]*coalesceBucket // key: charID + "\x00" + chatID
-	active        map[string]bool            // key: charID
+	active        map[string]int             // ref-count per charID so overlapping turns never clear early
 	midTurn       map[string]*coalesceBucket // key: charID
 	coalesceDelay time.Duration              // 0 => derive from perception.CoalesceDelayMS
 	midTurnDelay  time.Duration              // 0 => derive from perception.DefaultConfig().MidTurnGatherMS
@@ -70,7 +75,7 @@ type turnScheduler struct {
 func newTurnScheduler(flush func(batch []queuedStimulus)) *turnScheduler {
 	return &turnScheduler{
 		pending: make(map[string]*coalesceBucket),
-		active:  make(map[string]bool),
+		active:  make(map[string]int),
 		midTurn: make(map[string]*coalesceBucket),
 		flushFn: flush,
 	}
@@ -79,17 +84,22 @@ func newTurnScheduler(flush func(batch []queuedStimulus)) *turnScheduler {
 func (ts *turnScheduler) isTurnActive(charID string) bool {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	return ts.active[charID]
+	return ts.active[charID] > 0
 }
 
 func (ts *turnScheduler) markStart(charID string) {
 	ts.mu.Lock()
-	ts.active[charID] = true
+	ts.active[charID]++
 	ts.mu.Unlock()
 }
 
 func (ts *turnScheduler) markEnd(charID string) {
 	ts.mu.Lock()
+	if ts.active[charID] > 1 {
+		ts.active[charID]--
+		ts.mu.Unlock()
+		return
+	}
 	delete(ts.active, charID)
 	mb := ts.midTurn[charID]
 	if mb != nil && len(mb.items) > 0 {
@@ -120,13 +130,24 @@ func (ts *turnScheduler) drainMidTurn(charID string) {
 	delete(ts.midTurn, charID)
 	ts.mu.Unlock()
 	if ts.flushFn != nil {
-		ts.flushFn(batch)
+		// Group mid-turn items by chatID so cross-chat deliveries never merge IDs under the wrong sessionKey.
+		order := make([]string, 0, len(batch))
+		byChat := make(map[string][]queuedStimulus)
+		for _, it := range batch {
+			if _, ok := byChat[it.chatID]; !ok {
+				order = append(order, it.chatID)
+			}
+			byChat[it.chatID] = append(byChat[it.chatID], it)
+		}
+		for _, cid := range order {
+			ts.flushFn(byChat[cid])
+		}
 	}
 }
 
 func (ts *turnScheduler) enqueue(q queuedStimulus, delay time.Duration) {
 	ts.mu.Lock()
-	if ts.active[q.charID] {
+	if ts.active[q.charID] > 0 {
 		mb := ts.midTurn[q.charID]
 		if mb == nil {
 			mb = &coalesceBucket{}
@@ -148,12 +169,20 @@ func (ts *turnScheduler) enqueue(q queuedStimulus, delay time.Duration) {
 		ts.pending[key] = b
 	}
 	b.items = append(b.items, q)
-	if b.timer != nil {
-		b.timer.Stop()
-	}
 	if ts.coalesceDelay > 0 {
 		delay = ts.coalesceDelay
 	}
+	// Match perception/perception.ts:766-787: keep the fixed first-arrival window
+	// so continuous traffic cannot starve a character. Only tighten if the new item is due sooner.
+	newReadyAt := time.Now().Add(delay)
+	if b.timer != nil && !newReadyAt.Before(b.readyAt) {
+		ts.mu.Unlock()
+		return
+	}
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.readyAt = newReadyAt
 	b.timer = time.AfterFunc(delay, func() {
 		ts.mu.Lock()
 		cur := ts.pending[key]
@@ -165,7 +194,7 @@ func (ts *turnScheduler) enqueue(q queuedStimulus, delay time.Duration) {
 		batch := cur.items
 		delete(ts.pending, key)
 		// If the character entered a turn meanwhile, hold the batch for mid-turn drain.
-		if ts.active[q.charID] {
+		if ts.active[q.charID] > 0 {
 			mb := ts.midTurn[q.charID]
 			if mb == nil {
 				mb = &coalesceBucket{}
@@ -192,7 +221,11 @@ func mergeStimuli(batch []queuedStimulus) queuedStimulus {
 	var parts []string
 	var ids []string
 	seenID := make(map[string]bool)
+	allJudged := true
 	for _, it := range batch {
+		if !it.judged {
+			allJudged = false
+		}
 		for _, id := range it.deliveryIDs {
 			if id != "" && !seenID[id] {
 				seenID[id] = true
@@ -211,6 +244,7 @@ func mergeStimuli(batch []queuedStimulus) queuedStimulus {
 	}
 	last.text = strings.Join(parts, "\n")
 	last.deliveryIDs = ids
+	last.judged = allJudged
 	return last
 }
 
@@ -238,10 +272,7 @@ func formatIncomingDeliveryLine(senderID, senderName, sessionKey, text string, s
 	if _, after, ok := strings.Cut(sessionKey, ":chat:"); ok && after != "" {
 		hdr = "chat:" + after
 	}
-	label := senderID
-	if senderName != "" && senderName != senderID {
-		label = fmt.Sprintf("%s (%s)", senderName, senderID)
-	}
+	label := core.PersonLabel(senderName, senderID)
 	return fmt.Sprintf("[%s]\n- [%s %s] (%s): %s",
 		contextengine.FormatSimTime(simMS),
 		label,
@@ -251,26 +282,90 @@ func formatIncomingDeliveryLine(senderID, senderName, sessionKey, text string, s
 	)
 }
 
+// formatIncomingDeliveryBatch mirrors `perception/perception.ts:496-512`:
+// each chat item keeps its own sender/timestamp line, and silence checks omit self-sender framing.
+func formatIncomingDeliveryBatch(batch []queuedStimulus, fallbackSK string, fallbackSimMS int64) string {
+	if len(batch) == 0 {
+		return ""
+	}
+	if len(batch) == 1 {
+		it := batch[0]
+		sk := it.sessionKey
+		if sk == "" {
+			sk = fallbackSK
+		}
+		if strings.HasPrefix(it.planID, "silence-") {
+			hdr := sk
+			if _, after, ok := strings.Cut(sk, ":chat:"); ok && after != "" {
+				hdr = "chat:" + after
+			}
+			return fmt.Sprintf("[%s]\n- (%s): %s", contextengine.FormatSimTime(it.simMS), hdr, strings.TrimSpace(it.text))
+		}
+		return formatIncomingDeliveryLine(it.senderID, it.senderName, sk, it.text, it.simMS)
+	}
+	lines := make([]string, 0, len(batch))
+	for _, it := range batch {
+		txt := strings.TrimSpace(it.text)
+		if txt == "" {
+			continue
+		}
+		sk := it.sessionKey
+		if sk == "" {
+			sk = fallbackSK
+		}
+		hdr := sk
+		if _, after, ok := strings.Cut(sk, ":chat:"); ok && after != "" {
+			hdr = "chat:" + after
+		}
+		if strings.HasPrefix(it.planID, "silence-") {
+			lines = append(lines, fmt.Sprintf("- (%s): %s", hdr, txt))
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("- [%s %s] (%s): %s",
+			core.PersonLabel(it.senderName, it.senderID),
+			contextengine.FormatSimTime(it.simMS),
+			hdr,
+			txt,
+		))
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("[%s]\n%s", contextengine.FormatSimTime(fallbackSimMS), strings.Join(lines, "\n"))
+}
+
 // classifyProviderFailure mirrors `providers/pause.ts` credit/key exhaustion detection.
 // Transient rate-limits (429 without quota), 5xx errors, and timeouts return ok=false.
+// Matches structured HTTP status codes (e.g. `HTTP 402`, `HTTP 401`) rather than bare digits.
 func classifyProviderFailure(errMsg string) (reason, message string, ok bool) {
 	low := strings.ToLower(strings.TrimSpace(errMsg))
 	if low == "" {
 		return "", "", false
 	}
+	hasHTTP := func(code string) bool {
+		return strings.Contains(low, "http "+code) ||
+			strings.Contains(low, "http/"+code) ||
+			strings.Contains(low, "status "+code) ||
+			strings.Contains(low, "status: "+code) ||
+			strings.Contains(low, "status="+code) ||
+			strings.Contains(low, "code "+code) ||
+			strings.Contains(low, "code: "+code)
+	}
 	switch {
-	case strings.Contains(low, "402"),
+	case hasHTTP("402"),
 		strings.Contains(low, "payment required"),
 		strings.Contains(low, "insufficient_quota"),
 		strings.Contains(low, "insufficient credit"),
 		strings.Contains(low, "credit balance"),
-		strings.Contains(low, "billing"):
+		strings.Contains(low, "billing_not_active"),
+		strings.Contains(low, "billing hard limit"):
 		return "credit", "Provider reported exhausted credit or billing limit: " + clipErr(errMsg), true
-	case strings.Contains(low, "401"),
+	case hasHTTP("401"),
 		strings.Contains(low, "unauthorized"),
 		strings.Contains(low, "invalid api key"),
 		strings.Contains(low, "invalid_api_key"),
-		strings.Contains(low, "auth_permanent"):
+		strings.Contains(low, "auth_permanent"),
+		strings.Contains(low, "authentication_error"):
 		return "key", "Provider rejected its API key: " + clipErr(errMsg), true
 	default:
 		return "", "", false
@@ -299,9 +394,26 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 		sk = s.canonicalSendSessionKey(m.charID, m.chatID)
 	}
 	isSysAgent := s.isConsoleTurn(m.charID, m.chatID, sk)
-	// Match perception/perception.ts:1482-1485: while the world clock is paused, normal characters
-	// hold incoming stimuli in their perception inbox until the clock resumes; only systemAgent answers.
-	if !isSysAgent {
+	// Match #291 (`perception/perception.ts:1544`): wait until models are ready (console included).
+	if s.modelsReady != nil && !s.modelsReady() {
+		s.saveDeferredStimulus(m.charID, persistedDeferredStimulus{
+			ChatID:      m.chatID,
+			SessionKey:  sk,
+			DeliveryIDs: m.deliveryIDs,
+			SenderID:    m.senderID,
+			SenderName:  m.senderName,
+			Text:        m.text,
+			SimMS:       m.simMS,
+			DueSimMS:    m.simMS,
+			IsGroup:     m.isGroup,
+			ByPlayer:    m.byPlayer,
+			Judged:      m.judged,
+		})
+		return
+	}
+	// Match perception/perception.ts:1482-1485 & 1537-1538: while the world clock is paused,
+	// normal characters persist incoming stimuli until clock resume instead of dropping them.
+	if !isSysAgent && (s.stage == nil || s.stage.Get(m.charID).PlayedBy == "") {
 		spd := 0.0
 		if s.clk != nil {
 			spd = s.clk.Now().Speed
@@ -309,6 +421,19 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 			spd = sp
 		}
 		if spd <= 0 {
+			s.saveDeferredStimulus(m.charID, persistedDeferredStimulus{
+				ChatID:      m.chatID,
+				SessionKey:  sk,
+				DeliveryIDs: m.deliveryIDs,
+				SenderID:    m.senderID,
+				SenderName:  m.senderName,
+				Text:        m.text,
+				SimMS:       m.simMS,
+				DueSimMS:    m.simMS,
+				IsGroup:     m.isGroup,
+				ByPlayer:    m.byPlayer,
+				Judged:      m.judged,
+			})
 			return
 		}
 	}
@@ -341,11 +466,12 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 			}
 		}
 	}
-	// Match perception/perception.ts:1543-1545 & 1703-1706:
-	// systemAgent (e.g. ARONA) bypasses attention decision rubric & HoldBack completely.
-	if s.perception != nil && !isSysAgent {
+	// Match perception/perception.ts:1543-1545, 1703-1706 & 1897-1948:
+	// systemAgent (e.g. ARONA) bypasses attention decision rubric & HoldBack completely;
+	// items already judged (DEFER/latency wakeup or silence LOOK) deliver without re-judging.
+	if s.perception != nil && !isSysAgent && !m.judged {
 		verdict := s.decideIncoming(context.Background(), m.charID, m.chatID, m.senderID, m.senderName, m.text, m.simMS, m.isGroup, m.byPlayer)
-		if verdict.Choice == "DEFER" && (verdict.Asleep || !m.byPlayer) || (verdict.Choice == "IGNORE" && (!m.byPlayer || verdict.Rests)) {
+		if verdict.Choice == "DEFER" || (verdict.Choice == "IGNORE" && (!m.byPlayer || verdict.Rests)) {
 			out := "ignored"
 			if verdict.Choice == "DEFER" {
 				out = "deferred"
@@ -371,6 +497,7 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 					TaskID:      taskID,
 					IsGroup:     m.isGroup,
 					ByPlayer:    m.byPlayer,
+					Judged:      true,
 				})
 				m.sessionKey = sk
 				s.scheduleDeferredWake(m, deferMS)
@@ -396,6 +523,11 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 		if !m.byPlayer && !strings.HasPrefix(m.chatID, "huddle:") && verdict.DelayMS > 0 {
 			if verdict.DelayMS > 5_000 {
 				dueSimMS := m.simMS + verdict.DelayMS
+				var curTask taskman.ActiveTask
+				taskID := ""
+				if s.store != nil && s.store.GetAgentJSON(m.charID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(m.simMS) {
+					taskID = curTask.ID
+				}
 				s.saveDeferredStimulus(m.charID, persistedDeferredStimulus{
 					ChatID:      m.chatID,
 					SessionKey:  sk,
@@ -405,8 +537,10 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 					Text:        m.text,
 					SimMS:       m.simMS,
 					DueSimMS:    dueSimMS,
+					TaskID:      taskID,
 					IsGroup:     m.isGroup,
 					ByPlayer:    m.byPlayer,
+					Judged:      true,
 				})
 				m.sessionKey = sk
 				s.scheduleDeferredWake(m, verdict.DelayMS)
@@ -423,11 +557,18 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 				time.Sleep(wait)
 			}
 		}
-		if m.byPlayer || verdict.Choice == "RESPOND" {
+		// Match perception/perception.ts:2321-2326: TuneOut applies independently of DEFER/IGNORE.
+		if s.perception != nil && verdict.TunedOut {
+			s.perception.RecordIgnored(m.charID, "ignored", nil, m.chatID)
+		}
+		// Match perception/perception.ts:2380-2385: mark owed strictly when player/urgent/needed.
+		if m.byPlayer || verdict.Owed {
 			s.perception.MarkOwed(m.charID, sk, m.simMS)
 		}
-		// Pending items are already being handled by this turnQueue execution; do not call
-		// Drain() here (which would fire a second concurrent `runCharacterTurn` via deliver).
+	}
+	// Always consume matching pending items from PerceptionEngine before delivering via turnQ
+	// (including console/judged items) so a concurrent tick Drain() cannot double-deliver.
+	if s.perception != nil {
 		s.perception.ConsumePending(m.charID)
 	}
 	// Matches perception/perception.ts:2739 & messaging/register.ts:587-597:
@@ -439,11 +580,8 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 		choice := messaging.FloorWait
 		if m.floorIdx == 0 {
 			choice = messaging.FloorNext
-		} else if s.perception != nil && s.llm != nil && m.baseURL != "" && m.model != "" {
-			// Matches perception/perception.ts judgeSpeech: ask whether this responder cuts in, goes next, or waits.
-			jctx, jcancel := context.WithTimeout(context.Background(), 30*time.Second)
-			fj := s.perception.JudgeSpeech(jctx, s.llm, m.baseURL, m.apiKey, m.model, s.actorName(m.charID), m.senderName, m.text)
-			jcancel()
+		} else {
+			fj := s.judgeSpeechWithRubric(m.charID, m.chatID, m.senderID, m.senderName, m.text, m.simMS, m.baseURL, m.apiKey, m.model)
 			switch fj {
 			case perception.FloorCutIn:
 				choice = messaging.FloorCutIn
@@ -456,16 +594,32 @@ func (s *Server) processCoalescedBatch(batch []queuedStimulus) {
 				choice = messaging.FloorWait
 			}
 		}
-		fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := s.floors.Take(fctx, m.chatID, messaging.FloorClaim{AgentID: m.charID, PlanID: m.planID, Choice: choice}, nil)
-		fcancel()
-		if err != nil {
-			return
+		// Match messaging/floor.ts:101-117 & 183-195: CUT_IN calls cutIn() directly, never take().
+		if choice == messaging.FloorCutIn {
+			s.floors.CutIn(m.chatID, m.charID, m.planID)
+		} else {
+			fctx, fcancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := s.floors.Take(fctx, m.chatID, messaging.FloorClaim{AgentID: m.charID, PlanID: m.planID, Choice: choice}, nil)
+			fcancel()
+			if err != nil {
+				log.Printf("[floor] Take timed out/failed for %s in %s: %v — delivering turn anyway", m.charID, m.chatID, err)
+			}
 		}
 	}
 	turnPrompt := m.text
 	if sk != "" && m.senderID != "" && !strings.HasPrefix(m.chatID, "tasks:") {
-		turnPrompt = formatIncomingDeliveryLine(m.senderID, m.senderName, sk, m.text, m.simMS)
+		turnPrompt = formatIncomingDeliveryBatch(batch, sk, m.simMS)
+	}
+	// Match perception/perception.ts:2567-2615,2758-2763: inject task-lifecycle guidance
+	// on chat/huddle turns when the character has no active/unfinished task.
+	if !isSysAgent && !strings.HasPrefix(m.chatID, "tasks:") {
+		var curTask taskman.ActiveTask
+		hasActive := s.store != nil && s.store.GetAgentJSON(m.charID, "task", &curTask) && curTask.ID != "" && !curTask.IsFinished(m.simMS)
+		if !hasActive {
+			if lc, ok := s.skillTextLoader(m.charID).LoadBody("task-lifecycle"); ok && strings.TrimSpace(lc) != "" {
+				turnPrompt += "\n\n" + strings.TrimSpace(lc)
+			}
+		}
 	}
 	s.runCharacterTurn(m.chatID, m.charID, m.planID, turnPrompt, m.baseURL, m.apiKey, m.model, m.simMS, m.isGroup, m.byPlayer)
 	if isHuddleFloor && s.floors != nil {
@@ -504,10 +658,10 @@ func (s *Server) coalesceDelayFor(charID string, item perception.PendingItem) ti
 		}
 		return time.Duration(w) * time.Millisecond
 	}
-	// 2. Active on-screen chat (character currently composing in this chat) uses ON_SCREEN_* windows.
-	if s.msgSvc != nil {
+	// 2. Active on-screen chat (non-huddle phone chat currently open/composing) uses ON_SCREEN_* windows.
+	if s.msgSvc != nil && item.IsChatLine() && !item.IsHuddle() {
 		if cur, ok := s.msgSvc.CurrentSpeech(charID); ok && cur != nil && cur.SessionKey != "" {
-			if cur.SessionKey == item.SessionKey || strings.HasSuffix(cur.SessionKey, strings.TrimPrefix(item.SessionKey, "agent:"+charID)) {
+			if perception.FormatSessionHeader(cur.SessionKey) == perception.FormatSessionHeader(item.SessionKey) {
 				w := perception.OnScreenCoalesceMS
 				if s.msgSvc.IsPeerTyping(charID, item.SessionKey) {
 					w = perception.OnScreenTypingCoalesceMS
@@ -544,7 +698,30 @@ func (s *Server) evaluateMidSpeechSteer(q queuedStimulus) {
 		return
 	}
 	cur, _ := s.msgSvc.CurrentSpeech(q.charID)
+	// Match perception/perception.ts:1614-1627: only steer immediately for the chat currently on screen.
+	if cur != nil && cur.SessionKey != "" && !strings.Contains(sk, ":chat:huddle:") {
+		if perception.FormatSessionHeader(cur.SessionKey) != perception.FormatSessionHeader(sk) {
+			return
+		}
+	}
 	v := s.decideAttentionAllocation(context.Background(), q.charID, q.chatID, q.senderID, q.senderName, q.text, q.simMS, cur, q.isGroup, q.byPlayer && !q.isGroup)
+	// Bail out if the item was already drained/removed while the decision call was in flight.
+	stillPending := false
+	if s.turnQ != nil {
+		s.turnQ.mu.Lock()
+		if mb := s.turnQ.midTurn[q.charID]; mb != nil {
+			for _, it := range mb.items {
+				if it.planID == q.planID {
+					stillPending = true
+					break
+				}
+			}
+		}
+		s.turnQ.mu.Unlock()
+	}
+	if !stillPending {
+		return
+	}
 	removeFromMidTurn := func() {
 		if s.turnQ == nil {
 			return
@@ -566,11 +743,24 @@ func (s *Server) evaluateMidSpeechSteer(q queuedStimulus) {
 		if cur == nil {
 			return
 		}
-		msg := fmt.Sprintf("%s: %s", q.senderName, q.text)
-		if s.msgSvc.Interrupt(q.charID, &messaging.SpeechHandoff{
-			Message: msg,
-			AtPause: false,
-		}) {
+		// Match perception/perception.ts:2660-2690: prefer CarryOne so mid-speech steers
+		// live in ps.Carried and survive if the interrupted turn fails before reading them.
+		carried := false
+		if s.perception != nil {
+			carried = s.perception.CarryOne(q.charID, perception.PendingItem{
+				ID: q.planID, SessionKey: sk, Sender: q.senderID, SenderName: q.senderName,
+				Text: q.text, Timestamp: q.simMS, ByPlayer: q.byPlayer, OneToOne: !q.isGroup,
+			})
+		}
+		if !carried {
+			msg := formatIncomingDeliveryLine(q.senderID, q.senderName, sk, q.text, q.simMS)
+			carried = s.msgSvc.Interrupt(q.charID, &messaging.SpeechHandoff{
+				Message: msg,
+				AtPause: false,
+			})
+		}
+		if carried {
+			s.markStimuliRead(q.charID, sk, q.deliveryIDs)
 			if s.turns != nil {
 				s.turns.ReopenActivityChoice(q.charID)
 			}
@@ -605,7 +795,7 @@ func (s *Server) evaluateMidSpeechSteer(q queuedStimulus) {
 			ChatID: q.chatID, SessionKey: sk, DeliveryIDs: q.deliveryIDs,
 			SenderID: q.senderID, SenderName: q.senderName, Text: q.text,
 			SimMS: q.simMS, DueSimMS: q.simMS + deferMS, TaskID: taskID,
-			IsGroup: q.isGroup, ByPlayer: q.byPlayer,
+			IsGroup: q.isGroup, ByPlayer: q.byPlayer, Judged: true,
 		})
 		q.sessionKey = sk
 		s.scheduleDeferredWake(q, deferMS)
@@ -632,7 +822,11 @@ func (s *Server) scheduleSilenceFollowup(charID, chatID, sessionKey, msgID, text
 	if s.turnQ == nil || charID == "" || !strings.HasPrefix(chatID, "direct:") {
 		return
 	}
-	if looks >= len(perception.DefaultAgainConfig().Minutes) {
+	againMax := len(perception.DefaultAgainConfig().Minutes)
+	if pr := s.loadPerceptionRubric(charID); pr != nil && len(pr.Again.Minutes) > 0 {
+		againMax = len(pr.Again.Minutes)
+	}
+	if looks >= againMax {
 		return
 	}
 	if delaySimMS <= 0 {
@@ -683,7 +877,30 @@ func (s *Server) scheduleSilenceFollowup(charID, chatID, sessionKey, msgID, text
 			}
 		}
 		nowMS := s.currentSimMS()
+		// Match perception/perception.ts:2012-2026: don't wonder at a slowed friend's silence
+		// before that friend has had a turn + FIRST_SILENCE_MS.
+		if peerID := strings.TrimPrefix(chatID, "direct:"); peerID != "" && peerID != chatID {
+			if pNB, pSlow := s.slowedUntil(peerID, nowMS); pSlow && pNB > nowMS {
+				var pPace perception.PaceRecord
+				hasP := s.store != nil && s.store.GetAgentJSON(peerID, "pace", &pPace)
+				if !hasP || pPace.TurnAt < sinceMS {
+					waitUntil := pNB + perception.FirstSilenceMS
+					if waitUntil > nowMS {
+						s.scheduleSilenceFollowup(charID, chatID, sessionKey, msgID, text, sinceMS, looks, waitUntil-nowMS)
+						return
+					}
+				}
+			}
+		}
 		sv := s.decideSilence(context.Background(), charID, chatID, text, sinceMS, nowMS, looks)
+		// Match perception/perception.ts:1885-1896: re-confirm after the decision returns so a reply
+		// arriving while decideSilence was in flight cancels the follow-up.
+		if s.msgSvc != nil {
+			h := s.msgSvc.GetChatHistory(chatID, charID, nil, 5)
+			if len(h.Messages) == 0 || h.Messages[len(h.Messages)-1].SenderID != charID {
+				return
+			}
+		}
 		switch sv.Action {
 		case "WAIT":
 			if sv.LookAt > nowMS {
@@ -713,6 +930,7 @@ func (s *Server) scheduleSilenceFollowup(charID, chatID, sessionKey, msgID, text
 				baseURL:    bURL,
 				apiKey:     apiKey,
 				model:      mdl,
+				judged:     true,
 			}, 250*time.Millisecond)
 			if nextItem.Silence != nil {
 				s.scheduleSilenceFollowup(charID, chatID, sessionKey, nextItem.Silence.MessageID, text, nowMS, nextItem.Silence.Looks, perception.FirstSilenceMS)
@@ -776,6 +994,9 @@ func (s *Server) drainDeferredStimuliFor(charID, finishedTaskID string) int {
 	if s.stage != nil && !s.stage.IsAIControlled(charID) {
 		return 0
 	}
+	if s.clk != nil && s.clk.Now().Speed <= 0 {
+		return 0
+	}
 	bURL, key, mdl := s.loadLLMConfig("")
 	if bURL == "" || mdl == "" {
 		return 0
@@ -820,6 +1041,7 @@ func (s *Server) drainDeferredStimuliFor(charID, finishedTaskID string) int {
 			baseURL:     bURL,
 			apiKey:      key,
 			model:       mdl,
+			judged:      it.Judged,
 		}, 250*time.Millisecond)
 	}
 	return len(ready)

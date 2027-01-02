@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -92,7 +93,7 @@ func (r *Recorder) RecordPrompt(simTime int64, agentID, runID, purpose, systemPr
 
 // RecordPromptFull writes a complete prompt record matching `recorder.ts:226-247`.
 func (r *Recorder) RecordPromptFull(pr PromptRecord) {
-	if !r.enabled || r.dir == "" {
+	if r == nil || !r.enabled || r.dir == "" {
 		return
 	}
 	r.mu.Lock()
@@ -104,7 +105,14 @@ func (r *Recorder) RecordPromptFull(pr PromptRecord) {
 		sysHash = hex.EncodeToString(sum[:])
 		sysPath := filepath.Join(r.dir, "prompts", "system", sysHash+".txt.gz")
 		if _, err := os.Stat(sysPath); err != nil {
-			writeGzipFile(sysPath, []byte(pr.SystemPrompt))
+			tmp := fmt.Sprintf("%s.%d.tmp", sysPath, os.Getpid())
+			if werr := writeGzipFile(tmp, []byte(pr.SystemPrompt)); werr == nil {
+				if rerr := os.Rename(tmp, sysPath); rerr != nil {
+					_ = os.Remove(tmp)
+				}
+			} else {
+				_ = os.Remove(tmp)
+			}
 		}
 	}
 
@@ -145,7 +153,7 @@ func (r *Recorder) RecordPromptFull(pr PromptRecord) {
 }
 
 func (r *Recorder) RecordCall(rec map[string]any) {
-	if !r.enabled || r.dir == "" {
+	if r == nil || !r.enabled || r.dir == "" {
 		return
 	}
 	r.mu.Lock()
@@ -163,7 +171,7 @@ func (r *Recorder) RecordCall(rec map[string]any) {
 }
 
 func (r *Recorder) RecordReply(rec map[string]any) {
-	if !r.enabled || r.dir == "" {
+	if r == nil || !r.enabled || r.dir == "" {
 		return
 	}
 	r.mu.Lock()
@@ -180,15 +188,22 @@ func (r *Recorder) RecordReply(rec map[string]any) {
 	appendPlainLine(filepath.Join(r.dir, "replies.jsonl"), append(b, '\n'))
 }
 
-func writeGzipFile(path string, data []byte) {
+func writeGzipFile(path string, data []byte) error {
 	f, err := os.Create(path)
 	if err != nil {
-		return
+		return err
 	}
-	defer f.Close()
 	gw := gzip.NewWriter(f)
-	_, _ = gw.Write(data)
-	_ = gw.Close()
+	if _, err := gw.Write(data); err != nil {
+		_ = gw.Close()
+		_ = f.Close()
+		return err
+	}
+	if err := gw.Close(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func appendGzipLine(path string, line []byte) {

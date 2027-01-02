@@ -181,7 +181,7 @@ func TestPersistentUserSettingsDescribeToolAndFeasibility(t *testing.T) {
 	}
 
 	// LatencyMS + deterministic location.DecideJudgment.
-	if ms := perception.LatencyMS(2, jevLatencyAnchors, func() float64 { return 0.5 }); ms <= 0 {
+	if ms := perception.LatencyMS(2, []float64{0, 1, 5, 20, 60}, func() float64 { return 0.5 }); ms <= 0 {
 		t.Fatalf("expected positive latency ms, got %d", ms)
 	}
 	j1 := location.DecideJudgment(location.LikelihoodCertain, location.DefaultLikelihoodProbabilities, []any{"a", "b"}, "model", "certain")

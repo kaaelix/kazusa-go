@@ -5,12 +5,14 @@ import (
 	"strings"
 )
 
-// ValidJournalKinds mirrors `JOURNAL_KINDS` in `@kazusa/client`.
-var ValidJournalKinds = map[string]bool{
+// ValidTimelineKinds mirrors `TIMELINE_KINDS` in `@kazusa/client` (#293):
+// replaces `message.sent` with `message.spoken` and `message.texted`.
+var ValidTimelineKinds = map[string]bool{
 	"task.started":         true,
 	"task.delayed":         true,
 	"task.stopped":         true,
-	"message.sent":         true,
+	"message.spoken":       true,
+	"message.texted":       true,
 	"chat.created":         true,
 	"chat.renamed":         true,
 	"chat.members_changed": true,
@@ -18,6 +20,17 @@ var ValidJournalKinds = map[string]bool{
 	"attention.decided":    true,
 	"location.noticed":     true,
 	"memory.consolidated":  true,
+}
+
+// TimelineKindOf mirrors `timelineKindOf` in `@kazusa/client` (#293).
+func TimelineKindOf(ev JournalEvent) string {
+	if ev.Kind != "message.sent" {
+		return ev.Kind
+	}
+	if strings.HasPrefix(ev.ChatID, "huddle:") {
+		return "message.spoken"
+	}
+	return "message.texted"
 }
 
 type JournalEvent struct {
@@ -32,14 +45,39 @@ type JournalEvent struct {
 }
 
 // JournalKey identifies a journal event deterministically across live SSE and SQLite reads.
+// Priority matches `kazusa-ref/realtime.ts:42-51`: `lines` -> `tunedOut` -> `taskId` -> `messageId`.
 func JournalKey(ev JournalEvent) string {
 	entity := ""
-	if v, ok := ev.Payload["taskId"].(string); ok && v != "" {
-		entity = v
-	} else if v, ok := ev.Payload["messageId"].(string); ok && v != "" {
-		entity = v
-	} else if v, ok := ev.Payload["tunedOut"].(string); ok && v != "" {
-		entity = v
+	if rawLines, ok := ev.Payload["lines"]; ok {
+		var ids []string
+		switch lines := rawLines.(type) {
+		case []map[string]any:
+			for _, ln := range lines {
+				if mid, ok := ln["messageId"].(string); ok && mid != "" {
+					ids = append(ids, mid)
+				}
+			}
+		case []any:
+			for _, item := range lines {
+				if ln, ok := item.(map[string]any); ok {
+					if mid, ok := ln["messageId"].(string); ok && mid != "" {
+						ids = append(ids, mid)
+					}
+				}
+			}
+		}
+		if len(ids) > 0 {
+			entity = strings.Join(ids, ",")
+		}
+	}
+	if entity == "" {
+		if v, ok := ev.Payload["tunedOut"].(string); ok && v != "" {
+			entity = v
+		} else if v, ok := ev.Payload["taskId"].(string); ok && v != "" {
+			entity = v
+		} else if v, ok := ev.Payload["messageId"].(string); ok && v != "" {
+			entity = v
+		}
 	}
 	return fmt.Sprintf("%s:%s:%.0f:%s", ev.Kind, strings.Join(ev.Actors, ","), ev.SimTime, entity)
 }

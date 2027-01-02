@@ -47,7 +47,7 @@ func (s *Server) pluginClockConfig() (startAtMS *int64, defaultSpeed *float64) {
 		return nil, nil
 	}
 	if raw.StartAt != "" {
-		if t, err := time.Parse(time.RFC3339, raw.StartAt); err == nil {
+		if t, err := time.Parse(time.RFC3339Nano, raw.StartAt); err == nil {
 			ms := t.UTC().UnixMilli()
 			startAtMS = &ms
 		}
@@ -61,14 +61,21 @@ func (s *Server) pluginClockConfig() (startAtMS *int64, defaultSpeed *float64) {
 
 func (s *Server) pluginLocationConfig() location.LocationConfig {
 	cfg := location.DefaultLocationConfig(s.wikiDir)
-	var ov location.LocationConfig
+	var ov struct {
+		TravelCategories   []string           `json:"travelCategories"`
+		ListLimit          *int               `json:"listLimit"`
+		Likelihood         map[string]float64 `json:"likelihood"`
+		FallbackLikelihood map[string]string  `json:"fallbackLikelihood"`
+		PassWindowMinutes  *float64           `json:"passWindowMinutes"`
+		JudgmentTimeoutMS  *int               `json:"judgmentTimeoutMs"`
+	}
 	if s.pluginConfig().Decode("location", &ov) {
 		merged := cfg
 		if len(ov.TravelCategories) > 0 {
 			merged.TravelCategories = ov.TravelCategories
 		}
-		if ov.ListLimit > 0 {
-			merged.ListLimit = ov.ListLimit
+		if ov.ListLimit != nil {
+			merged.ListLimit = *ov.ListLimit
 		}
 		if len(ov.Likelihood) > 0 {
 			merged.Likelihood = ov.Likelihood
@@ -76,11 +83,11 @@ func (s *Server) pluginLocationConfig() location.LocationConfig {
 		if len(ov.FallbackLikelihood) > 0 {
 			merged.FallbackLikelihood = ov.FallbackLikelihood
 		}
-		if ov.PassWindowMinutes > 0 {
-			merged.PassWindowMinutes = ov.PassWindowMinutes
+		if ov.PassWindowMinutes != nil {
+			merged.PassWindowMinutes = *ov.PassWindowMinutes
 		}
-		if ov.JudgmentTimeoutMS > 0 {
-			merged.JudgmentTimeoutMS = ov.JudgmentTimeoutMS
+		if ov.JudgmentTimeoutMS != nil && *ov.JudgmentTimeoutMS > 0 {
+			merged.JudgmentTimeoutMS = *ov.JudgmentTimeoutMS
 		}
 		if merged.WikiDir == "" || merged.Validate() == nil {
 			return merged

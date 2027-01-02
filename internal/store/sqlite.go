@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,6 +12,15 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+func sqliteDSN(dbPath string) string {
+	u := url.URL{
+		Scheme:   "file",
+		Path:     dbPath,
+		RawQuery: "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)",
+	}
+	return u.String()
+}
 
 type Character struct {
 	ID       string `json:"id"`
@@ -48,8 +58,7 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("mkdir data dir: %w", err)
 	}
 	// WAL mode + busy_timeout keeps concurrent reads/writes fast without holding data in RAM.
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", sqliteDSN(dbPath))
 	if err != nil {
 		return nil, err
 	}
@@ -76,16 +85,20 @@ func (s *Store) ReplaceOnDisk(fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.db != nil {
-		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-		_ = s.db.Close()
+		if _, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+			fmt.Fprintf(os.Stderr, "[store] wal_checkpoint before ReplaceOnDisk failed: %v\n", err)
+		}
+		if err := s.db.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "[store] close before ReplaceOnDisk failed: %v\n", err)
+		}
+		s.db = nil
 	}
 	var fnErr error
 	if fn != nil {
 		fnErr = fn()
 	}
 	if s.path != "" {
-		dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)", s.path)
-		db, err := sql.Open("sqlite", dsn)
+		db, err := sql.Open("sqlite", sqliteDSN(s.path))
 		if err != nil {
 			if fnErr != nil {
 				return fnErr
@@ -95,11 +108,21 @@ func (s *Store) ReplaceOnDisk(fn func() error) error {
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		s.db = db
-		if err := s.migrateLocked(); err != nil && fnErr == nil {
-			return err
+		if err := s.migrateLocked(); err != nil {
+			_ = db.Close()
+			s.db = nil
+			if fnErr == nil {
+				return err
+			}
+			return fnErr
 		}
-		if err := s.migrateSimTablesLocked(); err != nil && fnErr == nil {
-			return err
+		if err := s.migrateSimTablesLocked(); err != nil {
+			_ = db.Close()
+			s.db = nil
+			if fnErr == nil {
+				return err
+			}
+			return fnErr
 		}
 	}
 	return fnErr
@@ -111,7 +134,9 @@ func (s *Store) Close() error {
 	if s.db == nil {
 		return nil
 	}
-	return s.db.Close()
+	db := s.db
+	s.db = nil
+	return db.Close()
 }
 
 func (s *Store) migrateLocked() error {
@@ -356,13 +381,32 @@ func (s *Store) DeleteCharacter(id string) (bool, error) {
 	if s.db == nil {
 		return false, sql.ErrConnDone
 	}
-	res, err := s.db.Exec(`DELETE FROM characters WHERE id = ?`, id)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return false, err
 	}
-	n, _ := res.RowsAffected()
-	_, _ = s.db.Exec(`DELETE FROM agent_state WHERE agent_id = ?`, id)
-	_, _ = s.db.Exec(`DELETE FROM memories WHERE agent_id = ?`, id)
+	res, err := tx.Exec(`DELETE FROM characters WHERE id = ?`, id)
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM agent_state WHERE agent_id = ?`, id); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM memories WHERE agent_id = ?`, id); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
+		return false, err
+	}
 	return n > 0, nil
 }
 
@@ -383,6 +427,9 @@ func (s *Store) AppendMessage(simTime float64, location, actorID, content string
 }
 
 func (s *Store) RecentMessages(location string, limit int) ([]Message, error) {
+	if limit <= 0 {
+		limit = 50
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
@@ -397,7 +444,7 @@ func (s *Store) RecentMessages(location string, limit int) ([]Message, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Message
+	out := make([]Message, 0)
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.SimTime, &m.Location, &m.ActorID, &m.Content, &m.CreatedAt); err == nil {
@@ -445,12 +492,19 @@ func (s *Store) BackupTo(dstPath string) error {
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return err
 	}
-	_ = os.Remove(dstPath)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.db == nil {
 		return sql.ErrConnDone
 	}
-	_, err := s.db.Exec(`VACUUM INTO ?`, dstPath)
-	return err
+	tmpPath := dstPath + fmt.Sprintf(".%d.tmp", time.Now().UnixNano())
+	if _, err := s.db.Exec(`VACUUM INTO ?`, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }

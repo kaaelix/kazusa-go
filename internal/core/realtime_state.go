@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -25,6 +26,20 @@ func JournalKey(e JournalIdentity) string {
 		var ids []string
 		for _, item := range lines {
 			if m, ok := item.(map[string]any); ok {
+				if m["messageId"] == nil {
+					ids = append(ids, "undefined")
+				} else {
+					ids = append(ids, fmt.Sprintf("%v", m["messageId"]))
+				}
+			}
+		}
+		entityID = strings.Join(ids, ",")
+	} else if lines, ok := e.Payload["lines"].([]map[string]any); ok {
+		var ids []string
+		for _, m := range lines {
+			if m["messageId"] == nil {
+				ids = append(ids, "undefined")
+			} else {
 				ids = append(ids, fmt.Sprintf("%v", m["messageId"]))
 			}
 		}
@@ -39,7 +54,7 @@ func JournalKey(e JournalIdentity) string {
 			entityID = s
 		}
 	}
-	return fmt.Sprintf("%s:%s:%v:%s", e.Kind, strings.Join(e.Actors, ","), e.SimTime, entityID)
+	return fmt.Sprintf("%s:%s:%s:%s", e.Kind, strings.Join(e.Actors, ","), strconv.FormatFloat(e.SimTime, 'f', -1, 64), entityID)
 }
 
 // JournalSeq mirrors `withJournalSeq` FNV-1a sequence calculation in `realtime.ts`.

@@ -1,6 +1,7 @@
 package characters
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -228,7 +229,7 @@ func toStringList(value any) []string {
 func asText(value any) string {
 	switch v := value.(type) {
 	case nil:
-		return ""
+		return "null"
 	case string:
 		return v
 	case map[string]any, []any, []string:
@@ -291,25 +292,129 @@ type kvEntry struct {
 	val any
 }
 
+func writeYAMLKey(key string) string {
+	b, _ := json.Marshal(key)
+	// Use plain unquoted key for simple identifiers.
+	plain := key != ""
+	for i := 0; i < len(key) && plain; i++ {
+		c := key[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			plain = false
+		}
+	}
+	if plain {
+		return key
+	}
+	return string(b)
+}
+
+func formatYAMLScalarNoWrap(s string) string {
+	if s == "" || strings.ContainsAny(s, "\n\r\t:#{}[]&*!|>'\"%@`") || strings.TrimSpace(s) != s {
+		b, _ := json.Marshal(s)
+		return string(b)
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "null", "yes", "no", "on", "off", "~":
+		b, _ := json.Marshal(s)
+		return string(b)
+	}
+	return s
+}
+
+func writeYAMLNodeNoWrap(sb *strings.Builder, n *yaml.Node, indent int) {
+	if n == nil {
+		sb.WriteString("null")
+		return
+	}
+	pad := strings.Repeat("  ", indent)
+	switch n.Kind {
+	case yaml.DocumentNode:
+		if len(n.Content) > 0 {
+			writeYAMLNodeNoWrap(sb, n.Content[0], indent)
+		} else {
+			sb.WriteString("null")
+		}
+	case yaml.ScalarNode:
+		if n.Tag == "!!null" {
+			sb.WriteString("null")
+		} else if n.Tag == "!!bool" || n.Tag == "!!int" || n.Tag == "!!float" {
+			sb.WriteString(n.Value)
+		} else {
+			sb.WriteString(formatYAMLScalarNoWrap(n.Value))
+		}
+	case yaml.SequenceNode:
+		if len(n.Content) == 0 {
+			sb.WriteString("[]")
+			return
+		}
+		for _, el := range n.Content {
+			sb.WriteByte('\n')
+			sb.WriteString(pad)
+			sb.WriteString("- ")
+			writeYAMLNodeNoWrap(sb, el, indent+1)
+		}
+	case yaml.MappingNode:
+		if len(n.Content) == 0 {
+			sb.WriteString("{}")
+			return
+		}
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			sb.WriteByte('\n')
+			sb.WriteString(pad)
+			sb.WriteString(writeYAMLKey(n.Content[i].Value))
+			sb.WriteString(":")
+			v := n.Content[i+1]
+			if v.Kind == yaml.MappingNode || v.Kind == yaml.SequenceNode {
+				var sub strings.Builder
+				writeYAMLNodeNoWrap(&sub, v, indent+1)
+				s := sub.String()
+				if strings.HasPrefix(s, "\n") {
+					sb.WriteString(s)
+				} else {
+					sb.WriteByte(' ')
+					sb.WriteString(s)
+				}
+			} else {
+				sb.WriteByte(' ')
+				writeYAMLNodeNoWrap(sb, v, indent+1)
+			}
+		}
+	default:
+		sb.WriteString(formatYAMLScalarNoWrap(n.Value))
+	}
+}
+
 func marshalOrderedMap(entries []kvEntry) string {
-	root := &yaml.Node{Kind: yaml.MappingNode}
+	var sb strings.Builder
 	for _, e := range entries {
 		var valNode yaml.Node
-		if err := valNode.Encode(e.val); err != nil {
+		if yn, ok := e.val.(*yaml.Node); ok {
+			valNode = *yn
+		} else if yn, ok := e.val.(yaml.Node); ok {
+			valNode = yn
+		} else if err := valNode.Encode(e.val); err != nil {
 			valNode = yaml.Node{Kind: yaml.ScalarNode, Value: fmt.Sprint(e.val)}
 		}
-		// Keep strings on single line matching `lineWidth: 0`.
-		root.Content = append(root.Content,
-			&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: e.key},
-			&valNode,
-		)
+		sb.WriteString(writeYAMLKey(e.key))
+		sb.WriteString(":")
+		if valNode.Kind == yaml.MappingNode || valNode.Kind == yaml.SequenceNode {
+			var sub strings.Builder
+			writeYAMLNodeNoWrap(&sub, &valNode, 1)
+			s := sub.String()
+			if strings.HasPrefix(s, "\n") {
+				sb.WriteString(s)
+			} else {
+				sb.WriteByte(' ')
+				sb.WriteString(s)
+			}
+		} else {
+			sb.WriteByte(' ')
+			writeYAMLNodeNoWrap(&sb, &valNode, 1)
+		}
+		sb.WriteByte('\n')
 	}
-	var buf strings.Builder
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	_ = enc.Encode(root)
-	_ = enc.Close()
-	return buf.String()
+	return sb.String()
 }
 
 // ConvertPage is a complete 100% port of `convertPage` in kazusa-ref `characters/fold.ts`.
@@ -429,11 +534,12 @@ func ConvertPage(text string, kind FoldKind, id string, card Card) string {
 		groups = append(groups, grpEntry{ref: ref, how: how})
 	}
 
+	_, pageHasGroups := sp.FrontNodes["groups"]
 	if gnode, ok := sp.FrontNodes["groups"]; ok && gnode.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(gnode.Content); i += 2 {
 			addGroup(gnode.Content[i].Value, gnode.Content[i+1].Value)
 		}
-	} else if identity != nil && identity.FrontNodes["groups"] != nil && identity.FrontNodes["groups"].Kind == yaml.MappingNode {
+	} else if !pageHasGroups && identity != nil && identity.FrontNodes["groups"] != nil && identity.FrontNodes["groups"].Kind == yaml.MappingNode {
 		gn := identity.FrontNodes["groups"]
 		for i := 0; i+1 < len(gn.Content); i += 2 {
 			addGroup(gn.Content[i].Value, gn.Content[i+1].Value)

@@ -329,7 +329,7 @@ func readCutStickers(workspace string) []cutStickerEntry {
 	}
 	hasOwn := false
 	for name, entry := range manifest.Stickers {
-		if entry.Cut != nil && !entry.Hidden && pictureNameRe.MatchString(name) {
+		if entry.Cut != nil && !entry.Hidden && isPictureName(name) && entry.Cut.Square[2] > 0 && entry.Cut.Square[2] <= 4096 {
 			hasOwn = true
 			break
 		}
@@ -370,7 +370,7 @@ func readCutStickers(workspace string) []cutStickerEntry {
 		})
 	}
 	for name, entry := range manifest.Stickers {
-		if entry.Cut != nil && !entry.Hidden && pictureNameRe.MatchString(name) {
+		if entry.Cut != nil && !entry.Hidden && isPictureName(name) && entry.Cut.Square[2] > 0 && entry.Cut.Square[2] <= 4096 {
 			look, ok := looks[entry.Cut.Portrait]
 			add(name, look, ok, &entry.Cut.Square, manifestFile)
 		}
@@ -437,6 +437,7 @@ func PackPortraits(workspace string) (Packed, error) {
 	for k, v := range manifest.Patches {
 		patches[k] = v
 	}
+	placementRaw, _ := jsonRaw["placement"].(map[string]any)
 	placement := make(map[string]PortraitPlacement, len(manifest.Placement))
 	for k, v := range manifest.Placement {
 		placement[k] = v
@@ -636,7 +637,22 @@ func PackPortraits(workspace string) (Packed, error) {
 			return Packed{}, err
 		}
 		if len(placement) > 0 {
-			jsonRaw["placement"] = placement
+			mergedPlacement := make(map[string]any, len(placementRaw)+len(placement))
+			for k, v := range placementRaw {
+				mergedPlacement[k] = v
+			}
+			for k, pl := range placement {
+				existing, _ := mergedPlacement[k].(map[string]any)
+				entry := make(map[string]any, len(existing)+1)
+				for ek, ev := range existing {
+					entry[ek] = ev
+				}
+				if pl.Sticker != nil {
+					entry["sticker"] = *pl.Sticker
+				}
+				mergedPlacement[k] = entry
+			}
+			jsonRaw["placement"] = mergedPlacement
 		}
 		jsonRaw["patches"] = patches
 		if err := WritePortraitsJSON(workspace, jsonRaw); err != nil {

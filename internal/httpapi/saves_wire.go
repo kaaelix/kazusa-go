@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/f1yingbanana/kazusa-go/internal/core"
 	"github.com/f1yingbanana/kazusa-go/internal/httphelper"
 	"github.com/f1yingbanana/kazusa-go/internal/skills"
 	"github.com/f1yingbanana/kazusa-go/internal/world"
@@ -203,10 +202,22 @@ func (s *Server) executeSaveAction(op, name, ref string, beforeUpdate bool) (map
 		s.ctxSettingsMu.Lock()
 		s.ctxSettings = nil
 		s.ctxSettingsMu.Unlock()
+		s.userSettings = nil
+		s.closingsMu.Lock()
+		s.closings = nil
+		s.closingsMu.Unlock()
+		s.milestonesMu.Lock()
+		s.milestones = nil
+		s.milestonesMu.Unlock()
+		s.pauseTrackerMu.Lock()
+		s.pauseTracker = nil
+		s.pauseTrackerMu.Unlock()
 		if s.clk != nil {
 			_ = s.clk.Init()
 			snap := s.clk.Now()
-			s.world.SyncFromClock(snap.Speed > 0, snap.Speed, float64(snap.SimTime)/1000.0)
+			if s.world != nil {
+				s.world.SyncFromClock(snap.Speed > 0, snap.Speed, float64(snap.SimTime)/1000.0)
+			}
 		}
 		s.invalidateFullMap()
 		invalidatePlacesCache()
@@ -285,9 +296,7 @@ func (s *Server) startSkillsWatcher() {
 			filepath.Join(kazusaRoot, "shared", "skills"),
 			filepath.Join(kazusaRoot, "plugins", "kazusa", "skills"),
 		} {
-			if fi, err := os.Stat(sub); err == nil && fi.IsDir() {
-				roots = append(roots, skills.SkillsFolder(sub))
-			}
+			roots = append(roots, skills.SkillsFolder(sub))
 		}
 	}
 	if s.workspacesDir != "" {
@@ -300,24 +309,8 @@ func (s *Server) startSkillsWatcher() {
 		return
 	}
 	skills.WatchSkills(roots, func() {
-		core.ClearSkillCaches()
-		var extra []string
-		if s.wikiDir != "" {
-			ws := filepath.Join(filepath.Dir(s.wikiDir), "skills")
-			if fi, err := os.Stat(ws); err == nil && fi.IsDir() {
-				extra = append(extra, ws)
-			}
-		}
-		var ids []string
-		if s.store != nil {
-			if chars, err := s.store.ListCharacters(); err == nil {
-				for _, c := range chars {
-					ids = append(ids, c.ID)
-				}
-			}
-		}
-		found := skills.CharacterSkills(extra, ids, skills.EngineSkills(), s.safeWorkspaceDir)
-		log.Printf("[skills-watch] detected skill changes (%d character/world skills indexed)", len(found))
+		res := s.syncCharacterSkills()
+		log.Printf("[skills-watch] detected skill changes (%d character/world skills indexed, %d changed)", len(res["skills"].([]string)), len(res["changed"].([]string)))
 	}, func(msg string) {
 		log.Printf("[skills-watch] %s", msg)
 	}, skills.DefaultSettleMS)
